@@ -5,6 +5,27 @@ All notable changes to this project will be documented in this file. The format 
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-05
+
+A release of maintenance, at parity with easyssf 0.8.0 for Java: the dependencies are current,
+the protocol behaviour, the API, the settings and the database tables are those of 0.7.0.
+
+### Changed
+
+- The module requires go-jose 4.1.9 (was 4.1.6). That version deprecates `jose.ParseSigned` in
+  favour of `ParseSignedCompact` and `ParseSignedJSON`; the receiver parsed SETs with
+  `ParseSignedCompact` already, the examples now do so for the ID token and the access token.
+- The database drivers the SQL stores are tested with are pgx 5.13.0 (was 5.9.2), the MySQL driver
+  1.10.2 (was 1.9.3) and modernc.org/sqlite 1.63.0 (was 1.39.0). `receiver/sqlstore` imports none
+  of them, but the module's `go.mod` requires them: an application that uses one of these drivers
+  gets at least this version.
+
+### Fixed
+
+- `TestRegistrarTellsItsListenersOnceTheStreamIsRegistered` no longer fails on a fast machine: it
+  asked whether the registrar runs after a registration that had completed already. The test
+  changed, the registrar did not.
+
 ## [0.7.0] - 2026-10-30
 
 A release of hardening, at parity with easyssf 0.7.0 for Java. A host name like
@@ -199,6 +220,7 @@ passing the four receiver test plans of the OpenID conformance suite.
   handlers, the stores on SQLite (PostgreSQL and MySQL with `EASYSSF_DATABASE_TESTS=true`) and
   two receiver instances on one database.
 
-[Unreleased]: https://github.com/easyssf/easyssf-go/compare/v0.7.0...HEAD
+[Unreleased]: https://github.com/easyssf/easyssf-go/compare/v0.8.0...HEAD
+[0.8.0]: https://github.com/easyssf/easyssf-go/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/easyssf/easyssf-go/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/easyssf/easyssf-go/releases/tag/v0.6.0
