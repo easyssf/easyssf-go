@@ -177,7 +177,10 @@ func (p *DemoScimProvider) transmit(uri string, events ssf.Claims) (ssf.Claims, 
 		aliases = append(aliases, eventtypes.AliasOf(key))
 	}
 	pretty, _ := json.MarshalIndent(claims, "", "  ")
-	p.log.Info(fmt.Sprintf("Transmitted SET %s with %v for %s:\n%s", claims["jti"], aliases, uri, pretty))
+	// the URI may come from the path of a request: no line breaks outside the JSON, which escapes its own
+	headline := fmt.Sprintf("Transmitted SET %s with %v for %s", claims["jti"], aliases, uri)
+	headline = strings.ReplaceAll(strings.ReplaceAll(headline, "\r", " "), "\n", " ")
+	p.log.Info(headline + ":\n" + string(pretty))
 	return transmitted, nil
 }
 
@@ -188,8 +191,12 @@ func (p *DemoScimProvider) nextVersion(uri string) string {
 	return fmt.Sprint(p.versions[uri])
 }
 
-// narrate is a headline in the log for the step that follows, to scroll along in a demo.
-func (p *DemoScimProvider) narrate(whatHappens string) { p.log.Info("\n### " + whatHappens) }
+// narrate is a headline in the log for the step that follows, to scroll along in a demo. What
+// happens may name a user or the id in the path of a request, so its line breaks are replaced: it
+// cannot start a log line of its own.
+func (p *DemoScimProvider) narrate(whatHappens string) {
+	p.log.Info("\n### " + strings.ReplaceAll(strings.ReplaceAll(whatHappens, "\r", " "), "\n", " "))
+}
 
 // NewUserURI is the URI of a new user.
 func NewUserURI() string { return "/Users/" + randomHex(16) }

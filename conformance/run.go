@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/url"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -573,7 +574,8 @@ func (r *Run) logf(format string, args ...any) {
 	r.mu.Lock()
 	r.entries = append(r.entries, LogEntry{Time: time.Now(), Message: message})
 	r.mu.Unlock()
-	r.log.Info(message)
+	// the message may quote what the suite sent, a jti or an event type: one log line per entry
+	r.log.Info(strings.ReplaceAll(strings.ReplaceAll(message, "\r", " "), "\n", " "))
 }
 
 func aliases(eventTypes []string) []string {
