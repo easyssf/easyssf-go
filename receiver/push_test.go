@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -29,8 +30,11 @@ func (r *recorder) Handle(context.Context, *receiver.Context) error {
 
 func processor(t *testing.T, transmitter *ssftest.TestTransmitter, handlers ...receiver.Handler) *receiver.Processor {
 	t.Helper()
-	return receiver.NewProcessor(verifier(t, transmitter), receiver.NewInMemoryJTIDedupStore(10, 0, nil), receiver.ProcessorOptions{}).
-		AddHandler(handlers...)
+	// the test transmitter is an SSF service next to the identity provider that issues the
+	// tokens: it is given the issuer of that
+	return receiver.NewProcessor(verifier(t, transmitter), receiver.NewInMemoryJTIDedupStore(10, 0, nil), receiver.ProcessorOptions{
+		SubjectIssuers: func(string) []string { return []string{idp} },
+	}).AddHandler(handlers...)
 }
 
 func pushHandler(t *testing.T, transmitter *ssftest.TestTransmitter, r *recorder) *receiver.PushHandler {
@@ -187,5 +191,122 @@ func TestServesPushEndpointOverHTTP(t *testing.T) {
 	}
 	if response, _ := http.Get(server.URL); response.StatusCode != http.StatusMethodNotAllowed {
 		t.Fatal("POST only")
+	}
+}
+
+// unread fails the test if the body of a request is read.
+type unread struct{ t *testing.T }
+
+func (u unread) Read([]byte) (int, error) {
+	u.t.Error("the body was read")
+	return 0, io.EOF
+}
+
+func TestRejectsTransmitterThatDoesNotAuthenticateBeforeTheBodyIsRead(t *testing.T) {
+	transmitter := ssftest.New()
+	r := &recorder{}
+	handler := pushHandler(t, transmitter, r)
+	if response := handler.Authenticate("Bearer wrong"); response == nil || response.Status != 401 {
+		t.Fatalf("%+v", response)
+	}
+	if handler.Authenticate(secret) != nil {
+		t.Fatal("the expected header")
+	}
+	request := httptest.NewRequest(http.MethodPost, "/ssf/push", unread{t})
+	request.Header.Set("Authorization", "Bearer wrong")
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+	if response.Code != 401 || r.count.Load() != 0 {
+		t.Fatalf("%d", response.Code)
+	}
+}
+
+func TestLeavesTheHeaderThatDependsOnTheIssuerToTheHandlingOfTheSET(t *testing.T) {
+	transmitter := ssftest.New()
+	handler := receiver.NewPushHandlerByIssuer(processor(t, transmitter, &recorder{}), func(string) string { return "Bearer mine" })
+	if handler.Authenticate("") != nil || handler.Authenticate("Bearer other") != nil {
+		t.Fatal("the expected header depends on the issuer of the SET, which is in the body")
+	}
+	set := []byte(transmitter.Set("CaepSessionRevoked", alice(transmitter)))
+	if handler.Handle(ctx, "Bearer other", set).Status != 401 || handler.Handle(ctx, "Bearer mine", set).Status != 202 {
+		t.Fatal("checked with the SET")
+	}
+}
+
+// perTransmitter is a handler for two transmitters, each with a header of its own.
+func perTransmitter(t *testing.T, r *recorder) (*ssftest.TestTransmitter, *ssftest.TestTransmitter, *receiver.PushHandler) {
+	t.Helper()
+	first := ssftest.WithMetadata(ssftest.MetadataSSF, "first.example")
+	second := ssftest.WithMetadata(ssftest.MetadataSSF, "second.example")
+	routing := receiver.NewIssuerRoutingVerifier(map[string]receiver.Verifier{first.Issuer(): verifier(t, first), second.Issuer(): verifier(t, second)})
+	p := receiver.NewProcessor(routing, nil, receiver.ProcessorOptions{}).AddHandler(r)
+	return first, second, receiver.NewPushHandlerByIssuer(p, func(issuer string) string {
+		switch issuer {
+		case first.Issuer():
+			return "Bearer first"
+		case second.Issuer():
+			return "Bearer second"
+		}
+		return ""
+	})
+}
+
+func TestEndpointOfATransmitterAcceptsAndHandlesItsSET(t *testing.T) {
+	r := &recorder{}
+	first, _, handler := perTransmitter(t, r)
+	set := []byte(first.Set("CaepSessionRevoked", alice(first)))
+	if response := handler.HandleFor(ctx, first.Issuer(), "Bearer first", set); !response.IsAccepted() || r.count.Load() != 1 {
+		t.Fatalf("%+v", response)
+	}
+}
+
+func TestEndpointOfATransmitterRejectsTheSETOfAnotherTransmitter(t *testing.T) {
+	r := &recorder{}
+	first, second, handler := perTransmitter(t, r)
+	// a valid SET of the second transmitter, at the endpoint and with the header of the first
+	set := []byte(second.Set("CaepSessionRevoked", alice(second)))
+	response := handler.HandleFor(ctx, first.Issuer(), "Bearer first", set)
+	if response.Status != 400 || errorCode(t, response) != "invalid_issuer" || r.count.Load() != 0 {
+		t.Fatalf("%+v", response)
+	}
+	// nor with the header of the second
+	if handler.HandleFor(ctx, first.Issuer(), "Bearer second", set).Status != 401 {
+		t.Fatal("the header of the transmitter of the endpoint")
+	}
+}
+
+func TestEndpointOfATransmitterChecksItsHeaderBeforeTheBodyIsRead(t *testing.T) {
+	r := &recorder{}
+	first, second, handler := perTransmitter(t, r)
+	if response := handler.AuthenticateFor(first.Issuer(), "Bearer second"); response == nil || response.Status != 401 {
+		t.Fatalf("%+v", response)
+	}
+	if handler.AuthenticateFor(first.Issuer(), "Bearer first") != nil || handler.AuthenticateFor(second.Issuer(), "Bearer second") != nil {
+		t.Fatal("its own header")
+	}
+	request := httptest.NewRequest(http.MethodPost, "/ssf/push/first", unread{t})
+	request.Header.Set("Authorization", "Bearer second")
+	response := httptest.NewRecorder()
+	handler.ForTransmitter(first.Issuer()).ServeHTTP(response, request)
+	if response.Code != 401 {
+		t.Fatalf("%d", response.Code)
+	}
+	request = httptest.NewRequest(http.MethodPost, "/ssf/push/first", strings.NewReader(first.Set("CaepSessionRevoked", alice(first))))
+	request.Header.Set("Authorization", "Bearer first")
+	response = httptest.NewRecorder()
+	handler.ForTransmitter(first.Issuer()).ServeHTTP(response, request)
+	if response.Code != 202 || r.count.Load() != 1 {
+		t.Fatalf("%d", response.Code)
+	}
+}
+
+func TestEndpointOfATransmitterRejectsWhatIsNoSET(t *testing.T) {
+	first, _, handler := perTransmitter(t, &recorder{})
+	response := handler.HandleFor(ctx, first.Issuer(), "Bearer first", []byte("garbage"))
+	if response.Status != 400 || errorCode(t, response) != "invalid_request" {
+		t.Fatalf("%+v", response)
+	}
+	if handler.HandleFor(ctx, first.Issuer(), "Bearer first", bytes.Repeat([]byte("a"), receiver.MaxSETSize+1)).Status != 413 {
+		t.Fatal("too large")
 	}
 }

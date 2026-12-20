@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/easyssf/easyssf-go/ssf"
@@ -163,7 +164,14 @@ type PollerOptions struct {
 	// agreement with it (section 2.2); the request waits that long plus LongPollMargin for the
 	// response. Zero, the default, is short polling.
 	LongPollingHold time.Duration
-	// FlushOnStop says whether Stop sends the pending acknowledgements with a last request, so
+	// AllowEmptyResponse says whether an empty body and a JSON object without sets count as a
+	// poll response without SETs. A poll response is a JSON object with a sets member, which is
+	// an empty JSON object if there are no SETs (RFC 8936, section 2.3); any other answer fails
+	// the poll, which this relaxes for a transmitter that answers a poll without SETs that way,
+	// against the RFC. A sets member that is not a JSON object fails the poll all the same.
+	// false by default.
+	AllowEmptyResponse bool
+	// FlushOnStop says whether Stop sends the pending acknowledgements with last requests, so
 	// that the transmitter does not deliver the SETs again after a restart; true by default.
 	FlushOnStop bool
 	// MaxEvents is the maximum number of SETs fetched with one request, 100 by default.
@@ -227,10 +235,20 @@ const (
 	// a long poll that comes back empty faster than this was not held: the transmitter does not
 	// support long polling, and the poller waits the interval before the next request
 	minHold = time.Second
+	// FlushTime is how long Poller.Stop goes on sending pending acknowledgements, batch after
+	// batch, and the most one of these requests waits for its response; the context of Stop may
+	// end it earlier.
+	FlushTime = 5 * time.Second
 )
 
 type pollResult struct {
-	fetched         int
+	// fetched is the number of SETs the transmitter returned
+	fetched int
+	// settled is the number of them that were acknowledged or reported as invalid, so that the
+	// transmitter does not deliver them again
+	settled int
+	// failures say what kept a SET from being processed that is not one of the expected reasons
+	failures        []string
 	skipped         bool
 	endpointUnknown bool
 }
@@ -271,6 +289,7 @@ type Poller struct {
 	done                 chan struct{}
 	ended                <-chan struct{} // the Done of the context the goroutine runs with
 	wake                 chan struct{}
+	emptyResponseSeen    atomic.Bool
 }
 
 // NewPoller is a poller that fetches from endpoint (which supplies nil as long as the endpoint
@@ -325,9 +344,10 @@ func (p *Poller) Start(ctx context.Context) {
 }
 
 // Stop stops polling: ends the polling goroutine, cancelling an outstanding long poll, and
-// sends the pending acknowledgements with a last request (with ctx) unless FlushOnStop says
-// otherwise. The acknowledgements are sent also when the goroutine ended before, because the
-// context of Start was cancelled.
+// sends the pending acknowledgements (with ctx), in as many requests as their number takes and
+// for FlushTime at most, unless FlushOnStop says otherwise. The acknowledgements are sent also
+// when the goroutine ended before, because the context of Start was cancelled. A store or a
+// transmitter that fails does not keep the poller from stopping.
 func (p *Poller) Stop(ctx context.Context) {
 	p.mu.Lock()
 	cancel, done := p.cancel, p.done
@@ -382,7 +402,9 @@ func (p *Poller) LastSuccessfulPollAt() time.Time {
 	return p.lastSuccessfulPollAt
 }
 
-// LastPollError is why the last poll failed, "" if it succeeded or none was made yet.
+// LastPollError is why the last poll failed or, if it succeeded, why a SET it fetched could not
+// be processed for a reason nobody expected, a failing store for instance; "" if neither or no
+// poll was made yet.
 func (p *Poller) LastPollError() string {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -470,7 +492,10 @@ func (p *Poller) run(ctx context.Context, done chan struct{}) {
 		case result.skipped:
 			pause = p.pauseWhileSkipped()
 		case p.IsLongPolling():
-			held := result.fetched > 0 || time.Since(started) >= minHold
+			// a SET that was neither acknowledged nor reported, as a handler failed on it, is
+			// returned at once by the next request: without a pause the transmitter and the
+			// handler would be called back to back until the handler recovers
+			held := result.settled > 0 || time.Since(started) >= minHold
 			if held {
 				pause = 0
 			}
@@ -524,13 +549,32 @@ func (p *Poller) poll(ctx context.Context, hold bool) (pollResult, error) {
 		p.lastPollError = err.Error()
 	} else {
 		p.lastSuccessfulPollAt = p.options.Clock()
+		// the poll itself succeeded; a SET that could not be processed for a reason nobody
+		// expected still shows, in the health details for instance
 		p.lastPollError = ""
+		if len(result.failures) > 0 {
+			p.lastPollError = result.failures[0]
+		}
 	}
 	return result, err
 }
 
 func (p *Poller) pollRequests(ctx context.Context, endpoint *url.URL, key string, hold bool) (pollResult, error) {
-	fetched := 0
+	var result pollResult
+	processAll := func(response ssf.Claims) int {
+		sets := setsOf(response)
+		for _, set := range sets {
+			settled, failure := p.process(ctx, key, set.jti, set.encoded)
+			if settled {
+				result.settled++
+			}
+			if failure != "" {
+				result.failures = append(result.failures, failure)
+			}
+		}
+		result.fetched += len(sets)
+		return len(sets)
+	}
 	moreAvailable := true
 	for request := 0; moreAvailable && request < maxRequestsPerPoll; request++ {
 		// only the first request of a poll is held, a backlog is fetched right away
@@ -538,13 +582,9 @@ func (p *Poller) pollRequests(ctx context.Context, endpoint *url.URL, key string
 		if err != nil {
 			return pollResult{}, err
 		}
-		sets := setsOf(response)
-		for _, set := range sets {
-			p.process(ctx, key, set.jti, set.encoded)
-		}
-		fetched += len(sets)
+		sets := processAll(response)
 		more, _ := response["moreAvailable"].(bool)
-		moreAvailable = more && len(sets) > 0
+		moreAvailable = more && sets > 0
 	}
 	if size, err := p.options.AckStore.Size(ctx, key); !hold && err == nil && size > 0 {
 		// acknowledge right away instead of with the next poll; a long poll sends its next
@@ -553,16 +593,17 @@ func (p *Poller) pollRequests(ctx context.Context, endpoint *url.URL, key string
 		if err != nil {
 			return pollResult{}, err
 		}
-		sets := setsOf(response)
-		for _, set := range sets {
-			p.process(ctx, key, set.jti, set.encoded)
-		}
-		fetched += len(sets)
+		processAll(response)
 	}
-	return pollResult{fetched: fetched}, nil
+	return result, nil
 }
 
-func (p *Poller) process(ctx context.Context, key, jti, encodedSET string) {
+// process processes one polled SET. settled says whether the SET was acknowledged or reported
+// as invalid, so that the transmitter does not deliver it again; failure, if not "", what kept
+// it from being processed that is not one of the expected reasons, a store that fails for
+// instance: such a SET is not acknowledged, and the SETs that came with it are processed all
+// the same.
+func (p *Poller) process(ctx context.Context, key, jti, encodedSET string) (settled bool, failure string) {
 	var ack *PendingAck
 	var err error
 	// RFC 8936, section 2.3: the member name of a SET in sets is its jti, and the receiver
@@ -588,14 +629,22 @@ func (p *Poller) process(ctx context.Context, key, jti, encodedSET string) {
 	default:
 		// not acknowledged, the transmitter delivers the SET again
 		p.log.Warn("Could not process polled SET", "jti", jti, "error", err)
+		var handling *HandlingError
+		if !errors.As(err, &handling) && !IsTransmitterUnavailable(err) {
+			// a handler that failed was logged and is expected to recover; a store that fails
+			// is not
+			failure = fmt.Sprintf("Could not process SET %s: %v", jti, err)
+		}
 	}
 	if ack == nil {
-		return
+		return false, failure
 	}
 	if err := p.options.AckStore.Record(ctx, key, *ack); err != nil {
 		p.log.Warn("Could not record the acknowledgement of the polled SET", "jti", jti, "error", err)
+		return false, fmt.Sprintf("Could not record the acknowledgement of SET %s: %v", jti, err)
 	}
 	p.reportPending(ctx, key)
+	return true, ""
 }
 
 func (p *Poller) reportPending(ctx context.Context, key string) {
@@ -655,17 +704,13 @@ func (p *Poller) request(ctx context.Context, endpoint *url.URL, key string, max
 		p.pauseIfAsked(response)
 		return nil, &PollError{Message: fmt.Sprintf("Poll request to %s failed with status %d", endpoint, response.status)}
 	}
-	parsed := ssf.Claims{}
-	if len(strings.TrimSpace(string(response.body))) > 0 {
-		var value any
-		if err := json.Unmarshal(response.body, &value); err != nil {
-			options.Metrics.PollCompleted(options.Transmitter, time.Since(started), false)
-			return nil, &PollError{Message: fmt.Sprintf("Poll request to %s failed: the response is not JSON", endpoint), Cause: err}
-		}
-		if object := ssf.Object(value); object != nil {
-			parsed = object
-		}
+	parsed, err := p.pollResponse(response.body)
+	if err != nil {
+		options.Metrics.PollCompleted(options.Transmitter, time.Since(started), false)
+		return nil, &PollError{Message: fmt.Sprintf("Poll request to %s failed: %v", endpoint, err)}
 	}
+	// only a poll response tells that the transmitter took the acknowledgements: after any other
+	// answer they stay pending and are sent again, which does no harm
 	if len(pending) > 0 {
 		jtis := make([]string, 0, len(pending))
 		for _, ack := range pending {
@@ -680,23 +725,81 @@ func (p *Poller) request(ctx context.Context, endpoint *url.URL, key string, max
 	return parsed, nil
 }
 
-// flushAcks sends the pending acknowledgements with a request that asks for no SETs, best
-// effort.
+// pollResponse parses the body of a poll response. RFC 8936, section 2.3: the response to a poll
+// request is a JSON document with the member sets, a JSON object that is empty if there are no
+// SETs. Anything else is not the answer of a poll endpoint: taken for "no SETs" it would let a
+// transmitter that does not deliver look like one that has nothing to deliver. An empty body and
+// a JSON object without sets are taken for that only where AllowEmptyResponse says so.
+func (p *Poller) pollResponse(body []byte) (ssf.Claims, error) {
+	empty := len(strings.TrimSpace(string(body))) == 0
+	var response ssf.Claims
+	if !empty {
+		response, _ = ssf.ParseClaims(body)
+		if response == nil {
+			return nil, errors.New("the response is not a JSON object (RFC 8936, section 2.3)")
+		}
+	}
+	sets, hasSets := response["sets"]
+	if empty || !hasSets {
+		if !p.options.AllowEmptyResponse {
+			if empty {
+				return nil, errors.New("the response has no body (RFC 8936, section 2.3)")
+			}
+			return nil, errors.New("the response has no 'sets' member (RFC 8936, section 2.3)")
+		}
+		if p.emptyResponseSeen.CompareAndSwap(false, true) {
+			what := "without a 'sets' member"
+			if empty {
+				what = "without a body"
+			}
+			p.log.Warn("The poll endpoint answered "+what+", which is taken for a response without SETs as configured. "+
+				"RFC 8936, section 2.3 requires an empty 'sets' object; this is logged once", "transmitter", p.options.Transmitter)
+		}
+		if empty {
+			return ssf.Claims{}, nil
+		}
+		return response, nil
+	}
+	if _, ok := sets.(map[string]any); !ok {
+		return nil, errors.New("the 'sets' member of the response is not a JSON object (RFC 8936, section 2.3)")
+	}
+	return response, nil
+}
+
+// flushAcks sends the pending acknowledgements with requests that ask for no SETs, best effort:
+// a request carries a batch (MaxAckBatch), so there are as many as it takes, until one fails,
+// one leaves as many pending as there were, FlushTime is over or ctx ends; the time that is left
+// is also the most a request waits for its response. What is left is sent with the next poll,
+// by a store that outlives the process, or delivered again by the transmitter.
 func (p *Poller) flushAcks(ctx context.Context) {
 	endpoint := p.endpoint()
 	if endpoint == nil {
 		return
 	}
 	key := p.ackKeyFor(endpoint)
-	if size, err := p.options.AckStore.Size(ctx, key); err != nil || size == 0 {
+	ctx, cancel := context.WithTimeout(ctx, FlushTime)
+	defer cancel()
+	pending, err := p.options.AckStore.Size(ctx, key)
+	if err != nil || pending == 0 {
 		return
 	}
 	if !p.polling.TryLock() {
 		return
 	}
 	defer p.polling.Unlock()
-	if _, err := p.request(ctx, endpoint, key, 0, true); err != nil {
-		p.log.Debug("Could not acknowledge the pending SETs before stopping, they are sent with the next poll", "error", err)
+	for pending > 0 && ctx.Err() == nil {
+		if _, err := p.request(ctx, endpoint, key, 0, true); err != nil {
+			p.log.Debug("Could not acknowledge the pending SETs before stopping, they are sent with the next poll", "error", err)
+			return
+		}
+		left, err := p.options.AckStore.Size(ctx, key)
+		if err != nil || left >= pending {
+			break
+		}
+		pending = left
+	}
+	if pending > 0 {
+		p.log.Debug("Stopping with pending acknowledgements, they are sent with the next poll", "pending", pending)
 		return
 	}
 	p.log.Debug("Acknowledged the pending SETs before stopping")

@@ -56,8 +56,11 @@ sends the status and body it returns (see [Any framework](#any-framework)).
   `exp` and a JWT library's claim validation would reject every SET.
 - **Caches the JWK Set** and fetches it again when a SET names a key it does not know, rate
   limited so that bogus SETs cannot make the receiver flood the transmitter.
-- Accepts only asymmetric signature algorithms (`RS256` by default) and RSA keys of at least 2048
-  bits.
+- Accepts only asymmetric signature algorithms, by default `RS256`, `RS384`, `RS512`, `PS256`,
+  `PS384`, `PS512`, `ES384` and `ES512`, and RSA keys of at least 2048 bits. The algorithms on
+  256-bit elliptic curves (`ES256`, `EdDSA`), which are being deprecated for JOSE, are accepted
+  when `set-validation.accepted-algorithms` lists them, with a warning. A `jti` of more than 255
+  characters, which the stores could not keep, is rejected.
 - Resolves **subjects** (RFC 9493): every simple format, complex subjects, aliases, the `scim`
   format, and the conventions of early SSF drafts and of Keycloak behind explicit modes.
 - Knows the **event types** of SSF, CAEP, RISC and SCIM Events (RFC 9967) by URI and by alias
@@ -69,11 +72,15 @@ sends the status and body it returns (see [Any framework](#any-framework)).
   claim renewal, so a SET another instance is handling is left alone and one abandoned by a crash
   is taken over), hands verified events to the handlers, answers `202`, `400` with an error
   document, `401`, `413`, `500` or `503`. The handlers run detached from the request context and a
-  panic in one is a failed handler, so a transmitter that disconnects does not cancel them.
+  panic in one is a failed handler, so a transmitter that disconnects does not cancel them. The
+  header is checked before the body is read; with several transmitters every one can have an
+  **endpoint of its own** (`push.endpoints`), which knows its header without reading the SET.
 - **Polls for SETs** (RFC 8936): short or long polling, acknowledgements and error reports ride on
   the next request and wait in a `PollAckStore` until it succeeded, invalid SETs are reported with
   their error code, as is a SET listed under another `jti` than its own, `Retry-After` and `429`
-  are honoured, the acknowledgements owed are flushed on shutdown.
+  are honoured, the acknowledgements owed are flushed on shutdown, batch after batch. An answer
+  that is not a poll response (no `sets` object, RFC 8936, section 2.3) fails the poll instead of
+  passing for "no SETs", unless `poll.allow-empty-response` says otherwise.
 - **Discovers the transmitter** from its `.well-known/ssf-configuration`, at the SSF location and
   at the one OpenID providers tend to use, and holds its issuer and endpoints to `https` unless a
   loopback address or `allow-insecure-http` says otherwise.
@@ -82,11 +89,16 @@ sends the status and body it returns (see [Any framework](#any-framework)).
   and the poll endpoint from it, refuses a stream the transmitter created with another issuer,
   validates **verification events** by stream and state, and deletes the stream on shutdown when
   asked. The management and poll endpoints are called with a fixed token or one obtained with the
-  **client credentials grant**, renewed ahead of its expiry and after a `401`.
+  **client credentials grant**, renewed ahead of its expiry and after a `401`. The client
+  authenticates with its secret, with a JWT it signs (`private_key_jwt`), with a JWT of its
+  platform (a Kubernetes service account token, say) or with its TLS client certificate (RFC
+  8705), see [Authenticating without a secret](#authenticating-without-a-secret).
 - **Revokes access tokens and sessions**: `session-revoked` events fill a `TokenRevocationStore`;
   `RevocationMiddleware` rejects tokens with that `sid` or that `sub` issued up to the event. A
-  `SessionTerminator` ends server-side sessions as the event arrives; `SubjectMatches` tells which
-  sessions belong to the subject of an event, `scim` subjects included.
+  `SessionTerminator` ends server-side sessions as the event arrives; `SubjectMatchesWithin` tells
+  which sessions belong to the subject of an event, `scim` subjects included. Both act **only
+  within the issuers the transmitter of the event is responsible for**, see
+  [The issuers of a transmitter](#the-issuers-of-a-transmitter).
 - **Shares its state between instances** with `receiver/sqlstore`: processed SETs, revocations
   and the acknowledgements owed in the tables of the Java library, so that a SET pushed to one
   instance is handled once and acknowledged by whichever instance polls next.
@@ -176,10 +188,89 @@ transmitter returns must carry its issuer, or the stream is not used: its SETs w
 - **`stream.delete-on-shutdown` is for a single instance**: the stream is shared, so the first
   instance to stop deletes it for the others, and the next one to start creates a new stream with
   a new audience.
- Several transmitters go under
+
+Several transmitters go under
 `easyssf.receiver.transmitters.<name>`, each with the same settings; the one at `easyssf.receiver`
 is named `default`, and the push endpoint authenticates each by its own header.
 `receiver.WithTransmitterCustomizer` replaces parts of any transmitter before it is assembled.
+
+### A push endpoint per transmitter
+
+The shared endpoint of a receiver with several transmitters has to read the SET before it knows
+whose `Authorization` header to expect. `easyssf.receiver.push.endpoints: per-transmitter` gives
+every transmitter that delivers by push an endpoint at the endpoint path followed by its name,
+`/ssf/push/default` and `/ssf/push/<name>`; `both` keeps the shared endpoint as well, and `shared`,
+the default, changes nothing. `Receiver.PushEndpoints()` serves what the setting asks for, by the
+path of the request:
+
+```go
+mux.Handle("POST "+rcv.PushEndpointPath(), rcv.PushEndpoints())      // POST /ssf/push
+mux.Handle("POST "+rcv.PushEndpointPath()+"/", rcv.PushEndpoints())  // POST /ssf/push/<name>
+```
+
+The endpoint of a transmitter checks the `expected-auth-header` of that transmitter before it
+reads the body and rejects a valid SET of another transmitter of the receiver with
+`invalid_issuer`; a name that is not the one of a transmitter that pushes is answered with `404`.
+`Receiver.PushHandlerFor(name)` is the handler of one transmitter, to mount it elsewhere, and
+`PushHandler.AuthenticateFor` and `HandleFor` are what a framework without `http.Handler` calls.
+
+### The issuers of a transmitter
+
+A transmitter is responsible for its own issuer, the `iss` of its SETs: the two ready-made
+handlers only act on the sessions and tokens of that issuer, ignore an event whose subject names
+another, with a warning, and hand the issuers to the `SessionTerminator` for the subjects that
+name none (an email address, a session identifier). The signature of a SET proves who sent it,
+not that the sender is responsible for the subject, which matters as soon as a receiver has more
+than one transmitter, the identity providers of the tenants of an application for instance. If a
+transmitter is not the issuer of the tokens and sessions, an SSF service next to the identity
+provider say, tell the receiver which issuers it is responsible for besides its own:
+
+```yaml
+easyssf:
+  receiver:
+    transmitter-issuer: https://ssf.example
+    subject-issuers: [https://idp.example/realms/demo]
+```
+
+Without that, its events are ignored. Your own handlers find the issuers in
+`event.SubjectIssuers()` and ask `event.IsSubjectIssuer(issuer)`; a receiver assembled by hand
+sets `ProcessorOptions.SubjectIssuers`.
+
+### Authenticating without a secret
+
+`easyssf.receiver.oauth2.client-authentication-method` says how the receiver authenticates at the
+token endpoint: `client_secret_basic` (the default) or `client_secret_post` with
+`oauth2.client-secret`, or without a secret:
+
+```yaml
+oauth2:
+  token-uri: https://idp.example/realms/demo/protocol/openid-connect/token
+  client-id: my-app
+  client-authentication-method: private-key-jwt   # RFC 7523
+  private-key-jwt:
+    private-key: file:/etc/ssf/receiver.key        # RSA or EC, PEM; a path or the PEM content
+    key-id: receiver-key                           # optional kid
+    # algorithm: PS256                             # default RS256, or ES256/ES384/ES512 by the curve
+    # audience: https://idp.example/realms/demo    # default the token endpoint
+```
+
+- **`private-key-jwt`** (`private_key_jwt`, OpenID Connect Core 1.0, section 9; RFC 7523): every
+  token request carries a new JWT signed with the key of the receiver, valid for a minute.
+  Encrypted keys are not supported, Go's standard library does not decrypt PKCS #8. A key of the
+  curve P-256 is used with a warning, as `ES256` is being deprecated. In code:
+  `receiver.NewPrivateKeyJWTTokenProvider`.
+- **`client-assertion`**: a JWT the platform issues for the workload, such as the projected
+  service account token of a Kubernetes pod, read from `oauth2.client-assertion.file` with every
+  token request, or provided by a `receiver.ClientAssertionProvider` given with
+  `receiver.WithClientAssertionProvider`. `client-id` is optional. In code:
+  `receiver.NewClientAssertionTokenProvider` with a `receiver.NewFileClientAssertionProvider`.
+- **`tls-client-auth`** (`tls_client_auth` and `self_signed_tls_client_auth`, RFC 8705): the
+  client certificate authenticates, the token request names the client with `client_id`. The
+  certificate is the one of the `*http.Client` given with `receiver.WithHTTPClient`
+  (`tls.Config.Certificates` of its transport); there is no setting for it, as Go has no
+  counterpart of Spring's SSL bundles. The same client calls the transmitter, so
+  certificate-bound access tokens (RFC 8705, section 3) work at the stream management and poll
+  endpoints. In code: `receiver.NewTLSClientAuthTokenProvider`.
 
 Every setting, with its default, is documented on `receiver.Config` and its sub-structs
 (`go doc ./receiver Config`); the keys are those of the
@@ -228,9 +319,13 @@ they are and gin and echo through their adapters.
 
 `PushHandler.Handle(ctx, authorizationHeader, body)` returns a status and an optional JSON body.
 Give it a context that outlives the request so that a transmitter that disconnects does not cancel
-the handlers:
+the handlers, and call `Authenticate` before the body is read, so that a caller without the
+expected header does not make the endpoint read up to 256 KiB:
 
 ```go
+if refused := rcv.PushHandler().Authenticate(authorization); refused != nil {
+    // send refused.Status and refused.Body without reading the body of the request
+}
 response := rcv.PushHandler().Handle(context.WithoutCancel(reqCtx), authorization, body)
 // send response.Status and, if not nil, response.Body as application/json with Content-Language: en
 ```
@@ -262,14 +357,15 @@ dispatches with `receiver.DispatchCaepEvent` when it wants to.
 ### Ending sessions
 
 An application whose sessions are not access tokens (an OIDC client with a session cookie) gives
-the receiver a `SessionTerminator` over its session store; `receiver.SubjectMatches` compares the
-subject of an event with the claims of the ID token a user logged in with:
+the receiver a `SessionTerminator` over its session store; `receiver.SubjectMatchesWithin` compares
+the subject of an event with the claims of the ID token a user logged in with, among the sessions
+of users of the issuers the transmitter of the event is responsible for:
 
 ```go
-func (s *sessions) TerminateSessions(ctx context.Context, subject *ssf.Subject) (int, error) {
+func (s *sessions) TerminateSessions(ctx context.Context, subject *ssf.Subject, issuers []string) (int, error) {
     ended := 0
     for id, session := range s.all() {
-        if receiver.SubjectMatches(subject, session.IDTokenClaims, session.Username) {
+        if receiver.SubjectMatchesWithin(subject, session.IDTokenClaims, session.Username, nil, issuers) {
             s.end(id)
             ended++
         }
@@ -283,6 +379,13 @@ rcv, err := receiver.New(config, receiver.WithSessionTerminator(sessions))
 `easyssf.receiver.session-termination` says which events end which sessions (`CaepSessionRevoked`
 ends the session named, `CaepCredentialChange` all sessions of the user) and how a `scim` subject
 is matched (`externalId` and `id` with `sub`, `userName` with `preferred_username` by default).
+
+The `issuers` are those of [the transmitter of the event](#the-issuers-of-a-transmitter). An event
+whose subject names another issuer does not reach the terminator; for the subjects that name none
+(an email address, a session or opaque identifier, a `scim` resource) `SubjectMatchesWithin` only
+matches claims whose `iss` is one of them, so a session of a login that does not tell its issuer
+is not ended. Pass them on: with `receiver.SubjectMatches`, which matches whatever the issuer, a
+transmitter ends the sessions of the users of another identity provider.
 
 ### Sharing state between instances
 
@@ -325,7 +428,31 @@ ssftest.Eventually(t, 5*time.Second, "the acknowledgement", func() bool { return
 rejected token, `transmitter.SetLongPollHold(d)` a transmitter that holds long polls,
 `ssftest.ClientFor(a, b)` routes to several transmitters, `ssftest.GenerateKey(1024, "weak")` makes
 keys a receiver has to reject, `ssftest.Sign` and `ssftest.SignWith` sign claims with any key and
-algorithm, `ssftest.Unsigned` makes an `alg: none` token.
+algorithm, `ssftest.Unsigned` makes an `alg: none` token. `transmitter.PublishJWKs` publishes keys
+of any type, for a transmitter that does not sign with RSA, and
+`transmitter.PushAuthorizationHeader(streamID)` returns the `Authorization` header the receiver
+set for a stream, which the stream configurations the transmitter returns do not contain.
+
+The client authenticates with `ssftest.ClientSecret` by default. For a receiver that authenticates
+without a secret, `transmitter.RequirePrivateKeyJWT(publicKey)` makes the token endpoint verify a
+signed assertion (`private_key_jwt`), and
+`transmitter.RequireClientAssertion(issuer, subject, issuerKey)` one that a platform issued, such
+as a Kubernetes service account token, which `transmitter.SignClientAssertion` makes. Mutual TLS
+needs a handshake, which the in-process client does not have: serve the transmitter over TLS on a
+loopback port and name the certificate of the client:
+
+```go
+transmitter := ssftest.New()
+client := ssftest.NewTLSIdentity("receiver")
+server := transmitter.StartTLS(ssftest.NewTLSIdentity("transmitter", transmitter.Host()), client)
+defer server.Close()
+transmitter.RequireClientCertificate(client.Certificate)
+rcv, err := receiver.New(config, receiver.WithHTTPClient(server.Client(client))) // presents the certificate
+```
+
+The transmitter keeps its issuer, issues its token to that certificate only and accepts the token
+at the stream management and poll endpoints only with it (RFC 8705, sections 2 and 3).
+`transmitter.ClientAuthenticationFailures()` tells why a client was refused.
 
 A SET of your own is built with `ssf.NewSET` and signed with `ssf/signing`, which the test
 transmitter uses too (`transmitter.Signer()`):
@@ -362,7 +489,7 @@ cd conformance && EASYSSF_CONFORMANCE_TESTS=true go test -run Plan -timeout 60m 
 ```
 
 See [`conformance/README.md`](conformance/README.md) for the plans, the suite image
-(`release-v5.3.2`, pinned by digest, the same as in the Java, .NET and Rust repositories) and
+(`release-v5.3.5`, pinned by digest, the same as in the Java, .NET and Rust repositories) and
 manual runs against a suite of your own.
 
 ## Not included (yet)
@@ -371,7 +498,7 @@ manual runs against a suite of your own.
   for tests and small senders; the stream management and delivery of a transmitter are not here.
 - An OpenTelemetry or Prometheus implementation of `Metrics`; it is a small interface, implement
   it over your meter.
-- Session integrations for gorilla/sessions or scs; `SessionTerminator` and `SubjectMatches` are
+- Session integrations for gorilla/sessions or scs; `SessionTerminator` and `SubjectMatchesWithin` are
   what one needs, see `examples/oidc-client/sessions.go`.
 
 ## Build

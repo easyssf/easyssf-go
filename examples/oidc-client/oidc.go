@@ -41,7 +41,7 @@ type LoggedInUser struct {
 	Username string
 	Email    string
 	IDToken  string
-	// Claims are the claims of the ID token, for receiver.SubjectMatches.
+	// Claims are the claims of the ID token, for receiver.SubjectMatchesWithin.
 	Claims ssf.Claims
 }
 

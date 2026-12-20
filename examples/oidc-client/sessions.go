@@ -81,14 +81,16 @@ func (s *Sessions) End(w http.ResponseWriter, session *Session) {
 }
 
 // TerminateSessions implements receiver.SessionTerminator: ends the sessions whose user the
-// subject of the event names, as the event arrives. receiver.SubjectMatches compares the subject
-// with the claims of the ID token the user logged in with.
-func (s *Sessions) TerminateSessions(_ context.Context, subject *ssf.Subject) (int, error) {
+// subject of the event names, as the event arrives. receiver.SubjectMatchesWithin compares the
+// subject with the claims of the ID token the user logged in with, among the sessions of users of
+// the issuers the transmitter of the event is responsible for: a subject that names no issuer,
+// an email address for instance, does not end the session of a user of another identity provider.
+func (s *Sessions) TerminateSessions(_ context.Context, subject *ssf.Subject, issuers []string) (int, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	terminated := 0
 	for id, session := range s.sessions {
-		if session.User != nil && receiver.SubjectMatches(subject, session.User.Claims, session.User.Username) {
+		if session.User != nil && receiver.SubjectMatchesWithin(subject, session.User.Claims, session.User.Username, nil, issuers) {
 			delete(s.sessions, id)
 			terminated++
 		}

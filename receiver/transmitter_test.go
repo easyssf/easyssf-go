@@ -3,12 +3,27 @@ package receiver_test
 // SsfTransmittersTests and SsfTransmitterTests of the Java library.
 
 import (
+	"bytes"
+	"context"
+	"crypto/ecdsa"
+	"crypto/ed25519"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/x509"
+	"encoding/base64"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
+	"github.com/go-jose/go-jose/v4"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -430,5 +445,514 @@ func TestBoundsResponsesToFourMiBByDefault(t *testing.T) {
 	transport := &sized{size: int(receiver.DefaultMaxResponseSize) + 1}
 	if _, err := sizedResolver(t, transport, 0).Resolve(ctx); !errors.Is(err, receiver.ErrResponseTooLarge) {
 		t.Fatalf("%v", err)
+	}
+}
+
+// ClientCredentialsSsfTransmitterTokenProviderTests and ClientAuthenticationEndToEndTests: client
+// authentication without a secret
+
+// tokenRequests records the form of every token request on its way to the transmitter.
+type tokenRequests struct {
+	mu     sync.Mutex
+	forms  []url.Values
+	basics []string
+}
+
+func (r *tokenRequests) client(test *ssftest.TestTransmitter) *http.Client {
+	return &http.Client{Transport: roundTripperFunc(func(request *http.Request) (*http.Response, error) {
+		if request.URL.String() == test.TokenURL() {
+			body, _ := io.ReadAll(request.Body)
+			form, _ := url.ParseQuery(string(body))
+			r.mu.Lock()
+			r.forms = append(r.forms, form)
+			r.basics = append(r.basics, request.Header.Get("Authorization"))
+			r.mu.Unlock()
+			request.Body = io.NopCloser(strings.NewReader(string(body)))
+		}
+		return test.Client.Transport.RoundTrip(request)
+	})}
+}
+
+func (r *tokenRequests) last() url.Values {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.forms[len(r.forms)-1]
+}
+
+func tokenURLOf(test *ssftest.TestTransmitter) *url.URL {
+	u, _ := url.Parse(test.TokenURL())
+	return u
+}
+
+func publicJWK(key any, kid string) jose.JSONWebKey {
+	switch k := key.(type) {
+	case *rsa.PrivateKey:
+		return jose.JSONWebKey{Key: &k.PublicKey, KeyID: kid}
+	case *ecdsa.PrivateKey:
+		return jose.JSONWebKey{Key: &k.PublicKey, KeyID: kid}
+	}
+	panic("unexpected key")
+}
+
+func TestBasicCredentialsAreFormEncodedBeforeTheyAreJoined(t *testing.T) {
+	test := ssftest.New()
+	requests := &tokenRequests{}
+	provider := receiver.NewClientCredentialsTokenProvider(requests.client(test), tokenURLOf(test), "app/1:x", "s+c%r t", receiver.DefaultClientCredentialsOptions())
+	_, _ = provider.AccessToken(ctx)
+	// RFC 6749, section 2.3.1
+	expected := "Basic " + base64.StdEncoding.EncodeToString([]byte("app%2F1%3Ax:s%2Bc%25r+t"))
+	if requests.basics[0] != expected {
+		t.Fatalf("%q", requests.basics[0])
+	}
+}
+
+func TestClientAuthenticatingWithItsCertificateSendsItsIDAndNoSecret(t *testing.T) {
+	test := ssftest.New()
+	requests := &tokenRequests{}
+	provider := receiver.NewTLSClientAuthTokenProvider(requests.client(test), tokenURLOf(test), ssftest.ClientID, receiver.DefaultClientCredentialsOptions())
+	// the in-process client has no handshake and so no certificate: refused, but asked properly
+	if _, err := provider.AccessToken(ctx); !receiver.IsTransmitterUnavailable(err) {
+		t.Fatal(err)
+	}
+	form := requests.last()
+	if form.Get("client_id") != ssftest.ClientID || form.Has("client_secret") || form.Has("client_assertion") || requests.basics[0] != "" ||
+		form.Get("grant_type") != "client_credentials" {
+		t.Fatalf("%v %q", form, requests.basics[0])
+	}
+}
+
+func TestPrivateKeyJWTNeedsAKeyAndAnAlgorithmThatFitsIt(t *testing.T) {
+	test := ssftest.New()
+	options := receiver.DefaultClientCredentialsOptions()
+	newProvider := func(key any, algorithm jose.SignatureAlgorithm) error {
+		options.ClientAssertionAlgorithm = algorithm
+		_, err := receiver.NewPrivateKeyJWTTokenProvider(test.Client, tokenURLOf(test), ssftest.ClientID, key, "", options)
+		return err
+	}
+	_, ed25519Key, _ := ed25519.GenerateKey(rand.Reader)
+	rsaKey, p384 := ssftest.SharedKey().Key, ecKey(t, elliptic.P384())
+	if newProvider(nil, "") == nil || newProvider(ed25519Key, "") == nil || newProvider("secret", "") == nil {
+		t.Fatal("an RSA or EC key")
+	}
+	if newProvider(rsaKey, jose.ES256) == nil || newProvider(p384, jose.RS256) == nil || newProvider(p384, jose.ES256) == nil || newProvider(rsaKey, jose.HS256) == nil {
+		t.Fatal("an algorithm that fits the key")
+	}
+	for _, algorithm := range []jose.SignatureAlgorithm{"", jose.RS256, jose.RS384, jose.RS512, jose.PS256, jose.PS384, jose.PS512} {
+		if err := newProvider(rsaKey, algorithm); err != nil {
+			t.Fatalf("%s: %v", algorithm, err)
+		}
+	}
+	if err := newProvider(p384, jose.ES384); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := receiver.NewPrivateKeyJWTTokenProvider(test.Client, tokenURLOf(test), " ", rsaKey, "", receiver.DefaultClientCredentialsOptions()); err == nil {
+		t.Fatal("a client id")
+	}
+}
+
+func assertionOf(t *testing.T, form url.Values) (jose.Header, ssf.Claims) {
+	t.Helper()
+	if form.Get("client_assertion_type") != "urn:ietf:params:oauth:client-assertion-type:jwt-bearer" {
+		t.Fatalf("%v", form)
+	}
+	jws, err := jose.ParseSignedCompact(form.Get("client_assertion"), []jose.SignatureAlgorithm{jose.RS256, jose.PS384, jose.ES256, jose.ES384, jose.ES512})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return jws.Signatures[0].Header, ssftest.ClaimsOf(form.Get("client_assertion"))
+}
+
+func TestPrivateKeyJWTSendsANewSignedAssertionWithEveryTokenRequest(t *testing.T) {
+	test := ssftest.New()
+	key := ssftest.SharedKey().Key
+	test.RequirePrivateKeyJWT(publicJWK(key, "receiver-key"))
+	requests := &tokenRequests{}
+	provider, err := receiver.NewPrivateKeyJWTTokenProvider(requests.client(test), tokenURLOf(test), ssftest.ClientID, key, "receiver-key", receiver.DefaultClientCredentialsOptions())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if token, err := provider.AccessToken(ctx); err != nil || token != ssftest.AccessToken {
+		t.Fatalf("%v %v", err, test.ClientAuthenticationFailures())
+	}
+	header, claims := assertionOf(t, requests.last())
+	issuedAt, _ := ssf.Int64(claims["iat"])
+	expiresAt, _ := ssf.Int64(claims["exp"])
+	if header.Algorithm != "RS256" || header.KeyID != "receiver-key" || claims["iss"] != ssftest.ClientID || claims["sub"] != ssftest.ClientID ||
+		claims["aud"] != test.TokenURL() || claims["jti"] == "" || expiresAt-issuedAt != 60 {
+		t.Fatalf("%+v %v", header, claims)
+	}
+	if requests.last().Get("client_id") != ssftest.ClientID || requests.last().Has("client_secret") || requests.basics[0] != "" {
+		t.Fatalf("%v", requests.last())
+	}
+	// the transmitter takes an assertion once: the next token request carries a new one
+	provider.Invalidate()
+	if _, err := provider.AccessToken(ctx); err != nil {
+		t.Fatalf("%v %v", err, test.ClientAuthenticationFailures())
+	}
+	if _, again := assertionOf(t, requests.last()); again["jti"] == claims["jti"] {
+		t.Fatal("a new jti")
+	}
+}
+
+func TestPrivateKeyJWTAlgorithmFollowsTheKeyAndAudienceAndAlgorithmAreConfigurable(t *testing.T) {
+	test := ssftest.New()
+	for curve, algorithm := range map[elliptic.Curve]string{elliptic.P256(): "ES256", elliptic.P384(): "ES384", elliptic.P521(): "ES512"} {
+		key := ecKey(t, curve)
+		test.RequirePrivateKeyJWT(publicJWK(key, ""))
+		requests := &tokenRequests{}
+		var log bytes.Buffer
+		options := receiver.DefaultClientCredentialsOptions()
+		options.Log = slog.New(slog.NewTextHandler(&log, nil))
+		provider, err := receiver.NewPrivateKeyJWTTokenProvider(requests.client(test), tokenURLOf(test), ssftest.ClientID, key, "", options)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := provider.AccessToken(ctx); err != nil {
+			t.Fatalf("%s: %v %v", algorithm, err, test.ClientAuthenticationFailures())
+		}
+		if header, _ := assertionOf(t, requests.last()); header.Algorithm != algorithm || header.KeyID != "" {
+			t.Fatalf("%+v", header)
+		}
+		// ES256 is being deprecated: used with a warning
+		if warned := strings.Contains(log.String(), "256-bit elliptic curves"); warned != (algorithm == "ES256") {
+			t.Fatalf("%s: %q", algorithm, log.String())
+		}
+	}
+	key := ssftest.SharedKey().Key
+	test.RequirePrivateKeyJWT(publicJWK(key, ""))
+	requests := &tokenRequests{}
+	options := receiver.DefaultClientCredentialsOptions()
+	options.ClientAssertionAlgorithm = jose.PS384
+	// an authorization server that expects its issuer as the audience
+	options.ClientAssertionAudience = test.Issuer()
+	provider, err := receiver.NewPrivateKeyJWTTokenProvider(requests.client(test), tokenURLOf(test), ssftest.ClientID, key, "", options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := provider.AccessToken(ctx); err != nil {
+		t.Fatalf("%v %v", err, test.ClientAuthenticationFailures())
+	}
+	if header, claims := assertionOf(t, requests.last()); header.Algorithm != "PS384" || claims["aud"] != test.Issuer() {
+		t.Fatalf("%+v %v", header, claims)
+	}
+}
+
+func TestAssertionSignedWithAnotherKeyThanTheOneOfTheClientIsRefused(t *testing.T) {
+	test := ssftest.New()
+	test.RequirePrivateKeyJWT(publicJWK(ecKey(t, elliptic.P384()), ""))
+	provider, err := receiver.NewPrivateKeyJWTTokenProvider(test.Client, tokenURLOf(test), ssftest.ClientID, ecKey(t, elliptic.P384()), "", receiver.DefaultClientCredentialsOptions())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := provider.AccessToken(ctx); !receiver.IsTransmitterUnavailable(err) {
+		t.Fatal(err)
+	}
+	// nor is a client with a secret taken where an assertion is required
+	if _, err := tokenProvider(t, test).AccessToken(ctx); !receiver.IsTransmitterUnavailable(err) {
+		t.Fatal(err)
+	}
+	failures := test.ClientAuthenticationFailures()
+	if len(failures) != 2 || !strings.Contains(failures[0], "not signed with a key of the client") || !strings.Contains(failures[1], "client_assertion") {
+		t.Fatalf("%q", failures)
+	}
+	// an assertion for another audience
+	key := ecKey(t, elliptic.P384())
+	test.RequirePrivateKeyJWT(publicJWK(key, ""))
+	options := receiver.DefaultClientCredentialsOptions()
+	options.ClientAssertionAudience = "https://another-server.example"
+	elsewhere, _ := receiver.NewPrivateKeyJWTTokenProvider(test.Client, tokenURLOf(test), ssftest.ClientID, key, "", options)
+	if _, err := elsewhere.AccessToken(ctx); !receiver.IsTransmitterUnavailable(err) {
+		t.Fatal(err)
+	}
+}
+
+func TestFailsWithoutClientAssertionAndAsksForItAgain(t *testing.T) {
+	test := ssftest.New()
+	platform := ssftest.GenerateKey(2048, "cluster")
+	const cluster, account = "https://kubernetes.example", "system:serviceaccount:apps:receiver"
+	test.RequireClientAssertion(cluster, account, platform.PublicJWK())
+	var asked atomic.Int32
+	var assertion atomic.Pointer[string]
+	assertions := receiver.ClientAssertionProviderFunc(func(context.Context) (string, error) {
+		asked.Add(1)
+		if current := assertion.Load(); current != nil {
+			return *current, nil
+		}
+		return "", errors.New("the platform has not issued the token yet")
+	})
+	requests := &tokenRequests{}
+	provider := receiver.NewClientAssertionTokenProvider(requests.client(test), tokenURLOf(test), "", assertions, receiver.DefaultClientCredentialsOptions())
+	if _, err := provider.AccessToken(ctx); !receiver.IsTransmitterUnavailable(err) || test.Requests() != 0 {
+		t.Fatalf("fails like an unavailable token endpoint, without a request: %v", err)
+	}
+	blank := "  "
+	assertion.Store(&blank)
+	if _, err := provider.AccessToken(ctx); !receiver.IsTransmitterUnavailable(err) || test.Requests() != 0 {
+		t.Fatal(err)
+	}
+	issued := test.SignClientAssertion(platform, cluster, account, time.Now().Add(time.Hour))
+	assertion.Store(&issued)
+	if token, err := provider.AccessToken(ctx); err != nil || token != ssftest.AccessToken || asked.Load() != 3 {
+		t.Fatalf("%v %v", err, test.ClientAuthenticationFailures())
+	}
+	// the assertion alone tells the client: no client_id
+	if form := requests.last(); form.Has("client_id") || form.Get("client_assertion") != issued {
+		t.Fatalf("%v", form)
+	}
+	// the token of a platform is presented until the platform replaces it
+	provider.Invalidate()
+	if _, err := provider.AccessToken(ctx); err != nil {
+		t.Fatalf("%v %v", err, test.ClientAuthenticationFailures())
+	}
+}
+
+func TestClientAssertionIsReadFromTheFileForEveryTokenRequest(t *testing.T) {
+	test := ssftest.New()
+	platform := ssftest.GenerateKey(2048, "cluster")
+	const cluster, account = "https://kubernetes.example", "system:serviceaccount:apps:receiver"
+	test.RequireClientAssertion(cluster, account, platform.PublicJWK())
+	file := filepath.Join(t.TempDir(), "token")
+	requests := &tokenRequests{}
+	provider := receiver.NewClientAssertionTokenProvider(requests.client(test), tokenURLOf(test), ssftest.ClientID, receiver.NewFileClientAssertionProvider(file), receiver.DefaultClientCredentialsOptions())
+	// the file need not exist yet
+	if _, err := provider.AccessToken(ctx); !receiver.IsTransmitterUnavailable(err) {
+		t.Fatal(err)
+	}
+	// an expired token, an empty file, the token of another workload, of another platform
+	other := ssftest.GenerateKey(2048, "other-cluster")
+	for _, content := range []string{
+		test.SignClientAssertion(platform, cluster, account, time.Now().Add(-time.Minute)),
+		"\n",
+		test.SignClientAssertion(platform, cluster, "system:serviceaccount:apps:other", time.Now().Add(time.Hour)),
+		test.SignClientAssertion(other, cluster, account, time.Now().Add(time.Hour)),
+	} {
+		_ = os.WriteFile(file, []byte(content), 0o600)
+		if _, err := provider.AccessToken(ctx); !receiver.IsTransmitterUnavailable(err) {
+			t.Fatalf("%q: %v", content, err)
+		}
+	}
+	// the platform replaces the token
+	replaced := test.SignClientAssertion(platform, cluster, account, time.Now().Add(time.Hour))
+	_ = os.WriteFile(file, []byte(replaced+"\n"), 0o600)
+	if token, err := provider.AccessToken(ctx); err != nil || token != ssftest.AccessToken {
+		t.Fatalf("%v %v", err, test.ClientAuthenticationFailures())
+	}
+	if form := requests.last(); form.Get("client_assertion") != replaced || form.Get("client_id") != ssftest.ClientID {
+		t.Fatalf("%v", form)
+	}
+}
+
+// mutualTLS is a transmitter that serves over TLS and requires the certificate of the receiver.
+func mutualTLS(t *testing.T) (*ssftest.TestTransmitter, *ssftest.TLSServer, *ssftest.TLSIdentity) {
+	t.Helper()
+	test := ssftest.New()
+	identity := ssftest.NewTLSIdentity("receiver")
+	server := test.StartTLS(ssftest.NewTLSIdentity("transmitter", test.Host()), identity)
+	t.Cleanup(server.Close)
+	test.RequireClientCertificate(identity.Certificate)
+	return test, server, identity
+}
+
+func TestClientWithoutCertificateGetsNoToken(t *testing.T) {
+	test, server, _ := mutualTLS(t)
+	provider := receiver.NewTLSClientAuthTokenProvider(server.Client(nil), tokenURLOf(test), ssftest.ClientID, receiver.DefaultClientCredentialsOptions())
+	if _, err := provider.AccessToken(ctx); !receiver.IsTransmitterUnavailable(err) {
+		t.Fatal(err)
+	}
+	if failures := test.ClientAuthenticationFailures(); len(failures) != 1 || failures[0] != "The client presented no certificate" {
+		t.Fatalf("%q", failures)
+	}
+}
+
+func TestClientWithACertificateTheTransmitterDoesNotTrustGetsNoToken(t *testing.T) {
+	test, server, _ := mutualTLS(t)
+	stranger := ssftest.NewTLSIdentity("stranger")
+	provider := receiver.NewTLSClientAuthTokenProvider(server.Client(stranger), tokenURLOf(test), ssftest.ClientID, receiver.DefaultClientCredentialsOptions())
+	// the handshake fails
+	if _, err := provider.AccessToken(ctx); !receiver.IsTransmitterUnavailable(err) || test.TokenRequests() != 0 {
+		t.Fatal(err)
+	}
+}
+
+func TestAccessTokenIsOfNoUseToAClientWithoutTheCertificateItIsBoundTo(t *testing.T) {
+	test, server, identity := mutualTLS(t)
+	tokens := receiver.NewTLSClientAuthTokenProvider(server.Client(identity), tokenURLOf(test), ssftest.ClientID, receiver.DefaultClientCredentialsOptions())
+	token, err := tokens.AccessToken(ctx)
+	if err != nil {
+		t.Fatalf("%v %v", err, test.ClientAuthenticationFailures())
+	}
+	// RFC 8705, section 3: with the token, but without the certificate
+	resolver, err := receiver.NewMetadataResolver(test.Issuer(), nil, server.Client(nil), receiver.URIPolicy{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := receiver.NewStreamClient(resolver, server.Client(nil), receiver.FixedToken(token)).Streams(ctx); receiver.StreamStatusOf(err) != 401 {
+		t.Fatal(err)
+	}
+	if _, err := receiver.NewStreamClient(resolver, server.Client(identity), receiver.FixedToken(token)).Streams(ctx); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// receiverThatPolls is the configuration of a receiver that registers its stream and polls.
+func receiverThatPolls(test *ssftest.TestTransmitter) receiver.Config {
+	config := receiver.DefaultConfig()
+	config.TransmitterIssuer = test.Issuer()
+	config.DeliveryMethod = "poll"
+	config.OAuth2.TokenURI = test.TokenURL()
+	config.OAuth2.ClientID = ssftest.ClientID
+	config.Stream.Management = receiver.StreamManagementReceiver
+	config.Poll.Interval = receiver.D(50 * time.Millisecond)
+	return config
+}
+
+// registersItsStreamAndPolls runs a receiver from the token request to an acknowledged SET.
+func registersItsStreamAndPolls(t *testing.T, test *ssftest.TestTransmitter, config receiver.Config, opts ...receiver.Option) {
+	t.Helper()
+	r := &recorder{}
+	rcv, err := receiver.New(config, append([]receiver.Option{receiver.WithHandler(r)}, opts...)...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rcv.Start(ctx)
+	defer rcv.Stop(ctx)
+	ssftest.Eventually(t, 5*time.Second, "the stream", func() bool { return len(test.Streams()) > 0 })
+	claims := test.SetClaims("CaepSessionRevoked", alice(test))
+	claims["aud"] = ssf.Audiences(test.Streams()[0]["aud"])[0]
+	test.QueueSet(test.SignSET(claims))
+	ssftest.Eventually(t, 5*time.Second, "the acknowledged SET", func() bool { return r.count.Load() == 1 && len(test.AcknowledgedSets()) == 1 })
+	if failures := test.ClientAuthenticationFailures(); len(failures) != 0 {
+		t.Fatalf("%q", failures)
+	}
+}
+
+func TestReceiverWithACertificateRegistersItsStreamAndPolls(t *testing.T) {
+	test, server, identity := mutualTLS(t)
+	config := receiverThatPolls(test)
+	config.OAuth2.ClientAuthenticationMethod = "tls-client-auth"
+	// the HTTP client presents the certificate, to the token endpoint and to the transmitter
+	registersItsStreamAndPolls(t, test, config, receiver.WithHTTPClient(server.Client(identity)))
+}
+
+func TestReceiverWithAnRSAKeyRegistersItsStreamAndPolls(t *testing.T) {
+	test := ssftest.New()
+	key := ssftest.SharedKey().Key
+	test.RequirePrivateKeyJWT(publicJWK(key, "receiver-key"))
+	config := receiverThatPolls(test)
+	config.OAuth2.ClientAuthenticationMethod = "private-key-jwt"
+	// the PEM content itself
+	config.OAuth2.PrivateKeyJWT.PrivateKey = string(pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(key)}))
+	config.OAuth2.PrivateKeyJWT.KeyID = "receiver-key"
+	config.OAuth2.PrivateKeyJWT.Algorithm = "PS256"
+	registersItsStreamAndPolls(t, test, config, receiver.WithHTTPClient(test.Client))
+}
+
+func TestReceiverWithAnECKeyRegistersItsStreamAndPolls(t *testing.T) {
+	test := ssftest.New()
+	key := ecKey(t, elliptic.P384())
+	test.RequirePrivateKeyJWT(publicJWK(key, ""))
+	der, err := x509.MarshalPKCS8PrivateKey(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// the location of the key
+	file := filepath.Join(t.TempDir(), "receiver.key")
+	_ = os.WriteFile(file, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der}), 0o600)
+	config := receiverThatPolls(test)
+	config.OAuth2.ClientAuthenticationMethod = "private_key_jwt"
+	config.OAuth2.PrivateKeyJWT.PrivateKey = "file:" + file
+	registersItsStreamAndPolls(t, test, config, receiver.WithHTTPClient(test.Client))
+}
+
+func TestReceiverWithAnAssertionOfThePlatformRegistersItsStreamAndPolls(t *testing.T) {
+	test := ssftest.New()
+	platform := ssftest.GenerateKey(2048, "cluster")
+	const cluster, account = "https://kubernetes.example", "system:serviceaccount:apps:receiver"
+	test.RequireClientAssertion(cluster, account, platform.PublicJWK())
+	file := filepath.Join(t.TempDir(), "token")
+	_ = os.WriteFile(file, []byte(test.SignClientAssertion(platform, cluster, account, time.Now().Add(time.Hour))), 0o600)
+	config := receiverThatPolls(test)
+	config.OAuth2.ClientAuthenticationMethod = "client-assertion"
+	config.OAuth2.ClientAssertion.File = file
+	registersItsStreamAndPolls(t, test, config, receiver.WithHTTPClient(test.Client))
+	// or from a provider of the application, without a client id
+	test.Reset()
+	config.OAuth2.ClientAssertion.File, config.OAuth2.ClientID = "", ""
+	if _, err := receiver.New(config, receiver.WithHTTPClient(test.Client)); err == nil || !strings.Contains(err.Error(), "oauth2.client-assertion.file") {
+		t.Fatalf("neither a file nor a provider: %v", err)
+	}
+	provider := receiver.ClientAssertionProviderFunc(func(context.Context) (string, error) {
+		return test.SignClientAssertion(platform, cluster, account, time.Now().Add(time.Hour)), nil
+	})
+	registersItsStreamAndPolls(t, test, config, receiver.WithHTTPClient(test.Client), receiver.WithClientAssertionProvider(provider))
+}
+
+func TestPrivateKeyThatCannotBeReadFailsTheStartWithoutShowingIt(t *testing.T) {
+	test := ssftest.New()
+	config := receiverThatPolls(test)
+	config.OAuth2.ClientAuthenticationMethod = "private-key-jwt"
+	if err := config.Validate(); err == nil || !strings.Contains(err.Error(), "oauth2.private-key-jwt.private-key") {
+		t.Fatalf("the key is required: %v", err)
+	}
+	for _, key := range []string{
+		"-----BEGIN PRIVATE KEY-----\nc2VjcmV0\n-----END PRIVATE KEY-----\n",
+		"-----BEGIN ENCRYPTED PRIVATE KEY-----\nc2VjcmV0\n-----END ENCRYPTED PRIVATE KEY-----\n",
+		filepath.Join(t.TempDir(), "missing.key"),
+	} {
+		config.OAuth2.PrivateKeyJWT.PrivateKey = key
+		_, err := receiver.New(config, receiver.WithHTTPClient(test.Client))
+		if err == nil || !strings.Contains(err.Error(), "oauth2.private-key-jwt.private-key") || strings.Contains(err.Error(), "c2VjcmV0") {
+			t.Fatalf("%v", err)
+		}
+	}
+	config.OAuth2.PrivateKeyJWT.Algorithm = "HS256"
+	if err := config.Validate(); err == nil || !strings.Contains(err.Error(), "oauth2.private-key-jwt.algorithm") {
+		t.Fatal(err)
+	}
+}
+
+// SsfTransmittersTests: the issuers a transmitter is responsible for
+
+func TestTransmitterIsResponsibleForItsOwnIssuerUnlessGivenOthers(t *testing.T) {
+	first := ssftest.WithMetadata(ssftest.MetadataSSF, "first.example")
+	second := ssftest.WithMetadata(ssftest.MetadataSSF, "second.example")
+	config := receiver.DefaultConfig()
+	config.TransmitterIssuer = first.Issuer()
+	config.ExpectedAudience = ssftest.Audience
+	other := receiver.DefaultTransmitterConfig()
+	other.TransmitterIssuer = second.Issuer()
+	other.ExpectedAudience = ssftest.Audience
+	// an SSF service next to the identity provider that issues the tokens
+	other.SubjectIssuers = []string{idp, " "}
+	config.Transmitters = map[string]receiver.TransmitterConfig{"second": other}
+	var mu sync.Mutex
+	told := map[string][]string{}
+	handler := receiver.HandlerFunc(func(_ context.Context, event *receiver.Context) error {
+		mu.Lock()
+		defer mu.Unlock()
+		told[event.EventToken().Issuer()] = event.SubjectIssuers()
+		return nil
+	})
+	rcv, err := receiver.New(config, receiver.WithHTTPClient(ssftest.ClientFor(first, second)), receiver.WithHandler(handler))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rcv.Transmitter("default").SubjectIssuers) != 0 || len(rcv.Transmitter("second").SubjectIssuers) != 1 {
+		t.Fatalf("%v", rcv.Transmitter("second").SubjectIssuers)
+	}
+	// both transmitters name alice of the identity provider; only the second speaks for it
+	for _, transmitter := range []*ssftest.TestTransmitter{first, second} {
+		set := []byte(transmitter.Set("CaepSessionRevoked", ssf.IssSub(idp, "alice-of-"+transmitter.Host())))
+		if response := rcv.PushHandler().Handle(ctx, "", set); !response.IsAccepted() {
+			t.Fatalf("%+v", response)
+		}
+	}
+	if len(told[first.Issuer()]) != 1 || told[first.Issuer()][0] != first.Issuer() ||
+		len(told[second.Issuer()]) != 2 || told[second.Issuer()][0] != second.Issuer() || told[second.Issuer()][1] != idp {
+		t.Fatalf("%v", told)
+	}
+	if revoked(t, rcv.TokenRevocationStore(), receiver.TokenClaims{Issuer: idp, Subject: "alice-of-first.example"}) ||
+		!revoked(t, rcv.TokenRevocationStore(), receiver.TokenClaims{Issuer: idp, Subject: "alice-of-second.example"}) {
+		t.Fatal("the tenant of the first transmitter revoked the tokens of a user of another issuer")
 	}
 }

@@ -32,6 +32,8 @@ func TestSessionRevokedEventEndsTheLocalSession(t *testing.T) {
 	config := receiver.DefaultConfig()
 	config.TransmitterIssuer = transmitter.Issuer()
 	config.ExpectedAudience = ssftest.Audience
+	// the test transmitter is not the identity provider the users logged in at
+	config.SubjectIssuers = []string{idp}
 	rcv, err := receiver.New(config, receiver.WithHTTPClient(transmitter.Client), receiver.WithSessionTerminator(sessions))
 	if err != nil {
 		t.Fatal(err)

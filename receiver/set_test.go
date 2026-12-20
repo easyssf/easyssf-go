@@ -3,8 +3,15 @@ package receiver_test
 // NimbusSsfSetVerifierTests of the Java library.
 
 import (
+	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"github.com/easyssf/easyssf-go/ssf/signing"
+	"log/slog"
 	"net/url"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -134,7 +141,9 @@ func TestRejectsAlgorithmThatIsNotAccepted(t *testing.T) {
 	transmitter := ssftest.New()
 	claims := transmitter.SetClaims("CaepSessionRevoked", alice(transmitter))
 	set := ssftest.SignWith(transmitter.Key(), jose.RS512, ssftest.SecEventJWTType, claims)
-	if _, err := verifier(t, transmitter).Verify(ctx, set); code(t, err) != receiver.InvalidKey {
+	rs256 := options()
+	rs256.AcceptedAlgorithms = []jose.SignatureAlgorithm{jose.RS256}
+	if _, err := verifierWith(t, transmitter, rs256).Verify(ctx, set); code(t, err) != receiver.InvalidKey {
 		t.Fatal(err)
 	}
 	accepting := options()
@@ -375,5 +384,91 @@ func TestJWKSetLocationIsResolvedFromTheMetadataOnFirstUse(t *testing.T) {
 	}
 	if transmitter.Requests() != 2 {
 		t.Fatal("both are cached")
+	}
+}
+
+// signEC signs the claims as a SET with an ECDSA key under the kid "ec".
+func signEC(t *testing.T, key *ecdsa.PrivateKey, algorithm jose.SignatureAlgorithm, claims ssf.Claims) string {
+	t.Helper()
+	signer, err := signing.NewSigner(key, algorithm, "ec")
+	if err != nil {
+		t.Fatal(err)
+	}
+	set, err := signer.Sign(claims)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return set
+}
+
+func ecKey(t *testing.T, curve elliptic.Curve) *ecdsa.PrivateKey {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(curve, rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return key
+}
+
+func TestAcceptsRSAAndTheLargerCurvesByDefault(t *testing.T) {
+	transmitter := ssftest.New()
+	claims := transmitter.SetClaims("CaepSessionRevoked", alice(transmitter))
+	for _, algorithm := range []jose.SignatureAlgorithm{jose.RS256, jose.RS384, jose.RS512, jose.PS256, jose.PS384, jose.PS512} {
+		if _, err := verifier(t, transmitter).Verify(ctx, ssftest.SignWith(transmitter.Key(), algorithm, ssftest.SecEventJWTType, claims)); err != nil {
+			t.Fatalf("%s: %v", algorithm, err)
+		}
+	}
+	p384, p256 := ecKey(t, elliptic.P384()), ecKey(t, elliptic.P256())
+	transmitter.PublishJWKs(jose.JSONWebKey{Key: &p384.PublicKey, KeyID: "ec", Use: "sig"})
+	if _, err := verifier(t, transmitter).Verify(ctx, signEC(t, p384, jose.ES384, claims)); err != nil {
+		t.Fatalf("ES384: %v", err)
+	}
+	// the algorithms on 256-bit curves are being deprecated: only when asked for, with a warning
+	transmitter.PublishJWKs(jose.JSONWebKey{Key: &p256.PublicKey, KeyID: "ec", Use: "sig"})
+	es256 := signEC(t, p256, jose.ES256, claims)
+	if _, err := verifier(t, transmitter).Verify(ctx, es256); code(t, err) != receiver.InvalidKey {
+		t.Fatal(err)
+	}
+	var log bytes.Buffer
+	asked := options()
+	asked.AcceptedAlgorithms = []jose.SignatureAlgorithm{jose.RS256, jose.ES256}
+	asked.Log = slog.New(slog.NewTextHandler(&log, nil))
+	if _, err := verifierWith(t, transmitter, asked).Verify(ctx, es256); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(log.String(), "256-bit elliptic curves") || !strings.Contains(log.String(), "ES256") {
+		t.Fatalf("no warning: %s", log.String())
+	}
+	log.Reset()
+	asked.AcceptedAlgorithms = []jose.SignatureAlgorithm{jose.RS256, jose.ES384}
+	verifierWith(t, transmitter, asked)
+	if log.Len() != 0 {
+		t.Fatalf("warned about %s", log.String())
+	}
+}
+
+func TestRejectsSETWithAJTITheStoresCannotKeep(t *testing.T) {
+	transmitter := ssftest.New()
+	claims := transmitter.SetClaims("CaepSessionRevoked", alice(transmitter))
+	claims["jti"] = strings.Repeat("a", receiver.MaxJTILength)
+	if _, err := verifier(t, transmitter).Verify(ctx, transmitter.SignSET(claims)); err != nil {
+		t.Fatal(err)
+	}
+	claims["jti"] = strings.Repeat("a", receiver.MaxJTILength+1)
+	_, err := verifier(t, transmitter).Verify(ctx, transmitter.SignSET(claims))
+	if code(t, err) != receiver.InvalidRequest || !strings.Contains(err.Error(), "255") {
+		t.Fatal(err)
+	}
+}
+
+func TestKnowsItsIssuerOnly(t *testing.T) {
+	transmitter := ssftest.New()
+	v := verifier(t, transmitter)
+	if !v.KnowsIssuer(transmitter.Issuer()) || v.KnowsIssuer("https://other.example") || v.KnowsIssuer("") {
+		t.Fatal("its issuer only")
+	}
+	routing := receiver.NewIssuerRoutingVerifier(map[string]receiver.Verifier{transmitter.Issuer(): v})
+	if !routing.KnowsIssuer(transmitter.Issuer()) || routing.KnowsIssuer("https://other.example") || routing.KnowsIssuer("") {
+		t.Fatal("the issuers it routes to")
 	}
 }

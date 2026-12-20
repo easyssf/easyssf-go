@@ -12,9 +12,12 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"reflect"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/go-jose/go-jose/v4"
 
 	"github.com/easyssf/easyssf-go/ssf"
 )
@@ -336,6 +339,8 @@ type httpResponse struct {
 	status int
 	header http.Header
 	body   []byte
+	// sent are the headers of the request as it was authorized
+	sent http.Header
 }
 
 func (r *httpResponse) successful() bool { return r.status >= 200 && r.status < 300 }
@@ -372,6 +377,7 @@ func send(ctx context.Context, client *http.Client, authorizer Authorizer, polic
 			return nil, err
 		}
 	}
+	sent := request.Header.Clone()
 	response, err := client.Do(request)
 	if err != nil {
 		return nil, err
@@ -388,7 +394,7 @@ func send(ctx context.Context, client *http.Client, authorizer Authorizer, polic
 	if int64(len(data)) > maxResponseSize {
 		return nil, fmt.Errorf("%w (%d bytes): from %s", ErrResponseTooLarge, maxResponseSize, u.Redacted())
 	}
-	return &httpResponse{status: response.StatusCode, header: response.Header, body: data}, nil
+	return &httpResponse{status: response.StatusCode, header: response.Header, body: data, sent: sent}, nil
 }
 
 // getJSON performs a GET, tried again per retry, and returns the body of a 2xx response.
@@ -406,10 +412,12 @@ func getJSON(ctx context.Context, client *http.Client, authorizer Authorizer, po
 }
 
 // exchange calls an endpoint of the transmitter, authorized by authorizer, with a JSON body if
-// not nil, tried again per retry, and once more with a new token when the transmitter answers
-// 401 and the authorizer can invalidate its token: the access token expired or was revoked. The
-// response comes back whatever its status; an error means the request could not be authorized
-// or no response was received.
+// not nil, tried again per retry, and once more when the transmitter answers 401 and the
+// authorizer, told to invalidate its token, authorizes the request differently: the access token
+// expired or was revoked and there is a new one. An authorizer that has no other token, a
+// configured one for example, is not asked the same question twice. The response comes back
+// whatever its status; an error means the request could not be authorized or no response was
+// received.
 func exchange(ctx context.Context, client *http.Client, authorizer Authorizer, policy URIPolicy, retry RetryOptions, timeout time.Duration, maxResponseSize int64, method string, u *url.URL, jsonBody []byte) (*httpResponse, error) {
 	headers := map[string]string{"Accept": "application/json"}
 	if jsonBody != nil {
@@ -423,9 +431,36 @@ func exchange(ctx context.Context, client *http.Client, authorizer Authorizer, p
 		return nil, err
 	}
 	if response.status == http.StatusUnauthorized && invalidate(authorizer) {
-		return retrying(ctx, retry, call)
+		changed, err := authorizesDifferently(ctx, authorizer, timeout, method, u, headers, response.sent)
+		if err != nil {
+			return nil, err
+		}
+		if changed {
+			return retrying(ctx, retry, call)
+		}
 	}
 	return response, nil
+}
+
+// authorizesDifferently reports whether the authorizer now sends other headers than the ones a
+// request was sent with: whether trying the request again asks the transmitter another question.
+func authorizesDifferently(ctx context.Context, authorizer Authorizer, timeout time.Duration, method string, u *url.URL, headers map[string]string, sent http.Header) (bool, error) {
+	if timeout <= 0 {
+		timeout = DefaultHTTPTimeout
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	probe, err := http.NewRequestWithContext(ctx, method, u.String(), nil)
+	if err != nil {
+		return false, err
+	}
+	for name, value := range headers {
+		probe.Header.Set(name, value)
+	}
+	if err := authorizer.Authorize(ctx, probe); err != nil {
+		return false, err
+	}
+	return !reflect.DeepEqual(probe.Header, sent), nil
 }
 
 // TokenProvider provides the access token the receiver authenticates with when it calls the
@@ -466,8 +501,19 @@ type ClientCredentialsOptions struct {
 	Scopes []string
 	// AuthenticateWithRequestBody sends the client credentials in the request body
 	// (client_secret_post) instead of with HTTP basic authentication (client_secret_basic,
-	// RFC 6749, section 2.3.1).
+	// RFC 6749, section 2.3.1). Without effect on a client that authenticates with its
+	// certificate (NewTLSClientAuthTokenProvider) or with a JWT (NewPrivateKeyJWTTokenProvider,
+	// NewClientAssertionTokenProvider).
 	AuthenticateWithRequestBody bool
+	// ClientAssertionAlgorithm is the JWS algorithm of the client assertion of
+	// NewPrivateKeyJWTTokenProvider, when the default for the key does not suit the
+	// authorization server: RS256, RS384, RS512, PS256, PS384 or PS512 for an RSA key.
+	ClientAssertionAlgorithm jose.SignatureAlgorithm
+	// ClientAssertionAudience is the aud of the client assertion of
+	// NewPrivateKeyJWTTokenProvider, for an authorization server that expects its issuer
+	// identifier there instead of the token endpoint; the token endpoint if "". Without effect
+	// on an assertion the client is given (NewClientAssertionTokenProvider).
+	ClientAssertionAudience string
 	// ExpirySafetyWindow is how long before its expiry a token is renewed, 30 seconds by
 	// default; never more than a quarter of the token's lifetime.
 	ExpirySafetyWindow time.Duration
@@ -484,6 +530,8 @@ type ClientCredentialsOptions struct {
 	MaxResponseSize int64
 	// Clock is the clock the expiry is measured by.
 	Clock Clock
+	// Log is where the provider warns about a key that is being deprecated; discarded if nil.
+	Log *slog.Logger
 }
 
 // DefaultClientCredentialsOptions are the defaults: basic authentication, a 30 second safety
@@ -495,19 +543,28 @@ func DefaultClientCredentialsOptions() ClientCredentialsOptions {
 // ClientCredentialsTokenProvider is a TokenProvider that obtains access tokens with the OAuth2
 // client credentials grant (RFC 6749, section 4.4) and caches them until shortly before they
 // expire.
+//
+// The client authenticates with its secret (client_secret_basic, or client_secret_post with
+// ClientCredentialsOptions.AuthenticateWithRequestBody), or with its TLS client certificate, see
+// NewTLSClientAuthTokenProvider, or with a JWT it signs with its private key, see
+// NewPrivateKeyJWTTokenProvider, or with a JWT of the platform it runs on, see
+// NewClientAssertionTokenProvider.
 type ClientCredentialsTokenProvider struct {
-	client       *http.Client
-	tokenURL     *url.URL
-	clientID     string
-	clientSecret string
-	options      ClientCredentialsOptions
-	mu           sync.Mutex
-	cached       string
-	expiresAt    time.Time
+	client          *http.Client
+	tokenURL        *url.URL
+	clientID        string
+	clientSecret    string
+	options         ClientCredentialsOptions
+	authentication  clientAuthentication
+	assertionSigner jose.Signer
+	assertions      ClientAssertionProvider
+	mu              sync.Mutex
+	cached          string
+	expiresAt       time.Time
 }
 
-// NewClientCredentialsTokenProvider is a provider that requests tokens at tokenURL for the
-// client. A nil client is http.DefaultClient.
+// NewClientCredentialsTokenProvider is a provider that requests tokens at tokenURL for a client
+// that authenticates with its secret. A nil client is http.DefaultClient.
 func NewClientCredentialsTokenProvider(client *http.Client, tokenURL *url.URL, clientID, clientSecret string, options ClientCredentialsOptions) *ClientCredentialsTokenProvider {
 	if options.Clock == nil {
 		options.Clock = SystemClock
@@ -549,10 +606,33 @@ func (p *ClientCredentialsTokenProvider) requestToken(ctx context.Context) (stri
 		}
 	}
 	headers := map[string]string{"Accept": "application/json", "Content-Type": "application/x-www-form-urlencoded"}
-	if p.options.AuthenticateWithRequestBody {
+	switch {
+	case p.authentication == authenticateWithPrivateKeyJWT || p.authentication == authenticateWithClientAssertion:
+		var assertion string
+		var err error
+		if p.authentication == authenticateWithClientAssertion {
+			assertion, err = p.providedClientAssertion(ctx)
+		} else {
+			assertion, err = p.signedClientAssertion()
+		}
+		if err != nil {
+			return "", time.Time{}, err
+		}
+		// RFC 7523, section 2.2; client_id is not needed, but some servers ask for it
+		if p.clientID != "" {
+			form.Set("client_id", p.clientID)
+		}
+		form.Set("client_assertion_type", clientAssertionType)
+		form.Set("client_assertion", assertion)
+	case p.authentication == authenticateWithTLS:
+		// RFC 8705, section 2: the certificate authenticates, client_id tells whose
+		form.Set("client_id", p.clientID)
+	case p.options.AuthenticateWithRequestBody:
 		form.Set("client_id", p.clientID)
 		form.Set("client_secret", p.clientSecret)
-	} else {
+	default:
+		// RFC 6749, section 2.3.1: client identifier and secret are form-urlencoded before they
+		// are joined, the authorization server decodes them
 		headers["Authorization"] = "Basic " + base64.StdEncoding.EncodeToString([]byte(url.QueryEscape(p.clientID)+":"+url.QueryEscape(p.clientSecret)))
 	}
 	response, err := send(WithEndpoint(ctx, EndpointToken), p.client, nil, p.options.Policy, p.options.Timeout, p.options.MaxResponseSize, http.MethodPost, p.tokenURL, headers, []byte(form.Encode()))
@@ -627,6 +707,12 @@ type Transmitter struct {
 	// PushAuthorizationHeader is the Authorization header the transmitter has to send to the
 	// push endpoint, "" if none is expected.
 	PushAuthorizationHeader string
+	// SubjectIssuers are the issuers the transmitter is responsible for besides its own; its
+	// events take effect on the users, sessions and tokens of its own issuer and these only,
+	// see Context.SubjectIssuers. An identity provider is responsible for its own users; a
+	// transmitter that is a service of its own, next to the identity provider that issues the
+	// tokens, is given the issuer of that.
+	SubjectIssuers []string
 
 	// wakesPoller records that Start made the registrar wake the poller, so that it is done once
 	wakesPoller bool

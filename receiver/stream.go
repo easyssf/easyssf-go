@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/url"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -301,9 +302,46 @@ func (c *StreamClient) exchange(ctx context.Context, method string, u *url.URL, 
 		return nil, streamCall(0, err, "%s %s failed", method, u)
 	}
 	if !response.successful() {
-		return nil, streamCall(response.status, nil, "%s %s failed with status %d: %s", method, u, response.status, string(response.body))
+		return nil, streamCall(response.status, nil, "%s %s failed with status %d%s", method, u, response.status, errorOf(response.body, body))
 	}
 	return response.body, nil
+}
+
+var errorMembers = []string{"err", "error", "description", "error_description"}
+
+const maxErrorLength = 300
+
+// errorOf is what the transmitter says about a failed call, for the message of the error, which
+// is logged and shown by health checks. Only the error code and description of an error document
+// are taken (SSF 1.0 leaves the body of an error response open, transmitters answer with err and
+// description or with the error and error_description of OAuth 2.0), not the body as it is: a
+// transmitter that echoes the rejected stream configuration would put the authorization_header
+// of the push endpoint into the logs.
+func errorOf(responseBody []byte, requestBody ssf.Claims) string {
+	document, err := ssf.ParseClaims(responseBody)
+	if err != nil {
+		return ""
+	}
+	var text strings.Builder
+	for _, member := range errorMembers {
+		if value, ok := document[member].(string); ok && strings.TrimSpace(value) != "" {
+			if text.Len() == 0 {
+				text.WriteString(": ")
+			} else {
+				text.WriteString(", ")
+			}
+			text.WriteString(strings.TrimSpace(value))
+		}
+	}
+	result := text.String()
+	if runes := []rune(result); len(runes) > maxErrorLength {
+		result = string(runes[:maxErrorLength]) + "..."
+	}
+	// a description may quote the request all the same
+	if secret := ssf.StringMember(ssf.ObjectMember(requestBody, "delivery"), "authorization_header"); secret != "" {
+		result = strings.ReplaceAll(result, secret, "***")
+	}
+	return result
 }
 
 // parseStream parses a stream configuration the transmitter returned and checks its issuer.
@@ -413,20 +451,48 @@ func (s *ReceiverStream) PollEndpointURL() *url.URL {
 //
 // A verification event has to be about the stream of the receiver: its sub_id is an opaque
 // identifier with the identifier of the stream. If it echoes a state, that has to be a state the
-// receiver sent with a verification request that was not answered yet. An event without state
-// was initiated by the transmitter and is accepted.
+// receiver sent with a verification request that was not answered yet, or was answered a moment
+// ago: the SET that answered it is delivered again when a handler failed on it. An event without
+// state was initiated by the transmitter and is accepted.
+//
+// A verification request is waited for PendingStateLifetime, 5 minutes by default, and at most
+// MaxPendingVerificationStates at a time. The states are kept in memory, so with several
+// instances the answer may arrive at another one than the instance that asked; that instance
+// must not reject the verification events that follow for good.
 type StreamVerification struct {
 	// RejectUnrequestedState rejects a verification event with a state when the receiver is not
 	// waiting for the answer to a verification request. By default such an event is accepted,
 	// since some transmitters add a state to the verification events they initiate themselves.
 	RejectUnrequestedState bool
+	// PendingStateLifetime is how long the answer to a verification request is waited for,
+	// DefaultPendingStateLifetime if zero. Afterwards its state is forgotten: a verification
+	// event that echoes it is treated like one with a state the receiver did not ask for, and
+	// the request no longer makes the receiver reject events with another state.
+	PendingStateLifetime time.Duration
+	// Clock is the clock the lifetime is measured by; the system clock if nil.
+	Clock Clock
 	// Log is where accepted unrequested states are logged; discarded if nil.
 	Log *slog.Logger
 
 	streamID func() string
 	mu       sync.Mutex
-	pending  map[string]struct{}
+	// pending are the states of the verification requests not answered yet, with when they
+	// expire
+	pending map[string]time.Time
+	// answered are the states of the verification requests that were answered, with when they
+	// expire: the SET that answered a request is delivered again when a handler failed on it, or
+	// as a duplicate, and is not to be rejected for a state that was used up
+	answered map[string]time.Time
 }
+
+// DefaultPendingStateLifetime is how long the answer to a verification request is waited for
+// when StreamVerification.PendingStateLifetime is zero.
+const DefaultPendingStateLifetime = 5 * time.Minute
+
+// MaxPendingVerificationStates is how many verification requests are waited for at a time; with
+// one more, the one that was sent first is forgotten, as it is the least likely to be answered
+// still.
+const MaxPendingVerificationStates = 100
 
 // NewStreamVerification is a verification for the stream streamID tells the identifier of, ""
 // as long as it is not known; the subject of verification events is not checked while it is
@@ -435,17 +501,56 @@ func NewStreamVerification(streamID func() string) *StreamVerification {
 	if streamID == nil {
 		streamID = func() string { return "" }
 	}
-	return &StreamVerification{streamID: streamID, pending: map[string]struct{}{}}
+	return &StreamVerification{streamID: streamID, pending: map[string]time.Time{}, answered: map[string]time.Time{}}
 }
 
 // NewState creates a state for a verification request and remembers it until the verification
-// event that echoes it arrived.
+// event that echoes it arrived, or until the PendingStateLifetime of the request is over.
 func (v *StreamVerification) NewState() string {
 	state := randomHex(16)
 	v.mu.Lock()
 	defer v.mu.Unlock()
-	v.pending[state] = struct{}{}
+	now := v.forgetExpired()
+	makeRoom(v.pending)
+	v.pending[state] = now.Add(v.lifetime())
 	return state
+}
+
+func (v *StreamVerification) lifetime() time.Duration {
+	if v.PendingStateLifetime > 0 {
+		return v.PendingStateLifetime
+	}
+	return DefaultPendingStateLifetime
+}
+
+// forgetExpired removes the states whose lifetime is over and returns the time; under mu.
+func (v *StreamVerification) forgetExpired() time.Time {
+	clock := v.Clock
+	if clock == nil {
+		clock = SystemClock
+	}
+	now := clock()
+	for _, states := range []map[string]time.Time{v.pending, v.answered} {
+		for state, expiry := range states {
+			if !expiry.After(now) {
+				delete(states, state)
+			}
+		}
+	}
+	return now
+}
+
+// makeRoom removes the states that expire first until there is room for one more.
+func makeRoom(states map[string]time.Time) {
+	for len(states) >= MaxPendingVerificationStates {
+		oldest, first := "", true
+		for state, expiry := range states {
+			if first || expiry.Before(states[oldest]) || (expiry.Equal(states[oldest]) && state < oldest) {
+				oldest, first = state, false
+			}
+		}
+		delete(states, oldest)
+	}
 }
 
 // RequestVerification asks the transmitter to send a verification event on the stream through
@@ -465,6 +570,7 @@ func (v *StreamVerification) RequestVerification(ctx context.Context, client *St
 func (v *StreamVerification) IsPending() bool {
 	v.mu.Lock()
 	defer v.mu.Unlock()
+	v.forgetExpired()
 	return len(v.pending) > 0
 }
 
@@ -488,8 +594,15 @@ func (v *StreamVerification) Check(event *Context) error {
 	}
 	v.mu.Lock()
 	defer v.mu.Unlock()
+	now := v.forgetExpired()
 	if _, ok := v.pending[state]; ok {
 		delete(v.pending, state)
+		makeRoom(v.answered)
+		v.answered[state] = now.Add(v.lifetime())
+		return nil
+	}
+	if _, ok := v.answered[state]; ok {
+		// the SET that answered the request, delivered again
 		return nil
 	}
 	if len(v.pending) > 0 || v.RejectUnrequestedState {
@@ -555,7 +668,9 @@ const MaxStreamRetryDelay = 30 * time.Second
 // Either looks up a stream that was created at the transmitter by its identifier
 // (NewStreamRegistrarForExistingStream), or manages the stream itself
 // (NewStreamRegistrarForManagedStream): it reuses the stream the receiver already has at the
-// transmitter, brings it in line with the desired configuration, or creates it.
+// transmitter, brings it in line with the desired configuration, or creates it. The delivery of
+// a push stream with an Authorization header is sent to the transmitter on every registration
+// unless the transmitter returns that very header, so that a changed header arrives.
 //
 // Listeners (AddListener) learn when the stream is registered; Transmitter.Start uses that to
 // have the poller fetch right away instead of an interval later. Set the exported fields before
@@ -966,7 +1081,7 @@ func (r *StreamRegistrar) registerManaged(ctx context.Context) (*ssf.StreamConfi
 		if _, ok := deleting[existing.StreamID()]; ok || !hasDesiredDelivery(existing, r.desired) {
 			continue
 		}
-		if hasDesiredEvents(existing, r.desired) {
+		if hasDesiredEvents(existing, r.desired) && hasDesiredAuthorizationHeader(existing, r.desired) {
 			return existing, "Using existing", false, nil
 		}
 		updated, err := r.client.UpdateStream(ctx, existing.StreamID(), changesFor(r.desired))
@@ -1032,6 +1147,22 @@ func hasDesiredDelivery(stream, desired *ssf.StreamConfiguration) bool {
 		return have == want
 	}
 	return have.String() == want.String()
+}
+
+// hasDesiredAuthorizationHeader reports whether the transmitter is known to send the
+// Authorization header the receiver expects with a push (SSF 1.0, section 8.1.1,
+// authorization_header of the delivery). A transmitter that does not return the header, as it is
+// a secret, leaves that open: the delivery is sent again then, a header that was changed since
+// the stream was created would otherwise never reach the transmitter and every push would be
+// answered with 401.
+func hasDesiredAuthorizationHeader(stream, desired *ssf.StreamConfiguration) bool {
+	want := deliveryAuthorizationHeader(desired)
+	return want == "" || want == deliveryAuthorizationHeader(stream)
+}
+
+func deliveryAuthorizationHeader(stream *ssf.StreamConfiguration) string {
+	header, _ := ssf.ObjectMember(stream.Claims(), "delivery")["authorization_header"].(string)
+	return header
 }
 
 func changesFor(desired *ssf.StreamConfiguration) ssf.Claims {
