@@ -5,12 +5,20 @@ All notable changes to this project will be documented in this file. The format 
 
 ## [Unreleased]
 
-Aligned with easyssf 0.9.0 for Java. The events of a transmitter only take effect on the sessions
-and access tokens of the issuers it is responsible for, which changes `SessionTerminator`. The
-receiver can authenticate at the token endpoint without a secret: with a JWT it signs
-(`private_key_jwt`), a JWT of its platform or its TLS client certificate. Every transmitter can
-have a push endpoint of its own, more signature algorithms are accepted by default, and a poll
-endpoint that does not answer with a poll response no longer looks healthy.
+## [0.9.0] - 2026-12-20
+
+A release for receivers with several transmitters, and for authorization servers that take no
+client secret, at parity with easyssf 0.9.0 for Java. The events of a transmitter only take
+effect on the sessions and access tokens of the issuers it is responsible for: **a transmitter
+that is not the issuer of the tokens and sessions has to be given that issuer with
+`subject-issuers`, its events are ignored otherwise, and `SessionTerminator.TerminateSessions`
+takes the issuers as an argument.** Every transmitter can have a push endpoint of its own. The
+receiver authenticates at the token endpoint with `private_key_jwt`, with a client assertion of
+its platform or with its TLS client certificate. SETs may be signed with more algorithms than
+`RS256` by default, a poll response has to be one (RFC 8936, section 2.3), and the fixes of the
+code reviews of the Java receiver that apply here are in: the acknowledgements a poller sends
+when it stops, verification requests that were never answered, and an `Authorization` header
+that could reach the log.
 
 ### Security
 
@@ -422,7 +430,8 @@ passing the four receiver test plans of the OpenID conformance suite.
   handlers, the stores on SQLite (PostgreSQL and MySQL with `EASYSSF_DATABASE_TESTS=true`) and
   two receiver instances on one database.
 
-[Unreleased]: https://github.com/easyssf/easyssf-go/compare/v0.8.0...HEAD
+[Unreleased]: https://github.com/easyssf/easyssf-go/compare/v0.9.0...HEAD
+[0.9.0]: https://github.com/easyssf/easyssf-go/compare/v0.8.0...v0.9.0
 [0.8.0]: https://github.com/easyssf/easyssf-go/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/easyssf/easyssf-go/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/easyssf/easyssf-go/releases/tag/v0.6.0
