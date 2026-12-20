@@ -5,6 +5,7 @@ package receiver_test
 import (
 	"context"
 	"errors"
+	"io"
 	"net/http"
 	"net/url"
 	"strings"
@@ -1001,4 +1002,159 @@ func TestStopDeletesOnlyAStreamPublishedSinceTheLastStop(t *testing.T) {
 	if deletes.Load() != 1 || stream.StreamID() == "" {
 		t.Fatalf("%d deletes", deletes.Load())
 	}
+}
+
+func TestFailedCallDoesNotReportTheBodyOfTheTransmitterAsItIs(t *testing.T) {
+	transmitter := ssftest.New()
+	// a transmitter that echoes the rejected stream configuration with its error
+	echoing := &http.Client{Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+		if r.Method != http.MethodPost || !strings.HasSuffix(r.URL.Path, "/ssf/streams") {
+			return transmitter.Client.Transport.RoundTrip(r)
+		}
+		request, _ := io.ReadAll(r.Body)
+		body := `{"err": "invalid_stream", "description": "The delivery with Bearer s3cr3t is not acceptable", "stream": ` + string(request) + `}`
+		return &http.Response{StatusCode: http.StatusBadRequest, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(body)), Request: r}, nil
+	})}
+	client := receiver.NewStreamClient(metadataResolver(t, transmitter), echoing, tokenProvider(t, transmitter))
+	_, err := client.CreateStream(ctx, pushStream("CaepSessionRevoked"))
+	if receiver.StreamStatusOf(err) != 400 {
+		t.Fatal(err)
+	}
+	message := err.Error()
+	if strings.Contains(message, "s3cr3t") || strings.Contains(message, "authorization_header") {
+		t.Fatalf("the Authorization header of the push endpoint is in the message: %s", message)
+	}
+	if !strings.Contains(message, "invalid_stream") || !strings.Contains(message, "The delivery with *** is not acceptable") {
+		t.Fatalf("the error code and description are not: %s", message)
+	}
+	// a body that is no error document is left out
+	plain := &http.Client{Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+		if !strings.HasSuffix(r.URL.Path, "/ssf/streams") {
+			return transmitter.Client.Transport.RoundTrip(r)
+		}
+		return &http.Response{StatusCode: http.StatusBadGateway, Header: http.Header{}, Body: io.NopCloser(strings.NewReader("<html>Bad Gateway</html>")), Request: r}, nil
+	})}
+	_, err = receiver.NewStreamClient(metadataResolver(t, transmitter), plain, tokenProvider(t, transmitter)).Streams(ctx)
+	if err == nil || strings.Contains(err.Error(), "html") || !strings.HasSuffix(err.Error(), "failed with status 502") {
+		t.Fatal(err)
+	}
+}
+
+func TestRejectedAccessTokenOfAStreamCallIsNotSentAgainWhenThereIsNoOther(t *testing.T) {
+	transmitter := ssftest.New()
+	stale := receiver.Authorizers{receiver.StaticHeaders{"X-Tenant": "acme"}, receiver.BearerToken(receiver.FixedToken("stale"))}
+	client := receiver.NewStreamClient(metadataResolver(t, transmitter), transmitter.Client, stale)
+	// the metadata is resolved with the first call
+	_, _ = client.Streams(ctx)
+	before := transmitter.Requests()
+	if _, err := client.Streams(ctx); receiver.StreamStatusOf(err) != 401 {
+		t.Fatal(err)
+	}
+	if sent := transmitter.Requests() - before; sent != 1 {
+		t.Fatalf("the same token was sent %d times", sent)
+	}
+}
+
+func TestRegistrarSendsAChangedAuthorizationHeaderToTheExistingStream(t *testing.T) {
+	transmitter := ssftest.New()
+	endpoint, _ := url.Parse("https://app.example/ssf/push")
+	desired := func(header string) *ssf.StreamConfiguration {
+		return ssf.PushStream(endpoint, header, []string{"CaepSessionRevoked"}, "test stream")
+	}
+	register := func(header string) string {
+		t.Helper()
+		registrar := receiver.NewStreamRegistrarForManagedStream(streamClient(t, transmitter), receiver.NewReceiverStream(), desired(header))
+		registered, err := registrar.Register(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return registered.StreamID()
+	}
+	streamID := register("Bearer first")
+	if transmitter.PushAuthorizationHeader(streamID) != "Bearer first" {
+		t.Fatal("created with the header")
+	}
+	// the transmitter keeps the header to itself, so the registrar cannot tell that it changed:
+	// the delivery is sent again
+	if register("Bearer second") != streamID || transmitter.PushAuthorizationHeader(streamID) != "Bearer second" || len(transmitter.Streams()) != 1 {
+		t.Fatalf("the transmitter still sends %q", transmitter.PushAuthorizationHeader(streamID))
+	}
+	// a stream without a header to expect is only looked up
+	before := transmitter.Requests()
+	registrar := receiver.NewStreamRegistrarForManagedStream(streamClient(t, transmitter), receiver.NewReceiverStream(), desired(""))
+	if _, err := registrar.Register(ctx); err != nil {
+		t.Fatal(err)
+	}
+	// metadata, token, list
+	if sent := transmitter.Requests() - before; sent != 3 {
+		t.Fatalf("%d requests", sent)
+	}
+}
+
+func TestUnansweredVerificationRequestIsForgottenAfterItsLifetime(t *testing.T) {
+	clock := newTestClock()
+	verification := forStream("s-1")
+	verification.Clock = clock.Now
+	verification.NewState()
+	if code(t, verification.Check(verificationEvent("s-1", "other"))) != receiver.InvalidState {
+		t.Fatal("rejected while the request is waited for")
+	}
+	clock.Advance(receiver.DefaultPendingStateLifetime + time.Second)
+	if verification.IsPending() {
+		t.Fatal("forgotten")
+	}
+	// the answer went to another instance, say: events with another state are accepted again
+	if err := verification.Check(verificationEvent("s-1", "other")); err != nil {
+		t.Fatal(err)
+	}
+	// and the state itself is one the receiver did not ask for
+	strict := forStream("s-1")
+	strict.Clock, strict.RejectUnrequestedState, strict.PendingStateLifetime = clock.Now, true, time.Minute
+	state := strict.NewState()
+	clock.Advance(time.Minute + time.Second)
+	if code(t, strict.Check(verificationEvent("s-1", state))) != receiver.InvalidState {
+		t.Fatal("expired")
+	}
+}
+
+func TestKeepsTheMostRecentVerificationRequestsOnly(t *testing.T) {
+	clock := newTestClock()
+	verification := forStream("s-1")
+	verification.Clock, verification.RejectUnrequestedState = clock.Now, true
+	first := verification.NewState()
+	clock.Advance(time.Second)
+	second := verification.NewState()
+	for i := 0; i < receiver.MaxPendingVerificationStates-1; i++ {
+		clock.Advance(time.Millisecond)
+		verification.NewState()
+	}
+	if code(t, verification.Check(verificationEvent("s-1", first))) != receiver.InvalidState {
+		t.Fatal("the request that was sent first made room")
+	}
+	if err := verification.Check(verificationEvent("s-1", second)); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestVerificationSETThatIsDeliveredAgainIsNotRejectedForItsUsedState(t *testing.T) {
+	clock := newTestClock()
+	verification := forStream("s-1")
+	verification.Clock, verification.RejectUnrequestedState = clock.Now, true
+	state, other := verification.NewState(), verification.NewState()
+	if err := verification.Check(verificationEvent("s-1", state)); err != nil {
+		t.Fatal(err)
+	}
+	// a handler failed on the SET, or it is a duplicate: delivered again, while another request
+	// is pending
+	if err := verification.Check(verificationEvent("s-1", state)); err != nil {
+		t.Fatalf("rejected for its used state: %v", err)
+	}
+	if !verification.IsPending() {
+		t.Fatal("the other request is still pending")
+	}
+	clock.Advance(receiver.DefaultPendingStateLifetime + time.Second)
+	if code(t, verification.Check(verificationEvent("s-1", state))) != receiver.InvalidState {
+		t.Fatal("only for the lifetime of a verification request")
+	}
+	_ = other
 }

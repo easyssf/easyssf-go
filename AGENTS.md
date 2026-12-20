@@ -10,7 +10,8 @@ Go building blocks for the OpenID Shared Signals Framework (SSF 1.0) with CAEP, 
 Events (RFC 9967): a **receiver** library on `net/http`, database stores on `database/sql`, and
 an in-process test transmitter. The code sits in the authentication path of its users, so
 correctness of verification beats convenience everywhere. Receiver only, no transmitter.
-Apache-2.0. Status: released as 0.8.0, at parity with easyssf 0.8.0 for Java; the version
+Apache-2.0. Status: released as 0.8.0, at parity with easyssf 0.8.0 for Java; `main` is aligned
+with easyssf 0.9.0 (the `Unreleased` section of the CHANGELOG), not released yet. The version
 follows the Java library, pre-1.0, breaking changes are acceptable when the CHANGELOG says so.
 A release is a signed-off "Release X.Y.Z" commit that moves the `Unreleased` section of the
 CHANGELOG under the version, and an annotated tag `vX.Y.Z` on it; the `conformance` module is
@@ -141,10 +142,20 @@ cd conformance && EASYSSF_CONFORMANCE_TESTS=true go test -run Plan -timeout 60m 
   gets its hold plus `LongPollMargin`), the `Authorizer` of the transmitter (the bearer token of
   its `TokenProvider` plus `easyssf.receiver.headers`; the endpoint is in the context,
   `EndpointOf`), retries per `RetryOptions` on connection errors and 408/429/5xx (not for poll
-  requests), and one more try with a new token after a 401 when the authorizer implements
-  `TokenInvalidator`. Redirects go through `URIPolicy.CheckRedirect` on a shallow copy of the
+  requests), and one more try after a 401 when the authorizer implements `TokenInvalidator` and
+  authorizes the request differently afterwards: a token that did not change is not sent twice. Redirects go through `URIPolicy.CheckRedirect` on a shallow copy of the
   client: same origin only (scheme, host, effective port), scheme per policy. The default client has no `Timeout` of its own, so
   that a long poll can outlast the other calls.
+- **A transmitter speaks for its own issuer only.** `Context.SubjectIssuers` are the `iss` of the
+  SET and what `subject-issuers` adds; a handler that acts on users, sessions or tokens checks
+  `IsSubjectIssuer` for a subject that names an issuer and matches within the issuers for one that
+  names none (`SubjectMatchesWithin`). The signature of a SET proves who sent it, not that the
+  sender is responsible for the subject. `SessionTerminator.TerminateSessions` takes the issuers
+  as an argument, where Java has a default method: Go has none, and the argument cannot be
+  overlooked.
+- **The unverified issuer of a SET is not kept anywhere.** A metric tag, a log attribute that
+  becomes a label: only after `Processor.knownIssuer` (the optional `KnowsIssuer` of a
+  `Verifier`) said it is a transmitter of the receiver.
 - **`Config.Validate` is pure.** It reports, it changes nothing: aliases are checked with
   `eventtypes.CheckAlias` and registered by `receiver.New` after the whole configuration
   passed. Keep it that way, a failed validation must not leave anything behind in the process.
@@ -178,6 +189,9 @@ The Java test classes and their Go files, so that the four suites can be compare
 | `SsfStreamManagementTests`, `SsfStreamVerificationTests` | `receiver/stream_test.go` |
 | `SsfPollerTests`, `SsfPollerRateLimitTests` | `receiver/poll_test.go` |
 | `SsfTransmittersTests`, the hosting tests of .NET | `receiver/transmitter_test.go`, `receiver/receiver_test.go` |
+| `ClientCredentialsSsfTransmitterTokenProviderTests`, `ClientAuthenticationEndToEndTests` | `receiver/transmitter_test.go` |
+| `SsfEventContextTests`, `SsfTokenRevocationTests` | `receiver/processor_test.go` |
+| `PerTransmitterPushEndpointIntegrationTests` of the Spring Boot starter | `receiver/receiver_test.go` |
 | `SsfSessionTerminationEventHandlerTests`, `SsfSubjectClaimsMatcherTests` | `receiver/session_test.go` |
 | `SsfCaepEventHandlerTests`, `SsfRiscEventHandlerTests`, `SsfScimEventHandlerTests` | `receiver/typed_handlers_test.go`, `ssf/{caep,risc,scim}/*_test.go` |
 | `AbstractJdbcSsfStoresTests`, `AbstractJdbcSharedReceiversTests` | `receiver/sqlstore/stores_test.go`, `receiver/sqlstore/shared_receivers_test.go` |
@@ -186,6 +200,15 @@ The Java test classes and their Go files, so that the four suites can be compare
 Go only, no counterpart in the other ports: `receiver.Authorizer` (every transmitter call goes
 through one; `TokenProvider`s are Authorizers), `RetryOptions` for management, metadata and JWK
 Set calls (the poller does not retry, it has its interval), `ssf.NewSET` and `ssf/signing`.
+Client authentication without a secret is in `receiver/clientauth.go`
+(`NewPrivateKeyJWTTokenProvider`, `NewClientAssertionTokenProvider`,
+`NewTLSClientAuthTokenProvider` for the Java `with...` factories). Where the Java starter has
+settings Go cannot honour, there are none: no `oauth2.private-key-jwt.private-key-password` (the
+standard library does not decrypt PKCS #8) and no `http.ssl.bundle` (the client certificate of
+mutual TLS is the one of the `*http.Client` of `WithHTTPClient`). Mutual TLS needs a handshake,
+which the in-process client of `ssftest` does not have: `TestTransmitter.StartTLS` serves on a
+loopback port for those tests, with `NewTLSIdentity` for the certificates. `Receiver.PushEndpoints`
+is the Spring `SsfPushEndpoint` with `push.endpoints`: one handler that routes by path.
 Subject formats that RFC 9493 dropped (`jwt_id`, `saml_assertion_id`) are not supported on
 purpose: nothing in production sends them.
 

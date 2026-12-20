@@ -9,7 +9,9 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -239,6 +241,7 @@ func TestReceiverAssemblesFromConfiguration(t *testing.T) {
 	config.TransmitterIssuer = transmitter.Issuer()
 	config.ExpectedAudience = ssftest.Audience
 	config.Push.ExpectedAuthHeader = secret
+	config.SubjectIssuers = []string{idp}
 	r := &recorder{}
 	rcv, err := receiver.New(config, receiver.WithHTTPClient(transmitter.Client), receiver.WithHandler(receiver.ForEvent("CaepSessionRevoked", r)))
 	if err != nil {
@@ -280,5 +283,181 @@ func TestConfigValidationReportsEveryFailure(t *testing.T) {
 	config.Enabled = false
 	if _, err := receiver.New(config); !errors.Is(err, receiver.ErrDisabled) {
 		t.Fatal("disabled")
+	}
+}
+
+// SsfEventContextTests
+
+func TestTransmitterIsResponsibleForItsOwnIssuerAndThoseItWasGiven(t *testing.T) {
+	token := ssf.EventTokenFromClaims(ssf.Claims{"jti": "1", "iss": "https://t.example", "iat": float64(1), "events": ssf.Claims{"e": ssf.Claims{}}})
+	own := receiver.NewContext(token, ssf.Push)
+	if issuers := own.SubjectIssuers(); len(issuers) != 1 || issuers[0] != "https://t.example" {
+		t.Fatalf("%v", issuers)
+	}
+	given := receiver.NewContextWithSubjectIssuers(token, ssf.Push, []string{idp, " ", "", "https://t.example", idp})
+	if issuers := given.SubjectIssuers(); len(issuers) != 2 || issuers[0] != "https://t.example" || issuers[1] != idp {
+		t.Fatalf("%v", issuers)
+	}
+	if !given.IsSubjectIssuer(idp) || own.IsSubjectIssuer(idp) || own.IsSubjectIssuer("") {
+		t.Fatal("the issuers of the transmitter only")
+	}
+}
+
+// received records the transmitter tag of every SET the metrics counted.
+type received struct {
+	receiver.NoopMetrics
+	mu           sync.Mutex
+	transmitters []string
+}
+
+func (r *received) SetReceived(transmitter string, _ ssf.DeliveryMethod, _ receiver.SetOutcome) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.transmitters = append(r.transmitters, transmitter)
+}
+
+func TestIssuerOfARejectedSETIsOnlyReportedIfItIsATransmitterOfTheReceiver(t *testing.T) {
+	transmitter := ssftest.New()
+	metrics := &received{}
+	p := receiver.NewProcessor(verifier(t, transmitter), nil, receiver.ProcessorOptions{Metrics: metrics})
+	// rejected, of the transmitter: its issuer
+	claims := transmitter.SetClaims("CaepSessionRevoked", alice(transmitter))
+	claims["aud"] = "https://another-receiver.example"
+	if _, err := p.Process(ctx, transmitter.SignSET(claims), ssf.Push); code(t, err) != receiver.InvalidAudience {
+		t.Fatal(err)
+	}
+	// rejected, with an issuer anyone can make up: no transmitter
+	claims["iss"] = "https://made-up.example/" + ssf.NewJTI()
+	if _, err := p.Process(ctx, transmitter.SignSET(claims), ssf.Push); code(t, err) != receiver.InvalidIssuer {
+		t.Fatal(err)
+	}
+	if _, err := p.Process(ctx, "garbage", ssf.Push); err == nil {
+		t.Fatal("garbage")
+	}
+	if len(metrics.transmitters) != 3 || metrics.transmitters[0] != transmitter.Issuer() || metrics.transmitters[1] != "" || metrics.transmitters[2] != "" {
+		t.Fatalf("%q", metrics.transmitters)
+	}
+}
+
+// SsfTokenRevocationTests
+
+func revokeWith(t *testing.T, transmitter *ssftest.TestTransmitter, handler *receiver.TokenRevocationHandler, eventType string, subject ssf.Claims) {
+	t.Helper()
+	if _, err := processor(t, transmitter, handler).Process(ctx, transmitter.Set(eventType, subject), ssf.Push); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestUserEventRevokesAllTokensOfTheUserEvenIfItsSubjectNamesASession(t *testing.T) {
+	transmitter := ssftest.New()
+	store := receiver.NewInMemoryTokenRevocationStore(0, nil)
+	handler := receiver.NewTokenRevocationHandler(store, nil, []string{"CaepCredentialChange"}, nil)
+	revokeWith(t, transmitter, handler, "CaepCredentialChange", ssf.Complex(ssf.IssSub(idp, "alice"), ssf.Opaque("s1")))
+	before := time.Now().Add(-time.Minute)
+	if !revoked(t, store, receiver.TokenClaims{Issuer: idp, Subject: "alice", SessionID: "s2", IssuedAt: before}) {
+		t.Fatal("the tokens of the other sessions of the user are revoked as well")
+	}
+	if revoked(t, store, receiver.TokenClaims{Issuer: idp, Subject: "bob", SessionID: "s3", IssuedAt: before}) {
+		t.Fatal("bob")
+	}
+}
+
+func TestUserEventThatOnlyNamesASessionRevokesThatSession(t *testing.T) {
+	transmitter := ssftest.New()
+	store := receiver.NewInMemoryTokenRevocationStore(0, nil)
+	handler := receiver.NewTokenRevocationHandler(store, nil, []string{"CaepCredentialChange"}, nil)
+	revokeWith(t, transmitter, handler, "CaepCredentialChange", ssf.Complex(nil, ssf.IssSub(idp, "s1")))
+	if !revoked(t, store, receiver.TokenClaims{Issuer: idp, Subject: "alice", SessionID: "s1"}) ||
+		revoked(t, store, receiver.TokenClaims{Issuer: idp, Subject: "alice", SessionID: "s2"}) {
+		t.Fatal("the session the subject names, and only that")
+	}
+}
+
+func TestSubjectOfAnIssuerTheTransmitterIsNotResponsibleForRevokesNothing(t *testing.T) {
+	transmitter := ssftest.New()
+	store := receiver.NewInMemoryTokenRevocationStore(0, nil)
+	const other = "https://other-tenant.example"
+	revoke(t, transmitter, store, "CaepSessionRevoked", ssf.IssSub(other, "alice"))
+	revoke(t, transmitter, store, "CaepSessionRevoked", ssf.Complex(ssf.IssSub(other, "alice"), ssf.Opaque("s1")))
+	revoke(t, transmitter, store, "CaepSessionRevoked", ssf.Complex(nil, ssf.IssSub(other, "s1")))
+	if store.Size() != 0 {
+		t.Fatal("the transmitter revoked tokens of an issuer it is not responsible for")
+	}
+}
+
+func TestIdentifierOfAFurtherIssuerOfTheTransmitterIsRevokedAtThatIssuer(t *testing.T) {
+	transmitter := ssftest.New()
+	store := receiver.NewInMemoryTokenRevocationStore(0, nil)
+	revoke(t, transmitter, store, "CaepSessionRevoked", ssf.IssSub(idp, "alice"))
+	// an identifier without issuer is one of the transmitter itself
+	revoke(t, transmitter, store, "CaepSessionRevoked", ssf.Opaque("bob"))
+	if !revoked(t, store, receiver.TokenClaims{Issuer: idp, Subject: "alice"}) || revoked(t, store, receiver.TokenClaims{Issuer: transmitter.Issuer(), Subject: "alice"}) {
+		t.Fatal("alice at the further issuer")
+	}
+	if !revoked(t, store, receiver.TokenClaims{Issuer: transmitter.Issuer(), Subject: "bob"}) || revoked(t, store, receiver.TokenClaims{Issuer: idp, Subject: "bob"}) {
+		t.Fatal("bob at the transmitter")
+	}
+}
+
+func TestExpiredRevocationsAreRemovedNowAndThenNotWithEveryRevocation(t *testing.T) {
+	clock := newTestClock()
+	store := receiver.NewInMemoryTokenRevocationStore(10*time.Minute, clock.Now)
+	_ = store.RevokeSession(ctx, idp, "s1")
+	_ = store.RevokeSubject(ctx, idp, "alice", clock.Now())
+	clock.Advance(10*time.Minute + time.Second)
+	// expired: no longer answered, although still in memory
+	if revoked(t, store, receiver.TokenClaims{Issuer: idp, Subject: "alice", SessionID: "s1"}) {
+		t.Fatal("expired")
+	}
+	_ = store.RevokeSession(ctx, idp, "s2")
+	if store.Size() != 1 {
+		t.Fatalf("the expired ones are removed with the revocation that follows: %d", store.Size())
+	}
+	// not again within a minute
+	clock.Advance(10*time.Minute + time.Second - time.Minute)
+	_ = store.RevokeSession(ctx, idp, "s3")
+	clock.Advance(30 * time.Second)
+	_ = store.RevokeSession(ctx, idp, "s4")
+	clock.Advance(20 * time.Second)
+	_ = store.RevokeSession(ctx, idp, "s5")
+	if store.Size() != 4 {
+		t.Fatalf("s2 expired and stays until the next cleanup: %d", store.Size())
+	}
+	clock.Advance(15 * time.Second)
+	_ = store.RevokeSession(ctx, idp, "s6")
+	if store.Size() != 4 {
+		t.Fatalf("s2 removed a minute after the last cleanup: %d", store.Size())
+	}
+}
+
+func TestExpiredRevocationThatWasNotRemovedYetDoesNotCountForARevocationThatFollows(t *testing.T) {
+	clock := newTestClock()
+	store := receiver.NewInMemoryTokenRevocationStore(10*time.Minute, clock.Now)
+	late := clock.Now().Add(time.Hour)
+	_ = store.RevokeSubject(ctx, idp, "alice", late)
+	// a revocation that is still valid is not shortened by an event delivered late
+	early := clock.Now().Add(-time.Hour)
+	_ = store.RevokeSubject(ctx, idp, "alice", early)
+	if at, _ := store.SubjectRevokedAt(ctx, idp, "alice"); !at.Equal(late) {
+		t.Fatalf("%v", at)
+	}
+	// keep the cleanup away: it ran a moment ago when the revocation expires
+	clock.Advance(9*time.Minute + 30*time.Second)
+	_ = store.RevokeSession(ctx, idp, "s1")
+	clock.Advance(40 * time.Second)
+	_ = store.RevokeSubject(ctx, idp, "alice", early)
+	if at, _ := store.SubjectRevokedAt(ctx, idp, "alice"); !at.Equal(early) {
+		t.Fatalf("the expired revocation counted: %v", at)
+	}
+}
+
+func TestManyRevocationsAtOnceDoNotGoThroughAllRevocationsEachTime(t *testing.T) {
+	store := receiver.NewInMemoryTokenRevocationStore(time.Hour, nil)
+	started := time.Now()
+	for i := 0; i < 50_000; i++ {
+		_ = store.RevokeSubject(ctx, idp, "user-"+strconv.Itoa(i), started)
+	}
+	if elapsed := time.Since(started); elapsed > 5*time.Second || store.Size() != 50_000 {
+		t.Fatalf("%v for %d revocations", elapsed, store.Size())
 	}
 }

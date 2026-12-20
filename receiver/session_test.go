@@ -19,14 +19,14 @@ type sessions struct {
 	terminated []*ssf.Subject
 }
 
-func (s *sessions) TerminateSessions(_ context.Context, subject *ssf.Subject) (int, error) {
+func (s *sessions) TerminateSessions(_ context.Context, subject *ssf.Subject, issuers []string) (int, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.terminated = append(s.terminated, subject)
 	before := len(s.loggedIn)
 	kept := s.loggedIn[:0]
 	for _, claims := range s.loggedIn {
-		if !receiver.SubjectMatches(subject, claims, "") {
+		if !receiver.SubjectMatchesWithin(subject, claims, "", nil, issuers) {
 			kept = append(kept, claims)
 		}
 	}
@@ -242,5 +242,81 @@ func TestComplexSubjectWithOtherMembersOnlyDoesNotMatch(t *testing.T) {
 	s := subject(ssf.ComplexMembers(map[string]ssf.Claims{"device": ssf.Opaque("d1"), "tenant": ssf.Opaque("t1")}))
 	if matches(s, claims(idp, "alice", "d1")) || matches(ssf.EmptySubject(), ssf.Claims{"sub": "alice"}) || matches(subject(ssf.SCIM("/Users/42", "")), ssf.Claims{"sub": "43"}) {
 		t.Fatal("no match")
+	}
+}
+
+// issuer scoping, SsfSessionTerminationEventHandlerTests and SsfSubjectClaimsMatcherTests
+
+const otherTenant = "https://other-tenant.example"
+
+func terminatedBy(t *testing.T, transmitter *ssftest.TestTransmitter, s *sessions, subject ssf.Claims) int {
+	t.Helper()
+	before := len(s.loggedIn)
+	p := processor(t, transmitter, receiver.NewSessionTerminationHandler(s, nil, nil, nil))
+	if _, err := p.Process(ctx, transmitter.Set("CaepSessionRevoked", subject), ssf.Push); err != nil {
+		t.Fatal(err)
+	}
+	return before - len(s.loggedIn)
+}
+
+func TestSubjectOfAnIssuerTheTransmitterIsNotResponsibleForTerminatesNothing(t *testing.T) {
+	transmitter := ssftest.New()
+	s := &sessions{loggedIn: []ssf.Claims{claims(otherTenant, "alice", "s1")}}
+	for _, subject := range []ssf.Claims{
+		ssf.IssSub(otherTenant, "alice"),
+		ssf.Complex(ssf.IssSub(otherTenant, "alice"), ssf.Opaque("s1")),
+		ssf.Complex(nil, ssf.IssSub(otherTenant, "s1")),
+	} {
+		if terminatedBy(t, transmitter, s, subject) != 0 || len(s.terminated) != 0 {
+			t.Fatalf("the terminator was asked for %v", subject)
+		}
+	}
+}
+
+func TestSessionsAreTerminatedWithinTheIssuersOfTheTransmitter(t *testing.T) {
+	transmitter := ssftest.New()
+	// alice of the identity provider the transmitter speaks for, and alice of another tenant,
+	// with the same email address and a session identifier that happens to be the same
+	mine := ssf.Claims{"iss": idp, "sub": "alice", "sid": "s1", "email": "alice@example.com"}
+	theirs := ssf.Claims{"iss": otherTenant, "sub": "alice", "sid": "s1", "email": "alice@example.com"}
+	anonymous := ssf.Claims{"sub": "alice", "sid": "s1", "email": "alice@example.com"}
+	for _, subject := range []ssf.Claims{ssf.Email("alice@example.com"), ssf.Opaque("s1"), ssf.Opaque("alice"), ssf.Complex(nil, ssf.Opaque("s1"))} {
+		s := &sessions{loggedIn: []ssf.Claims{mine, theirs, anonymous}}
+		if terminatedBy(t, transmitter, s, subject) != 1 || len(s.loggedIn) != 2 || s.loggedIn[0]["iss"] != otherTenant {
+			t.Fatalf("%v ended %v", subject, s.loggedIn)
+		}
+	}
+}
+
+func TestSubjectOfAFurtherIssuerOfTheTransmitterTerminatesItsSessions(t *testing.T) {
+	transmitter := ssftest.New()
+	s := &sessions{loggedIn: []ssf.Claims{claims(idp, "alice", "s1"), claims(transmitter.Issuer(), "alice", "s2"), claims(otherTenant, "alice", "s3")}}
+	if terminatedBy(t, transmitter, s, ssf.IssSub(idp, "alice")) != 1 || terminatedBy(t, transmitter, s, ssf.IssSub(transmitter.Issuer(), "alice")) != 1 {
+		t.Fatalf("%v", s.loggedIn)
+	}
+	if len(s.loggedIn) != 1 || s.loggedIn[0]["iss"] != otherTenant {
+		t.Fatalf("%v", s.loggedIn)
+	}
+}
+
+func TestSubjectMatchesOnlyUsersAndSessionsOfTheGivenIssuers(t *testing.T) {
+	within := func(s *ssf.Subject, c ssf.Claims, issuers []string) bool {
+		return receiver.SubjectMatchesWithin(s, c, "", nil, issuers)
+	}
+	alice := ssf.Claims{"iss": idp, "sub": "alice", "sid": "s1", "email": "alice@example.com"}
+	for _, identifier := range []ssf.Claims{ssf.Email("alice@example.com"), ssf.Opaque("alice"), ssf.Opaque("s1"), ssf.IssSub(idp, "alice"),
+		ssf.Complex(nil, ssf.Opaque("s1")), ssf.SCIM("/Users/42", "alice")} {
+		s := subject(identifier)
+		if !within(s, alice, []string{idp}) || !within(s, alice, []string{otherTenant, idp}) || !within(s, alice, nil) {
+			t.Fatalf("%v matches within its issuer", identifier)
+		}
+		if within(s, alice, []string{otherTenant}) || within(s, alice, []string{}) {
+			t.Fatalf("%v matches a user of another issuer", identifier)
+		}
+		// claims that do not tell their issuer never match within issuers
+		noIssuer := ssf.Claims{"sub": "alice", "sid": "s1", "email": "alice@example.com"}
+		if within(s, noIssuer, []string{idp}) {
+			t.Fatalf("%v matches claims without iss", identifier)
+		}
 	}
 }

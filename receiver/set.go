@@ -7,8 +7,10 @@ import (
 	"crypto/rsa"
 	"encoding/base64"
 	"errors"
+	"log/slog"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/go-jose/go-jose/v4"
 
@@ -24,6 +26,36 @@ const SecEventJWTType = "secevent+jwt"
 type Verifier interface {
 	Verify(ctx context.Context, encodedSET string) (*ssf.EventToken, error)
 }
+
+// KnowsIssuer is implemented by a Verifier that can tell whether it verifies the SETs of an
+// issuer, that is whether the issuer is one of the transmitters of the receiver; JWTVerifier and
+// IssuerRoutingVerifier do. The issuer of a SET that was rejected is not verified: before it is
+// used for something that is kept, a metric tag for instance, it has to be a known one, or every
+// caller of the push endpoint could add a value of its own. A verifier that wraps one of them
+// should pass the method on, or all rejected SETs count for no transmitter.
+type KnowsIssuer interface {
+	KnowsIssuer(issuer string) bool
+}
+
+// MaxJTILength is the longest jti a SET may have, in characters. RFC 7519 sets no limit, but the
+// jti is what the receiver remembers a SET by, and the stores of receiver/sqlstore keep it in a
+// column of this length: a SET with a longer one could neither be recorded as processed nor be
+// acknowledged, and would be delivered again for good.
+const MaxJTILength = 255
+
+// DefaultAcceptedAlgorithms are the JWS algorithms a SET may be signed with unless others are
+// configured: RSA with PKCS #1 v1.5 or PSS padding and ECDSA on the curves P-384 and P-521.
+// Neither SSF 1.0 nor the CAEP Interoperability Profile prescribes an algorithm; the profile
+// required RS256 in earlier drafts. The algorithms on 256-bit elliptic curves (ES256, EdDSA) are
+// left out, as draft-jones-jose-update-alg-recommendations deprecates them; they are accepted
+// when asked for, with a warning.
+var DefaultAcceptedAlgorithms = []jose.SignatureAlgorithm{
+	jose.RS256, jose.RS384, jose.RS512, jose.PS256, jose.PS384, jose.PS512, jose.ES384, jose.ES512,
+}
+
+// draft-jones-jose-update-alg-recommendations-00, section 3: deprecated; EdDSA (RFC 8037) is
+// Ed25519 in go-jose
+var algorithmsOn256BitCurves = []jose.SignatureAlgorithm{jose.ES256, jose.EdDSA}
 
 // SupportedAlgorithms are the asymmetric signature algorithms SETs may be signed with: the RSA,
 // RSA-PSS and ECDSA algorithms of RFC 7518, section 3, and EdDSA (RFC 8037).
@@ -55,11 +87,14 @@ type VerifierOptions struct {
 	ExpectedAudiences []string
 	// ExpectedAudiencesProvider supplies the audiences instead of ExpectedAudiences.
 	ExpectedAudiencesProvider ExpectedAudiencesProvider
-	// AcceptedAlgorithms are the JWS algorithms SETs may be signed with, RS256 by default; only
-	// the SupportedAlgorithms are allowed.
+	// AcceptedAlgorithms are the JWS algorithms SETs may be signed with, the
+	// DefaultAcceptedAlgorithms by default; only the SupportedAlgorithms are allowed. An
+	// algorithm on a 256-bit elliptic curve (ES256, EdDSA) is accepted when listed, with a
+	// warning.
 	AcceptedAlgorithms []jose.SignatureAlgorithm
 	// MinRSAKeySize is the minimum size of RSA signing keys in bits, 0 to accept any. 2048 by
-	// default.
+	// default; neither SSF 1.0 nor the CAEP Interoperability Profile prescribes a size, set 3072
+	// where the transmitter signs with such a key.
 	MinRSAKeySize int
 	// RequireTypeHeader says whether a SET must have a typ header of secevent+jwt (RFC 8417,
 	// section 2.3). true by default.
@@ -73,13 +108,16 @@ type VerifierOptions struct {
 	ClockSkew time.Duration
 	// Clock is the clock iat is checked against.
 	Clock Clock
+	// Log is where the verifier warns about accepted algorithms that are being deprecated;
+	// discarded if nil.
+	Log *slog.Logger
 }
 
-// DefaultVerifierOptions are the defaults: RS256, 2048 bit keys, typ required, strict subjects,
+// DefaultVerifierOptions are the defaults: the DefaultAcceptedAlgorithms, 2048 bit keys, typ required, strict subjects,
 // one minute of skew.
 func DefaultVerifierOptions() VerifierOptions {
 	return VerifierOptions{
-		AcceptedAlgorithms:   []jose.SignatureAlgorithm{jose.RS256},
+		AcceptedAlgorithms:   append([]jose.SignatureAlgorithm(nil), DefaultAcceptedAlgorithms...),
 		MinRSAKeySize:        2048,
 		RequireTypeHeader:    true,
 		SubjectCompatibility: ssf.Strict,
@@ -115,8 +153,21 @@ func NewJWTVerifier(issuer string, keys JWKSetSource, options VerifierOptions) (
 	if options.Clock == nil {
 		options.Clock = SystemClock
 	}
+	var deprecated []string
+	for _, algorithm := range algorithmsOn256BitCurves {
+		if contains(options.AcceptedAlgorithms, algorithm) {
+			deprecated = append(deprecated, string(algorithm))
+		}
+	}
+	if len(deprecated) > 0 {
+		orDiscard(options.Log).Warn("SETs may be signed with algorithms on 256-bit elliptic curves, which are being deprecated for JOSE; "+
+			"ask the transmitter for RSA with 3072 bits or more, ES384 or ES512", "transmitter", issuer, "algorithms", deprecated)
+	}
 	return &JWTVerifier{issuer: issuer, keys: keys, options: options}, nil
 }
+
+// KnowsIssuer implements KnowsIssuer: the issuer of this verifier.
+func (v *JWTVerifier) KnowsIssuer(issuer string) bool { return issuer != "" && issuer == v.issuer }
 
 // Issuer is the issuer every SET must be issued by.
 func (v *JWTVerifier) Issuer() string { return v.issuer }
@@ -242,8 +293,12 @@ func (v *JWTVerifier) validateClaims(claims ssf.Claims) (*ssf.EventToken, error)
 	if len(expected) > 0 && !anyIn(audiences, expected) {
 		return nil, Rejected(InvalidAudience, "The SET is not addressed to this receiver")
 	}
-	if ssf.StringMember(claims, "jti") == "" {
+	jti := ssf.StringMember(claims, "jti")
+	if jti == "" {
 		return nil, Rejected(InvalidRequest, "The SET has no jti claim")
+	}
+	if utf8.RuneCountInString(jti) > MaxJTILength {
+		return nil, Rejected(InvalidRequest, "The jti claim of the SET is longer than %d characters", MaxJTILength)
 	}
 	issuedAt, ok := ssf.Int64(claims["iat"])
 	if !ok {
@@ -363,6 +418,12 @@ type IssuerRoutingVerifier struct {
 // NewIssuerRoutingVerifier routes by issuer.
 func NewIssuerRoutingVerifier(verifiers map[string]Verifier) *IssuerRoutingVerifier {
 	return &IssuerRoutingVerifier{verifiers: verifiers}
+}
+
+// KnowsIssuer implements KnowsIssuer: the issuers that have a verifier.
+func (v *IssuerRoutingVerifier) KnowsIssuer(issuer string) bool {
+	_, ok := v.verifiers[issuer]
+	return ok && issuer != ""
 }
 
 // Verify implements Verifier.

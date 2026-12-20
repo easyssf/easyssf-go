@@ -652,3 +652,259 @@ func TestPollerRefusesPollEndpointThePolicyForbids(t *testing.T) {
 		t.Fatalf("%v", err)
 	}
 }
+
+func TestRejectedAccessTokenIsNotSentAgainWhenThereIsNoOther(t *testing.T) {
+	transmitter := ssftest.New()
+	// a configured token the transmitter no longer accepts; the Authorizers pass an Invalidate
+	// on, which a fixed token has no use for
+	stale := receiver.Authorizers{receiver.BearerToken(receiver.FixedToken("stale"))}
+	p := receiver.NewPoller(transmitter.Client, stale, receiver.FixedPollEndpoint(pollURL(t, transmitter)), processor(t, transmitter), pollerOptions())
+	before := transmitter.Requests()
+	if _, err := p.PollNow(ctx); err == nil || !strings.Contains(err.Error(), "401") {
+		t.Fatal(err)
+	}
+	if sent := transmitter.Requests() - before; sent != 1 {
+		t.Fatalf("the same token was sent %d times", sent)
+	}
+}
+
+func TestResponseThatIsNotAPollResponseFailsThePoll(t *testing.T) {
+	for _, body := range []string{`{"sets": []}`, `{"sets": "none"}`, `{}`, ``, `   `, `[]`, `"sets"`, `<html>`, `{"sets": null}`} {
+		transmitter := ssftest.New()
+		transmitter.PublishDocument(pollURL(t, transmitter).Path, body)
+		p := poller(t, transmitter, &recorder{})
+		_, err := p.PollNow(ctx)
+		if err == nil || !strings.Contains(err.Error(), "RFC 8936") {
+			t.Fatalf("%q: %v", body, err)
+		}
+		if p.LastPollError() == "" || !p.LastSuccessfulPollAt().IsZero() {
+			t.Fatalf("%q looks like a successful poll", body)
+		}
+	}
+	transmitter := ssftest.New()
+	transmitter.PublishDocument(pollURL(t, transmitter).Path, `{"sets": {}}`)
+	p := poller(t, transmitter, &recorder{})
+	if pollNow(t, p) != 0 || p.LastPollError() != "" || p.LastSuccessfulPollAt().IsZero() {
+		t.Fatal("an empty sets object is a poll without SETs")
+	}
+}
+
+func TestEmptyResponseCountsAsNoSetsOnlyWhereTheReceiverWasToldSo(t *testing.T) {
+	options := pollerOptions()
+	options.AllowEmptyResponse = true
+	for _, body := range []string{``, `{}`, `{"moreAvailable": false}`} {
+		transmitter := ssftest.New()
+		transmitter.PublishDocument(pollURL(t, transmitter).Path, body)
+		p := pollerWith(t, transmitter, processor(t, transmitter), options)
+		if pollNow(t, p) != 0 || p.LastPollError() != "" {
+			t.Fatalf("%q", body)
+		}
+	}
+	// a sets member that is no object fails the poll in any case
+	for _, body := range []string{`{"sets": []}`, `{"sets": "none"}`, `[]`} {
+		transmitter := ssftest.New()
+		transmitter.PublishDocument(pollURL(t, transmitter).Path, body)
+		if _, err := pollerWith(t, transmitter, processor(t, transmitter), options).PollNow(ctx); err == nil {
+			t.Fatalf("%q", body)
+		}
+	}
+}
+
+func TestAcknowledgementsStayPendingWhenTheResponseIsNotAPollResponse(t *testing.T) {
+	transmitter := ssftest.New()
+	store := receiver.NewInMemoryPollAckStore()
+	options := pollerOptions()
+	options.AckStore = store
+	options.Transmitter = transmitter.Issuer()
+	p := pollerWith(t, transmitter, processor(t, transmitter), options)
+	_ = store.Record(ctx, transmitter.Issuer(), receiver.Ack("owed"))
+	transmitter.PublishDocument(pollURL(t, transmitter).Path, `{}`)
+	if _, err := p.PollNow(ctx); err == nil {
+		t.Fatal("no poll response")
+	}
+	if size, _ := store.Size(ctx, transmitter.Issuer()); size != 1 {
+		t.Fatal("nothing tells that the transmitter took the acknowledgement")
+	}
+	transmitter.RemoveDocument(pollURL(t, transmitter).Path)
+	pollNow(t, p)
+	if size, _ := store.Size(ctx, transmitter.Issuer()); size != 0 {
+		t.Fatal("sent again")
+	}
+}
+
+func TestStopFlushesThePendingAcknowledgementsOfSeveralBatches(t *testing.T) {
+	transmitter := ssftest.New()
+	store := receiver.NewInMemoryPollAckStore()
+	options := receiver.DefaultPollerOptions()
+	options.AckStore = store
+	options.Transmitter = transmitter.Issuer()
+	options.MaxAckBatch = 2
+	p := pollerWith(t, transmitter, processor(t, transmitter), options)
+	for _, jti := range []string{"a", "b", "c", "d", "e"} {
+		_ = store.Record(ctx, transmitter.Issuer(), receiver.Ack(jti))
+	}
+	p.Stop(ctx)
+	if size, _ := store.Size(ctx, transmitter.Issuer()); size != 0 || transmitter.PollRequests() != 3 {
+		t.Fatalf("%d left after %d requests", size, transmitter.PollRequests())
+	}
+}
+
+// failingAckStore fails or ignores what it is told to.
+type failingAckStore struct {
+	*receiver.InMemoryPollAckStore
+	failSize     atomic.Bool
+	keepAll      bool
+	failRecordOf string
+}
+
+func (s *failingAckStore) Size(ctx context.Context, issuer string) (int, error) {
+	if s.failSize.Load() {
+		return 0, errors.New("the database is shutting down")
+	}
+	return s.InMemoryPollAckStore.Size(ctx, issuer)
+}
+
+func (s *failingAckStore) Remove(ctx context.Context, issuer string, jtis []string) error {
+	if s.keepAll {
+		return nil
+	}
+	return s.InMemoryPollAckStore.Remove(ctx, issuer, jtis)
+}
+
+func (s *failingAckStore) Record(ctx context.Context, issuer string, ack receiver.PendingAck) error {
+	if s.failRecordOf == ack.JTI {
+		return errors.New("the store fails on this SET")
+	}
+	return s.InMemoryPollAckStore.Record(ctx, issuer, ack)
+}
+
+func TestStopDoesNotFailWhenTheAckStoreDoes(t *testing.T) {
+	transmitter := ssftest.New()
+	store := &failingAckStore{InMemoryPollAckStore: receiver.NewInMemoryPollAckStore()}
+	options := pollerOptions()
+	options.AckStore = store
+	p := pollerWith(t, transmitter, processor(t, transmitter), options)
+	p.Start(ctx)
+	ssftest.Eventually(t, 2*time.Second, "the first poll", func() bool { return transmitter.PollRequests() >= 1 })
+	store.failSize.Store(true)
+	p.Stop(ctx)
+	if p.IsRunning() {
+		t.Fatal("stopped")
+	}
+}
+
+func TestStopGivesUpFlushingWhenTheTransmitterDoesNotTakeTheAcknowledgements(t *testing.T) {
+	transmitter := ssftest.New()
+	store := &failingAckStore{InMemoryPollAckStore: receiver.NewInMemoryPollAckStore(), keepAll: true}
+	options := receiver.DefaultPollerOptions()
+	options.AckStore = store
+	options.Transmitter = transmitter.Issuer()
+	p := pollerWith(t, transmitter, processor(t, transmitter), options)
+	_ = store.Record(ctx, transmitter.Issuer(), receiver.Ack("owed"))
+	started := time.Now()
+	p.Stop(ctx)
+	if transmitter.PollRequests() != 1 || time.Since(started) > 2*time.Second {
+		t.Fatalf("%d requests in %v", transmitter.PollRequests(), time.Since(started))
+	}
+}
+
+func TestRequestsOfTheFlushOnStopAreGivenTheTimeTheStopHasLeft(t *testing.T) {
+	transmitter := ssftest.New()
+	store := receiver.NewInMemoryPollAckStore()
+	options := receiver.DefaultPollerOptions()
+	options.AckStore = store
+	options.Transmitter = transmitter.Issuer()
+	options.Timeout = time.Minute
+	// a transmitter that does not answer
+	silent := &http.Client{Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+		<-r.Context().Done()
+		return nil, r.Context().Err()
+	})}
+	p := receiver.NewPoller(silent, receiver.FixedToken(ssftest.AccessToken), receiver.FixedPollEndpoint(pollURL(t, transmitter)), processor(t, transmitter), options)
+	_ = store.Record(ctx, transmitter.Issuer(), receiver.Ack("owed"))
+	stopping, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
+	defer cancel()
+	started := time.Now()
+	p.Stop(stopping)
+	if elapsed := time.Since(started); elapsed > 2*time.Second {
+		t.Fatalf("the shutdown was held up for %v", elapsed)
+	}
+	if size, _ := store.Size(ctx, transmitter.Issuer()); size != 1 {
+		t.Fatal("still owed")
+	}
+}
+
+func TestLongPollWaitsTheIntervalWhenNoSetCouldBeSettled(t *testing.T) {
+	transmitter := ssftest.New()
+	transmitter.SetLongPollHold(10 * time.Second)
+	failing := receiver.HandlerFunc(func(context.Context, *receiver.Context) error { return errors.New("the handler is down") })
+	options := receiver.DefaultPollerOptions()
+	options.LongPollingHold = 10 * time.Second
+	options.Interval = time.Minute
+	p := pollerWith(t, transmitter, processor(t, transmitter, failing), options)
+	// the transmitter returns the SET at once, with every request
+	queue(transmitter)
+	p.Start(ctx)
+	defer p.Stop(ctx)
+	ssftest.Eventually(t, 2*time.Second, "the first poll", func() bool { return transmitter.PollRequests() == 1 })
+	ssftest.During(t, 300*time.Millisecond, "no tight loop", func() bool { return transmitter.PollRequests() == 1 })
+}
+
+func TestSetTheAckStoreFailsOnDoesNotKeepTheOthersFromBeingHandled(t *testing.T) {
+	transmitter := ssftest.New()
+	store := &failingAckStore{InMemoryPollAckStore: receiver.NewInMemoryPollAckStore()}
+	options := pollerOptions()
+	options.AckStore = store
+	options.Transmitter = transmitter.Issuer()
+	r := &recorder{}
+	p := pollerWith(t, transmitter, processor(t, transmitter, r), options)
+	first, second, third := queue(transmitter), queue(transmitter), queue(transmitter)
+	store.failRecordOf = second
+	if pollNow(t, p) < 3 || r.count.Load() != 3 {
+		t.Fatalf("%d handled", r.count.Load())
+	}
+	if !strings.Contains(p.LastPollError(), second) || p.LastSuccessfulPollAt().IsZero() {
+		t.Fatalf("the poll succeeded and tells about the SET: %q", p.LastPollError())
+	}
+	acknowledged := strings.Join(transmitter.AcknowledgedSets(), " ")
+	if !strings.Contains(acknowledged, first) || !strings.Contains(acknowledged, third) || strings.Contains(acknowledged, second) {
+		t.Fatalf("%v", acknowledged)
+	}
+	// once the store works again the SET is delivered again, skipped as a duplicate and acknowledged
+	store.failRecordOf = ""
+	pollNow(t, p)
+	if p.LastPollError() != "" || len(transmitter.AcknowledgedSets()) != 3 || r.count.Load() != 3 {
+		t.Fatalf("%q %v", p.LastPollError(), transmitter.AcknowledgedSets())
+	}
+}
+
+// failingDedupStore fails to claim the SET with the given jti.
+type failingDedupStore struct {
+	receiver.JTIDedupStore
+	jti string
+}
+
+func (s *failingDedupStore) Claim(ctx context.Context, set *ssf.EventToken) (receiver.JTIClaim, error) {
+	if set.JTI() == s.jti {
+		return receiver.JTIClaim{}, errors.New("the dedup store fails on this SET")
+	}
+	return s.JTIDedupStore.Claim(ctx, set)
+}
+
+func TestSetAStoreFailsOnDoesNotFailThePollAndShowsInItsLastError(t *testing.T) {
+	transmitter := ssftest.New()
+	store := &failingDedupStore{JTIDedupStore: receiver.NewInMemoryJTIDedupStore(10, 0, nil)}
+	r := &recorder{}
+	p := pollerWith(t, transmitter, receiver.NewProcessor(verifier(t, transmitter), store, receiver.ProcessorOptions{}).AddHandler(r), pollerOptions())
+	first, second := queue(transmitter), queue(transmitter)
+	store.jti = first
+	if pollNow(t, p) != 2 || r.count.Load() != 1 {
+		t.Fatalf("%d handled", r.count.Load())
+	}
+	if acknowledged := transmitter.AcknowledgedSets(); len(acknowledged) != 1 || acknowledged[0] != second {
+		t.Fatalf("%v", acknowledged)
+	}
+	if !strings.Contains(p.LastPollError(), first) {
+		t.Fatalf("%q", p.LastPollError())
+	}
+}

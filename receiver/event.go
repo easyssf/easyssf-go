@@ -3,6 +3,7 @@ package receiver
 import (
 	"context"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/easyssf/easyssf-go/ssf"
@@ -12,14 +13,31 @@ import (
 // Context is a verified ssf.EventToken together with convenient, alias-aware access to its events
 // and subjects. Passed to every Handler. Immutable, so a handler can hand it to a goroutine.
 type Context struct {
-	token    *ssf.EventToken
-	subject  *ssf.Subject
-	delivery ssf.DeliveryMethod
+	token          *ssf.EventToken
+	subject        *ssf.Subject
+	delivery       ssf.DeliveryMethod
+	subjectIssuers []string
 }
 
-// NewContext is the context of a verified SET.
+// NewContext is the context of a verified SET of a transmitter that is responsible for its own
+// issuer only.
 func NewContext(token *ssf.EventToken, delivery ssf.DeliveryMethod) *Context {
-	return &Context{token: token, subject: ssf.SubjectFrom(token.SubjectID()), delivery: delivery}
+	return NewContextWithSubjectIssuers(token, delivery, nil)
+}
+
+// NewContextWithSubjectIssuers is the context of a verified SET of a transmitter that is
+// responsible for the given issuers besides its own, see Context.SubjectIssuers.
+func NewContextWithSubjectIssuers(token *ssf.EventToken, delivery ssf.DeliveryMethod, subjectIssuers []string) *Context {
+	issuers := make([]string, 0, 1+len(subjectIssuers))
+	if issuer := token.Issuer(); issuer != "" {
+		issuers = append(issuers, issuer)
+	}
+	for _, issuer := range subjectIssuers {
+		if strings.TrimSpace(issuer) != "" && !containsString(issuers, issuer) {
+			issuers = append(issuers, issuer)
+		}
+	}
+	return &Context{token: token, subject: ssf.SubjectFrom(token.SubjectID()), delivery: delivery, subjectIssuers: issuers}
 }
 
 // EventToken is the verified SET.
@@ -31,6 +49,20 @@ func (c *Context) DeliveryMethod() ssf.DeliveryMethod { return c.delivery }
 // IdempotencyKey is the key for making the side effects of a handler idempotent, the issuer and
 // jti of the SET: a SET is handled at least once, not exactly once (see Handler).
 func (c *Context) IdempotencyKey() string { return c.token.IdempotencyKey() }
+
+// SubjectIssuers are the issuers the transmitter of the SET is responsible for: its own, the iss
+// of the SET, first, and those the receiver was told it may name subjects of
+// (easyssf.receiver.subject-issuers). A handler acts on the users, sessions and tokens of these
+// issuers only, whatever the subject of the event names: the signature of a SET proves who sent
+// it, not that the sender is responsible for the subject. With several transmitters, the
+// identity providers of the tenants of an application for instance, this keeps one from ending
+// the sessions of the users of another. The slice is shared, do not change it.
+func (c *Context) SubjectIssuers() []string { return c.subjectIssuers }
+
+// IsSubjectIssuer reports whether issuer is one of the SubjectIssuers.
+func (c *Context) IsSubjectIssuer(issuer string) bool {
+	return containsString(c.subjectIssuers, issuer)
+}
 
 // EventTypes are the event type URIs contained in the SET, sorted.
 func (c *Context) EventTypes() []string {

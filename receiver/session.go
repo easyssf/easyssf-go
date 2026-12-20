@@ -17,20 +17,27 @@ import (
 // port and of org.easyssf.receiver.session.
 
 // SessionTerminator terminates the local sessions of a subject. Implement it over the session
-// store of the application; SubjectMatches tells which sessions belong to the subject.
+// store of the application; SubjectMatchesWithin tells which sessions belong to the subject.
 type SessionTerminator interface {
-	// TerminateSessions terminates the sessions that belong to the given subject: the session
-	// with the subject's session identifier if it has one, otherwise all sessions of its user.
-	// Returns the number of terminated sessions.
-	TerminateSessions(ctx context.Context, subject *ssf.Subject) (int, error)
+	// TerminateSessions terminates the sessions that belong to the given subject among those of
+	// users of the given issuers: the session with the subject's session identifier if it has
+	// one, otherwise all sessions of its user. Returns the number of terminated sessions.
+	//
+	// issuers are the issuers the transmitter of the event is responsible for
+	// (Context.SubjectIssuers). Where sessions of users of several issuers exist, of several
+	// identity providers or tenants, only sessions of these issuers may be terminated: a subject
+	// that names no issuer, an email address or a session identifier for instance, otherwise
+	// ends the sessions of a user of another issuer as well. SubjectMatchesWithin matches within
+	// issuers.
+	TerminateSessions(ctx context.Context, subject *ssf.Subject, issuers []string) (int, error)
 }
 
 // SessionTerminatorFunc is a SessionTerminator written as a function.
-type SessionTerminatorFunc func(ctx context.Context, subject *ssf.Subject) (int, error)
+type SessionTerminatorFunc func(ctx context.Context, subject *ssf.Subject, issuers []string) (int, error)
 
 // TerminateSessions implements SessionTerminator.
-func (f SessionTerminatorFunc) TerminateSessions(ctx context.Context, subject *ssf.Subject) (int, error) {
-	return f(ctx, subject)
+func (f SessionTerminatorFunc) TerminateSessions(ctx context.Context, subject *ssf.Subject, issuers []string) (int, error) {
+	return f(ctx, subject, issuers)
 }
 
 // DefaultSessionTerminationUserEventTypes are the event types that terminate all sessions of
@@ -42,6 +49,10 @@ var DefaultSessionTerminationUserEventTypes = []string{"CaepCredentialChange"}
 // Session events (by default CAEP session-revoked) terminate the session named by the event, or
 // all sessions of its user if it names no session. User events (by default CAEP
 // credential-change) always terminate all sessions of the user.
+//
+// Only sessions of users of the issuers the transmitter is responsible for are terminated
+// (Context.SubjectIssuers): an event whose subject names another issuer is ignored, and the
+// SessionTerminator is given the issuers for the subjects that name none.
 type SessionTerminationHandler struct {
 	terminator        SessionTerminator
 	sessionEventTypes []string
@@ -89,12 +100,28 @@ func (h *SessionTerminationHandler) terminate(ctx context.Context, event *Contex
 			"event", alias, "jti", event.EventToken().JTI())
 		return nil
 	}
-	terminated, err := h.terminator.TerminateSessions(ctx, subject)
+	if issuer := issuerOf(subject); issuer != "" && !event.IsSubjectIssuer(issuer) {
+		// the signature of the SET proves who sent it, not that the sender is responsible for
+		// the subject
+		h.log.Warn("event names a subject of an issuer the transmitter is not responsible for, no sessions were terminated",
+			"event", alias, "jti", event.EventToken().JTI(), "issuer", issuer, "transmitter", event.EventToken().Issuer())
+		return nil
+	}
+	terminated, err := h.terminator.TerminateSessions(ctx, subject, event.SubjectIssuers())
 	if err != nil {
 		return err
 	}
 	h.log.Info("terminated session(s)", "event", alias, "terminated", terminated, "subject", describeSubject(subject))
 	return nil
+}
+
+// issuerOf is the issuer the subject names: the one of its session or, as a session belongs to
+// its user, of the user; "" if it names none.
+func issuerOf(subject *ssf.Subject) string {
+	if session := subject.Session(); session != nil && session.Issuer() != "" {
+		return session.Issuer()
+	}
+	return subject.Issuer()
 }
 
 func describeSubject(subject *ssf.Subject) string {
@@ -126,6 +153,10 @@ var DefaultScimAttributeClaims = [][2]string{{"externalId", "sub"}, {"id", "sub"
 // A scim identifier (RFC 9967) names a resource of a SCIM service provider, whose identifiers an
 // OpenID Provider may or may not share; it is matched with the DefaultScimAttributeClaims, see
 // SubjectMatchesWith.
+//
+// Most identifiers name no issuer: an email address, a phone number, a session or opaque
+// identifier and a SCIM resource match a user of any issuer. Where users of several issuers log
+// in, use SubjectMatchesWithin with the issuers the transmitter of the event is responsible for.
 func SubjectMatches(subject *ssf.Subject, claims ssf.Claims, name string) bool {
 	return SubjectMatchesWith(subject, claims, name, DefaultScimAttributeClaims)
 }
@@ -136,6 +167,23 @@ func SubjectMatches(subject *ssf.Subject, claims ssf.Claims, name string) bool {
 // value of each entry) does. Values compared with the email claim match ignoring case, all
 // others exactly.
 func SubjectMatchesWith(subject *ssf.Subject, claims ssf.Claims, name string, scimAttributeClaims [][2]string) bool {
+	return SubjectMatchesWithin(subject, claims, name, scimAttributeClaims, nil)
+}
+
+// SubjectMatchesWithin is SubjectMatchesWith within the issuers the transmitter of the event is
+// responsible for (Context.SubjectIssuers, what a SessionTerminator is given): the subject only
+// matches claims whose iss is one of them, so claims without an iss never match. nil issuers
+// match whatever the issuer; an empty, non-nil slice matches nothing. scimAttributeClaims are
+// the DefaultScimAttributeClaims if nil.
+func SubjectMatchesWithin(subject *ssf.Subject, claims ssf.Claims, name string, scimAttributeClaims [][2]string, issuers []string) bool {
+	if scimAttributeClaims == nil {
+		scimAttributeClaims = DefaultScimAttributeClaims
+	}
+	if issuers != nil {
+		if issuer := claimString(claims, "iss"); issuer == "" || !containsString(issuers, issuer) {
+			return false
+		}
+	}
 	sessionID := claimString(claims, "sid")
 	userSubject := claimString(claims, "sub")
 	if userSubject == "" {

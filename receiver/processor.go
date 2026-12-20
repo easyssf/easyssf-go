@@ -29,6 +29,10 @@ type StreamVerificationCheck func(issuer string) func(event *Context) error
 // metadata, by its issuer; empty for an unknown issuer.
 type CriticalSubjectMembers func(issuer string) []string
 
+// SubjectIssuers looks up the issuers a transmitter is responsible for besides its own, by its
+// issuer; empty for none, see Context.SubjectIssuers.
+type SubjectIssuers func(issuer string) []string
+
 // ProcessorOptions say how a Processor processes SETs beyond verifying, de-duplicating and
 // handling them. The zero value is usable.
 type ProcessorOptions struct {
@@ -48,6 +52,11 @@ type ProcessorOptions struct {
 	// CriticalSubjectMembers are the critical_subject_members a transmitter declares in its
 	// metadata, by its issuer. Nothing is critical while this is nil.
 	CriticalSubjectMembers CriticalSubjectMembers
+	// SubjectIssuers are the issuers a transmitter is responsible for besides its own, by its
+	// issuer. By default, while this is nil, a transmitter is responsible for its own issuer
+	// only: handlers act on the users, sessions and tokens of the issuer of a SET, see
+	// Context.SubjectIssuers.
+	SubjectIssuers SubjectIssuers
 	// ClaimRenewal renews the claim of a SET at this interval while its handlers run
 	// (JTIDedupStore.Renew), so that a handler that runs longer than the lease of the dedup
 	// store does not lose the SET to another instance; a third of the lease is a good
@@ -96,18 +105,16 @@ func (p *Processor) HandlerCount() int { return len(p.handlers) }
 // Process verifies and handles the given SET, in JWS compact serialization. It returns a
 // RejectedError, a TransmitterUnavailableError, ErrInProgress, a HandlingError or a StoreError.
 func (p *Processor) Process(ctx context.Context, encodedSET string, delivery ssf.DeliveryMethod) (ProcessingOutcome, error) {
-	unverifiedIssuer := UnverifiedIssuer(encodedSET)
-	token, err := p.verify(ctx, encodedSET)
+	token, event, err := p.verify(ctx, encodedSET, delivery)
 	if err != nil {
 		outcome := OutcomeInvalid
 		if IsTransmitterUnavailable(err) {
 			outcome = OutcomeUnavailable
 		}
-		p.metrics.SetReceived(unverifiedIssuer, delivery, outcome)
+		p.metrics.SetReceived(p.knownIssuer(UnverifiedIssuer(encodedSET)), delivery, outcome)
 		return 0, err
 	}
 	issuer := token.Issuer()
-	event := NewContext(token, delivery)
 	var claim JTIClaim
 	if p.dedup != nil {
 		claim, err = p.dedup.Claim(ctx, token)
@@ -182,20 +189,37 @@ func (p *Processor) handle(ctx context.Context, handler Handler, event *Context)
 	return handler.Handle(ctx, event)
 }
 
-func (p *Processor) verify(ctx context.Context, encodedSET string) (*ssf.EventToken, error) {
+func (p *Processor) verify(ctx context.Context, encodedSET string, delivery ssf.DeliveryMethod) (*ssf.EventToken, *Context, error) {
 	token, err := p.verifier.Verify(ctx, encodedSET)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	event := NewContext(token, ssf.Push)
+	var subjectIssuers []string
+	if p.options.SubjectIssuers != nil {
+		subjectIssuers = p.options.SubjectIssuers(token.Issuer())
+	}
+	event := NewContextWithSubjectIssuers(token, delivery, subjectIssuers)
 	if p.options.StreamVerifications != nil {
 		if check := p.options.StreamVerifications(token.Issuer()); check != nil {
 			if err := check(event); err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 		}
 	}
-	return token, p.checkCriticalSubjectMembers(event)
+	if err := p.checkCriticalSubjectMembers(event); err != nil {
+		return nil, nil, err
+	}
+	return token, event, nil
+}
+
+// knownIssuer is the issuer of a SET that was not verified, for the metrics: anyone who reaches
+// the push endpoint chooses it, so only the issuer of a transmitter of this receiver is passed
+// on, and every other SET counts as one of no known transmitter, "".
+func (p *Processor) knownIssuer(unverifiedIssuer string) string {
+	if knows, ok := p.verifier.(KnowsIssuer); ok && knows.KnowsIssuer(unverifiedIssuer) {
+		return unverifiedIssuer
+	}
+	return ""
 }
 
 func (p *Processor) checkCriticalSubjectMembers(event *Context) error {

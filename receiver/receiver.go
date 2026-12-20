@@ -10,6 +10,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/go-jose/go-jose/v4"
+
 	"github.com/easyssf/easyssf-go/ssf"
 	"github.com/easyssf/easyssf-go/ssf/eventtypes"
 )
@@ -50,6 +52,7 @@ type options struct {
 	revocations TokenRevocationStore
 	acks        PollAckStore
 	terminator  SessionTerminator
+	assertions  ClientAssertionProvider
 	customizers []func(*Transmitter)
 }
 
@@ -89,6 +92,13 @@ func WithPollAckStore(store PollAckStore) Option { return func(o *options) { o.a
 // arrives, see SessionTerminationHandler and easyssf.receiver.session-termination.
 func WithSessionTerminator(terminator SessionTerminator) Option {
 	return func(o *options) { o.terminator = terminator }
+}
+
+// WithClientAssertionProvider provides the JWT the receiver authenticates with at the token
+// endpoint, for a transmitter with oauth2.client-authentication-method = client-assertion and
+// no oauth2.client-assertion.file.
+func WithClientAssertionProvider(provider ClientAssertionProvider) Option {
+	return func(o *options) { o.assertions = provider }
 }
 
 // WithTransmitterCustomizer replaces parts of any transmitter before the receiver is assembled,
@@ -153,6 +163,7 @@ func New(config Config, opts ...Option) (*Receiver, error) {
 		Log:                      log,
 		UnderstoodSubjectMembers: nonEmpty(config.UnderstoodSubjectMembers, ssf.Members),
 		CriticalSubjectMembers:   r.criticalSubjectMembers,
+		SubjectIssuers:           r.subjectIssuers,
 		StreamVerifications:      r.streamVerification,
 	}
 	if config.Dedup.Enabled {
@@ -242,7 +253,10 @@ func (r *Receiver) buildTransmitter(name string, config TransmitterConfig, o opt
 		r.log.Warn(prefix+"allow-insecure-http is on, the SSF transmitter is used without TLS. For development only", "transmitter", r.describe(name, issuer))
 	}
 
-	tokens := r.tokenProvider(config, timeout, maxResponseSize, o)
+	tokens, err := r.tokenProvider(prefix, config, timeout, maxResponseSize, o)
+	if err != nil {
+		return nil, err
+	}
 	authorizer := Authorizers{headers, BearerToken(tokens)}
 	stream := NewReceiverStream()
 	streamClient := NewStreamClient(metadata, r.client, authorizer)
@@ -253,6 +267,11 @@ func (r *Receiver) buildTransmitter(name string, config TransmitterConfig, o opt
 	transmitter := &Transmitter{Name: name, Issuer: issuer, Config: config, Metadata: metadata, Tokens: tokens, Authorizer: authorizer,
 		StreamClient: streamClient, Stream: stream, Verification: verification, AutoStartPolling: config.Poll.AutoStartup,
 		PushAuthorizationHeader: strings.TrimSpace(config.Push.ExpectedAuthHeader)}
+	for _, subjectIssuer := range config.SubjectIssuers {
+		if subjectIssuer = strings.TrimSpace(subjectIssuer); subjectIssuer != "" {
+			transmitter.SubjectIssuers = append(transmitter.SubjectIssuers, subjectIssuer)
+		}
+	}
 
 	// the keys: fetched like the metadata, with the configured headers but no token (the keys
 	// are public), retried and redirected per the same configuration
@@ -287,6 +306,7 @@ func (r *Receiver) buildTransmitter(name string, config TransmitterConfig, o opt
 	// set-validation.allow-any-audience
 	verifierOptions := DefaultVerifierOptions()
 	verifierOptions.Clock = o.clock
+	verifierOptions.Log = r.log
 	verifierOptions.MinRSAKeySize = config.SetValidation.MinRSAKeySize
 	verifierOptions.RequireTypeHeader = config.SetValidation.RequireTypeHeader
 	verifierOptions.ClockSkew = config.SetValidation.ClockSkew.Std()
@@ -339,6 +359,7 @@ func (r *Receiver) buildTransmitter(name string, config TransmitterConfig, o opt
 		pollerOptions.Interval = poll.Interval.Std()
 		pollerOptions.InitialDelay = poll.InitialDelay.Std()
 		pollerOptions.MaxEvents = poll.MaxEvents
+		pollerOptions.AllowEmptyResponse = poll.AllowEmptyResponse
 		if poll.LongPolling {
 			pollerOptions.LongPollingHold = poll.LongPollingHold.Std()
 		}
@@ -364,16 +385,16 @@ func (r *Receiver) buildTransmitter(name string, config TransmitterConfig, o opt
 	return transmitter, nil
 }
 
-func (r *Receiver) tokenProvider(config TransmitterConfig, timeout time.Duration, maxResponseSize int64, o options) TokenProvider {
+func (r *Receiver) tokenProvider(prefix string, config TransmitterConfig, timeout time.Duration, maxResponseSize int64, o options) (TokenProvider, error) {
 	if token := strings.TrimSpace(config.TransmitterAccessToken); token != "" {
-		return FixedToken(token)
+		return FixedToken(token), nil
 	}
 	if config.OAuth2.TokenURI == "" {
-		return NoToken{}
+		return NoToken{}, nil
 	}
 	tokenURL, err := url.Parse(config.OAuth2.TokenURI)
 	if err != nil {
-		return NoToken{} // the validation reported it
+		return nil, err // the validation reported it already
 	}
 	options := DefaultClientCredentialsOptions()
 	options.Policy = config.URIPolicy()
@@ -384,7 +405,39 @@ func (r *Receiver) tokenProvider(config TransmitterConfig, timeout time.Duration
 	options.Timeout = timeout
 	options.MaxResponseSize = maxResponseSize
 	options.Clock = o.clock
-	return NewClientCredentialsTokenProvider(r.client, tokenURL, config.OAuth2.ClientID, config.OAuth2.ClientSecret, options)
+	options.Log = r.log
+	clientID := strings.TrimSpace(config.OAuth2.ClientID)
+	switch method, _ := config.OAuth2.AuthenticationMethod(); method {
+	case TLSClientAuth:
+		// the certificate is the one of the HTTP client, WithHTTPClient
+		return NewTLSClientAuthTokenProvider(r.client, tokenURL, clientID, options), nil
+	case ClientAssertion:
+		assertions := o.assertions
+		if file := strings.TrimSpace(config.OAuth2.ClientAssertion.File); file != "" {
+			// the file may appear later, it is read with every token request
+			assertions = NewFileClientAssertionProvider(file)
+		}
+		if assertions == nil {
+			return nil, fmt.Errorf("%[1]soauth2.client-assertion.file: The file with the client assertion or a ClientAssertionProvider "+
+				"(WithClientAssertionProvider) is required for %[1]soauth2.client-authentication-method = client-assertion", prefix)
+		}
+		return NewClientAssertionTokenProvider(r.client, tokenURL, clientID, assertions, options), nil
+	case PrivateKeyJWT:
+		jwt := config.OAuth2.PrivateKeyJWT
+		// never the value in a message: it may be the key itself
+		key, err := LoadPrivateKey(jwt.PrivateKey)
+		if err != nil {
+			return nil, fmt.Errorf("%soauth2.private-key-jwt.private-key: The private key could not be read: %w", prefix, err)
+		}
+		options.ClientAssertionAlgorithm = jose.SignatureAlgorithm(strings.TrimSpace(jwt.Algorithm))
+		options.ClientAssertionAudience = jwt.Audience
+		provider, err := NewPrivateKeyJWTTokenProvider(r.client, tokenURL, clientID, key, jwt.KeyID, options)
+		if err != nil {
+			return nil, fmt.Errorf("%soauth2.private-key-jwt: %w", prefix, err)
+		}
+		return provider, nil
+	}
+	return NewClientCredentialsTokenProvider(r.client, tokenURL, clientID, config.OAuth2.ClientSecret, options), nil
 }
 
 // desiredStream is the stream the receiver wants at the transmitter, from its configuration.
@@ -400,6 +453,13 @@ func desiredStream(config TransmitterConfig) *ssf.StreamConfiguration {
 func (r *Receiver) criticalSubjectMembers(issuer string) []string {
 	if transmitter := r.byIssuer[issuer]; transmitter != nil {
 		return transmitter.CriticalSubjectMembers()
+	}
+	return nil
+}
+
+func (r *Receiver) subjectIssuers(issuer string) []string {
+	if transmitter := r.byIssuer[issuer]; transmitter != nil {
+		return transmitter.SubjectIssuers
 	}
 	return nil
 }
@@ -476,8 +536,55 @@ func (r *Receiver) NameOf(issuer string) string {
 // adapter, or to process SETs received another way.
 func (r *Receiver) Processor() *Processor { return r.processor }
 
-// PushHandler is the push endpoint, an http.Handler; mount it at PushEndpointPath.
+// PushHandler is the push endpoint for all transmitters, an http.Handler; mount it at
+// PushEndpointPath. It is there whatever easyssf.receiver.push.endpoints says: PushEndpoints
+// serves the endpoints that setting asks for.
 func (r *Receiver) PushHandler() *PushHandler { return r.push }
+
+// PushHandlerFor is the push endpoint of the transmitter with the given name alone, nil if
+// there is no such transmitter or it does not deliver by push: it accepts only the SETs and the
+// Authorization header of that transmitter, and checks the header before it reads the body.
+// PushEndpoints mounts it at PushEndpointPath followed by the name.
+func (r *Receiver) PushHandlerFor(name string) http.Handler {
+	transmitter := r.Transmitter(name)
+	if transmitter == nil || transmitter.Poller != nil {
+		return nil
+	}
+	return r.push.ForTransmitter(transmitter.Issuer)
+}
+
+// PushEndpoints serves the push endpoints easyssf.receiver.push.endpoints asks for, by the path
+// of the request: with shared, the default, the endpoint for all transmitters at
+// PushEndpointPath; with per-transmitter, an endpoint for every transmitter that delivers by
+// push at PushEndpointPath followed by its name, /ssf/push/default and /ssf/push/<name>; with
+// both, all of them. Any other path is answered with 404, a name that is not the one of a
+// transmitter that pushes included. Mount it at PushEndpointPath and at everything below it:
+//
+//	mux.Handle(rcv.PushEndpointPath(), rcv.PushEndpoints())
+//	mux.Handle(rcv.PushEndpointPath()+"/", rcv.PushEndpoints())
+//
+// The endpoint of a transmitter checks the expected-auth-header of that transmitter before it
+// reads the body, which the shared endpoint of a receiver with several transmitters cannot, and
+// rejects a valid SET of another transmitter of the receiver with invalid_issuer.
+func (r *Receiver) PushEndpoints() http.Handler {
+	mode, _ := r.config.Push.PushEndpoints()
+	shared := r.config.Push.EndpointPath
+	below := strings.TrimRight(shared, "/") + "/"
+	return http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
+		path := request.URL.Path
+		if path == shared && mode != PushEndpointsPerTransmitter {
+			r.push.ServeHTTP(w, request)
+			return
+		}
+		if name, ok := strings.CutPrefix(path, below); ok && name != "" && mode != PushEndpointsShared {
+			if handler := r.PushHandlerFor(name); handler != nil {
+				handler.ServeHTTP(w, request)
+				return
+			}
+		}
+		http.NotFound(w, request)
+	})
+}
 
 // PushEndpointPath is where PushHandler should be mounted, easyssf.receiver.push.endpoint-path.
 func (r *Receiver) PushEndpointPath() string { return r.config.Push.EndpointPath }

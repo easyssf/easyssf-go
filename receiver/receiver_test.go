@@ -6,6 +6,8 @@ package receiver_test
 import (
 	"context"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -282,7 +284,7 @@ func TestCustomizerReplacesPartsBeforeTheTransmitterIsBuilt(t *testing.T) {
 func TestSessionTerminatorIsCalledForSessionEvents(t *testing.T) {
 	transmitter := ssftest.New()
 	var terminated []*ssf.Subject
-	terminator := receiver.SessionTerminatorFunc(func(_ context.Context, subject *ssf.Subject) (int, error) {
+	terminator := receiver.SessionTerminatorFunc(func(_ context.Context, subject *ssf.Subject, _ []string) (int, error) {
 		terminated = append(terminated, subject)
 		return 1, nil
 	})
@@ -368,5 +370,162 @@ func TestReceiverStartsAgainAfterTheContextOfStartWasCancelled(t *testing.T) {
 	rcv.Stop(ctx)
 	if registrar.IsRunning() {
 		t.Fatal("not stopped")
+	}
+}
+
+// PerTransmitterPushEndpointIntegrationTests of the Spring Boot starter
+
+func post(handler http.Handler, path, authorization, body string) *httptest.ResponseRecorder {
+	request := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
+	if authorization != "" {
+		request.Header.Set("Authorization", authorization)
+	}
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+	return response
+}
+
+// pushing is a receiver with two transmitters that push and one that is polled.
+func pushing(t *testing.T, endpoints string) (first, second *ssftest.TestTransmitter, rcv *receiver.Receiver) {
+	t.Helper()
+	first = ssftest.WithMetadata(ssftest.MetadataSSF, "first.example")
+	second = ssftest.WithMetadata(ssftest.MetadataSSF, "second.example")
+	polled := ssftest.WithMetadata(ssftest.MetadataSSF, "polled.example")
+	config := receiver.DefaultConfig()
+	config.TransmitterIssuer = first.Issuer()
+	config.ExpectedAudience = ssftest.Audience
+	config.Push.ExpectedAuthHeader = "Bearer first"
+	config.Push.Endpoints = endpoints
+	other := receiver.DefaultTransmitterConfig()
+	other.TransmitterIssuer = second.Issuer()
+	other.ExpectedAudience = ssftest.Audience
+	other.Push.ExpectedAuthHeader = "Bearer second"
+	poll := receiver.DefaultTransmitterConfig()
+	poll.TransmitterIssuer = polled.Issuer()
+	poll.ExpectedAudience = ssftest.Audience
+	poll.DeliveryMethod = "poll"
+	poll.Poll.EndpointURL = polled.PollURL()
+	poll.Poll.AutoStartup = false
+	config.Transmitters = map[string]receiver.TransmitterConfig{"second": other, "polled": poll}
+	rcv, err := receiver.New(config, receiver.WithHTTPClient(ssftest.ClientFor(first, second, polled)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return first, second, rcv
+}
+
+func TestServesAnEndpointPerTransmitterNextToTheSharedOne(t *testing.T) {
+	first, second, rcv := pushing(t, "both")
+	endpoints := rcv.PushEndpoints()
+	setOf := func(transmitter *ssftest.TestTransmitter) string {
+		return transmitter.Set("CaepSessionRevoked", alice(transmitter))
+	}
+	if post(endpoints, "/ssf/push", "Bearer first", setOf(first)).Code != 202 || post(endpoints, "/ssf/push", "Bearer second", setOf(second)).Code != 202 {
+		t.Fatal("the shared endpoint tells the transmitters apart by the issuer of the SET")
+	}
+	if post(endpoints, "/ssf/push/default", "Bearer first", setOf(first)).Code != 202 || post(endpoints, "/ssf/push/second", "Bearer second", setOf(second)).Code != 202 {
+		t.Fatal("the endpoint of a transmitter")
+	}
+	// the header of the transmitter of the endpoint, checked before the body is read
+	request := httptest.NewRequest(http.MethodPost, "/ssf/push/second", unread{t})
+	request.Header.Set("Authorization", "Bearer first")
+	response := httptest.NewRecorder()
+	endpoints.ServeHTTP(response, request)
+	if response.Code != 401 {
+		t.Fatalf("%d", response.Code)
+	}
+	// a valid SET of another transmitter of the receiver
+	wrong := post(endpoints, "/ssf/push/second", "Bearer second", setOf(first))
+	if wrong.Code != 400 || !strings.Contains(wrong.Body.String(), "invalid_issuer") {
+		t.Fatalf("%d %s", wrong.Code, wrong.Body)
+	}
+	// no transmitter of that name, one that is polled, and paths below
+	for _, path := range []string{"/ssf/push/unknown", "/ssf/push/polled", "/ssf/push/", "/ssf/push/second/more", "/ssf/pushy", "/other"} {
+		if code := post(endpoints, path, "Bearer second", setOf(second)).Code; code != 404 {
+			t.Fatalf("%s: %d", path, code)
+		}
+	}
+	if rcv.PushHandlerFor("second") == nil || rcv.PushHandlerFor("polled") != nil || rcv.PushHandlerFor("unknown") != nil {
+		t.Fatal("a handler per transmitter that pushes")
+	}
+}
+
+func TestServesTheEndpointsTheConfigurationAsksFor(t *testing.T) {
+	first, _, shared := pushing(t, "")
+	set := func() string { return first.Set("CaepSessionRevoked", alice(first)) }
+	if post(shared.PushEndpoints(), "/ssf/push", "Bearer first", set()).Code != 202 || post(shared.PushEndpoints(), "/ssf/push/default", "Bearer first", set()).Code != 404 {
+		t.Fatal("shared, the default: the endpoint for all transmitters only")
+	}
+	_, _, perTransmitter := pushing(t, "per-transmitter")
+	if post(perTransmitter.PushEndpoints(), "/ssf/push", "Bearer first", set()).Code != 404 || post(perTransmitter.PushEndpoints(), "/ssf/push/default", "Bearer first", set()).Code != 202 {
+		t.Fatal("per-transmitter: no shared endpoint")
+	}
+	config := pushConfig(first)
+	config.Push.Endpoints = "each"
+	if err := config.Validate(); err == nil || !strings.Contains(err.Error(), "push.endpoints") {
+		t.Fatal(err)
+	}
+	// a single transmitter has its endpoint as well
+	config.Push.Endpoints = "PER_TRANSMITTER"
+	single, err := receiver.New(config, receiver.WithHTTPClient(first.Client))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if post(single.PushEndpoints(), "/ssf/push/default", secret, set()).Code != 202 || post(single.PushEndpoints(), "/ssf/push/default", "Bearer wrong", set()).Code != 401 {
+		t.Fatal("the endpoint of the default transmitter")
+	}
+}
+
+func TestNewSettingsBindFromJSON(t *testing.T) {
+	config := receiver.DefaultConfig()
+	document := `{
+		"transmitter-issuer": "https://ssf.example",
+		"subject-issuers": ["https://idp.example"],
+		"expected-audience": "https://app.example",
+		"poll": {"allow-empty-response": true},
+		"push": {"endpoints": "both"},
+		"oauth2": {"token-uri": "https://idp.example/token", "client-id": "app", "client-authentication-method": "private-key-jwt",
+			"private-key-jwt": {"private-key": "file:/etc/ssf/receiver.key", "key-id": "k1", "algorithm": "PS256", "audience": "https://idp.example"},
+			"client-assertion": {"file": "/var/run/secrets/tokens/ssf"}}
+	}`
+	decoder := json.NewDecoder(strings.NewReader(document))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&config); err != nil {
+		t.Fatal(err)
+	}
+	if err := config.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	method, _ := config.OAuth2.AuthenticationMethod()
+	mode, _ := config.Push.PushEndpoints()
+	if len(config.SubjectIssuers) != 1 || !config.Poll.AllowEmptyResponse || mode != receiver.PushEndpointsBoth || method != receiver.PrivateKeyJWT ||
+		config.OAuth2.PrivateKeyJWT.KeyID != "k1" || config.OAuth2.PrivateKeyJWT.Algorithm != "PS256" || config.OAuth2.PrivateKeyJWT.Audience != "https://idp.example" ||
+		config.OAuth2.ClientAssertion.File != "/var/run/secrets/tokens/ssf" {
+		t.Fatalf("%+v", config)
+	}
+	defaults := receiver.DefaultConfig()
+	if algorithms := strings.Join(defaults.EffectiveAcceptedAlgorithms(), " "); algorithms != "RS256 RS384 RS512 PS256 PS384 PS512 ES384 ES512" {
+		t.Fatal(algorithms)
+	}
+	for name, expected := range map[string]string{"": receiver.ClientSecretBasic, "basic": receiver.ClientSecretBasic, "POST": receiver.ClientSecretPost,
+		"client_secret_post": receiver.ClientSecretPost, "private_key_jwt": receiver.PrivateKeyJWT, "client-assertion": receiver.ClientAssertion,
+		"tls-client-auth": receiver.TLSClientAuth, "self_signed_tls_client_auth": receiver.TLSClientAuth} {
+		oauth2 := receiver.OAuth2Config{ClientAuthenticationMethod: name}
+		if method, ok := oauth2.AuthenticationMethod(); !ok || method != expected {
+			t.Fatalf("%q: %q", name, method)
+		}
+	}
+	// without a secret: tls-client-auth needs the client id, client-assertion not even that
+	config.OAuth2.ClientAuthenticationMethod, config.OAuth2.ClientID = "tls-client-auth", ""
+	if err := config.Validate(); err == nil || !strings.Contains(err.Error(), "oauth2.client-id") {
+		t.Fatal(err)
+	}
+	config.OAuth2.ClientAuthenticationMethod = "client-assertion"
+	if err := config.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	config.OAuth2.ClientAuthenticationMethod = "none"
+	if err := config.Validate(); err == nil || !strings.Contains(err.Error(), "client-authentication-method") {
+		t.Fatal(err)
 	}
 }

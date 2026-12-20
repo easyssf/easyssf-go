@@ -74,14 +74,25 @@ type scoped struct{ issuer, id string }
 
 type subjectRevocation struct{ revokedAt, expiresAt time.Time }
 
+// maxRevocationCleanupInterval is how often the in-memory store goes through its revocations to
+// remove the expired ones, at most.
+const maxRevocationCleanupInterval = time.Minute
+
 // InMemoryTokenRevocationStore is a TokenRevocationStore that keeps revocations in memory for a
 // fixed time. Its content is lost on restart and not shared between instances.
+//
+// An expired revocation is no longer answered from the moment it expires. It is removed from
+// memory with a revocation that follows, at most once a minute (or once per ttl if that is
+// shorter): going through all revocations with every new one would make a burst of them take
+// quadratic time.
 type InMemoryTokenRevocationStore struct {
-	ttl      time.Duration
-	clock    Clock
-	mu       sync.Mutex
-	sessions map[scoped]time.Time // expiry
-	subjects map[scoped]subjectRevocation
+	ttl             time.Duration
+	cleanupInterval time.Duration
+	clock           Clock
+	mu              sync.Mutex
+	nextCleanup     time.Time
+	sessions        map[scoped]time.Time // expiry
+	subjects        map[scoped]subjectRevocation
 }
 
 // NewInMemoryTokenRevocationStore keeps revocations for ttl (24 hours if zero), the maximum
@@ -93,10 +104,24 @@ func NewInMemoryTokenRevocationStore(ttl time.Duration, clock Clock) *InMemoryTo
 	if clock == nil {
 		clock = SystemClock
 	}
-	return &InMemoryTokenRevocationStore{ttl: ttl, clock: clock, sessions: map[scoped]time.Time{}, subjects: map[scoped]subjectRevocation{}}
+	interval := min(ttl, maxRevocationCleanupInterval)
+	return &InMemoryTokenRevocationStore{ttl: ttl, cleanupInterval: interval, clock: clock, nextCleanup: clock().Add(interval),
+		sessions: map[scoped]time.Time{}, subjects: map[scoped]subjectRevocation{}}
+}
+
+// Size is the number of revocations in memory, the expired ones that were not removed yet
+// included.
+func (s *InMemoryTokenRevocationStore) Size() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.sessions) + len(s.subjects)
 }
 
 func (s *InMemoryTokenRevocationStore) purge(now time.Time) {
+	if now.Before(s.nextCleanup) {
+		return
+	}
+	s.nextCleanup = now.Add(s.cleanupInterval)
 	for key, expiry := range s.sessions {
 		if !expiry.After(now) {
 			delete(s.sessions, key)
@@ -126,7 +151,9 @@ func (s *InMemoryTokenRevocationStore) RevokeSubject(_ context.Context, issuer, 
 	now := s.clock()
 	s.purge(now)
 	key := scoped{issuer, subject}
-	if existing, ok := s.subjects[key]; ok && existing.revokedAt.After(revokedAt) {
+	// an event delivered late must not shorten a more recent revocation; one that is expired
+	// does not count, it is only still there because expired ones are not removed every time
+	if existing, ok := s.subjects[key]; ok && existing.expiresAt.After(now) && existing.revokedAt.After(revokedAt) {
 		revokedAt = existing.revokedAt
 	}
 	s.subjects[key] = subjectRevocation{revokedAt: revokedAt, expiresAt: now.Add(s.ttl)}
@@ -160,8 +187,13 @@ var DefaultSessionEventTypes = []string{"CaepSessionRevoked"}
 //
 // A session event that names a session revokes the tokens of that session; one that only names a
 // user revokes all tokens of that user issued up to the time of the event. A user event (none by
-// default, CaepCredentialChange for an application whose sessions are cookies) always revokes
-// all tokens of the user.
+// default, CaepCredentialChange or RiscAccountDisabled for instance) is about the user even if
+// its subject names a session as well: it revokes all tokens of the user issued up to the time
+// of the event; a subject that only names a session still revokes that.
+//
+// Tokens are revoked at the issuer the subject names, else at the transmitter, and only at an
+// issuer the transmitter is responsible for (Context.SubjectIssuers): an event whose subject
+// names another issuer is ignored.
 type TokenRevocationHandler struct {
 	store             TokenRevocationStore
 	sessionEventTypes []string
@@ -210,7 +242,11 @@ func (h *TokenRevocationHandler) Handle(ctx context.Context, event *Context) err
 func (h *TokenRevocationHandler) revoke(ctx context.Context, event *Context, eventType string, userEvent bool) error {
 	subject := event.SubjectFor(eventType)
 	if userEvent {
-		subject = subject.WithoutSession()
+		// widened to the user where the subject tells one; a subject that only names a session
+		// still revokes that
+		if user := subject.WithoutSession(); user.Sub() != "" {
+			subject = user
+		}
 	}
 	revokedAt := event.EventTimestamp(eventType)
 	alias := eventtypes.AliasOf(eventType)
@@ -224,6 +260,9 @@ func (h *TokenRevocationHandler) revoke(ctx context.Context, event *Context, eve
 		if issuer == "" {
 			issuer = transmitter
 		}
+		if !h.isSubjectIssuer(event, alias, issuer) {
+			return nil
+		}
 		if err := h.store.RevokeSession(ctx, issuer, subject.SessionID()); err != nil {
 			return err
 		}
@@ -232,6 +271,9 @@ func (h *TokenRevocationHandler) revoke(ctx context.Context, event *Context, eve
 		issuer := subject.UserIdentifier().Issuer()
 		if issuer == "" {
 			issuer = transmitter
+		}
+		if !h.isSubjectIssuer(event, alias, issuer) {
+			return nil
 		}
 		if err := h.store.RevokeSubject(ctx, issuer, subject.Sub(), revokedAt); err != nil {
 			return err
@@ -251,6 +293,18 @@ func (h *TokenRevocationHandler) revoke(ctx context.Context, event *Context, eve
 			"event", alias, "jti", event.EventToken().JTI())
 	}
 	return nil
+}
+
+// isSubjectIssuer reports whether the transmitter of the event may revoke tokens of the given
+// issuer: its own, or one it was given besides (Context.SubjectIssuers). The signature of a SET
+// proves who sent it, not that the sender is responsible for the subject.
+func (h *TokenRevocationHandler) isSubjectIssuer(event *Context, alias, issuer string) bool {
+	if event.IsSubjectIssuer(issuer) {
+		return true
+	}
+	h.log.Warn("event names a subject of an issuer the transmitter is not responsible for, no tokens were revoked",
+		"event", alias, "jti", event.EventToken().JTI(), "issuer", issuer, "transmitter", event.EventToken().Issuer())
+	return false
 }
 
 // TokenClaimsExtractor reads the claims of the access token a request carries, as left on the

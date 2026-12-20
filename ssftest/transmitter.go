@@ -6,6 +6,11 @@
 // a socket, and ServeHTTP mounts the same handler on an httptest.Server when a real port is
 // wanted. A port of the easyssf-test crate of the Rust port.
 //
+// The client authenticates at the token endpoint with its secret (ClientSecret,
+// client_secret_basic or client_secret_post) unless the transmitter is told to require a signed
+// assertion (RequirePrivateKeyJWT), an assertion of the platform (RequireClientAssertion) or,
+// when it serves over TLS (StartTLS), a client certificate (RequireClientCertificate).
+//
 //	transmitter := ssftest.New()
 //	claims := transmitter.SetClaims("CaepSessionRevoked", ssf.Complex(ssf.IssSub(transmitter.Issuer(), "alice"), ssf.Opaque("session-1")))
 //	claims["aud"] = "https://my-app.example"
@@ -145,6 +150,10 @@ type TestTransmitter struct {
 	severalStreams       bool
 	userAgent            string
 	queuedChanged        chan struct{} // closed and replaced whenever a SET is queued
+	// pushAuthorizationHeaders are the authorization_header of the delivery by stream, kept to
+	// itself as transmitters do with the secret of the receiver
+	pushAuthorizationHeaders map[string]string
+	clientAuth               clientAuthentication
 }
 
 // New is a transmitter at https://transmitter.example/realms/test with its metadata at the SSF
@@ -159,7 +168,7 @@ func WithMetadata(location MetadataLocation, host string) *TestTransmitter {
 		host = "transmitter.example"
 	}
 	t := &TestTransmitter{issuer: "https://" + host + realm, key: SharedKey(), documents: map[string]string{},
-		validAccessToken: AccessToken, queuedChanged: make(chan struct{})}
+		validAccessToken: AccessToken, queuedChanged: make(chan struct{}), pushAuthorizationHeaders: map[string]string{}}
 	t.available.Store(true)
 	t.Client = ClientFor(t)
 	t.PublishJWKS(t.key)
@@ -328,10 +337,22 @@ func (t *TestTransmitter) wakePolls() {
 	t.queuedChanged = make(chan struct{})
 }
 
-// Reset forgets streams, queued SETs and what the receiver reported.
+// PushAuthorizationHeader is the Authorization header the receiver last asked the transmitter to
+// send with a push on the stream, "" if none was set; the stream configurations the transmitter
+// returns do not contain it.
+func (t *TestTransmitter) PushAuthorizationHeader(streamID string) string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.pushAuthorizationHeaders[streamID]
+}
+
+// Reset forgets streams, queued SETs and what the receiver reported. How the client
+// authenticates stays as it was set.
 func (t *TestTransmitter) Reset() {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	t.pushAuthorizationHeaders = map[string]string{}
+	t.clientAuth.failures = nil
 	t.streams, t.queued, t.acknowledged, t.reportedErrors = nil, nil, nil, nil
 	t.verificationRequests, t.addedSubjects, t.removedSubjects = nil, nil, nil
 	t.polls.Store(0)
@@ -361,9 +382,19 @@ func (t *TestTransmitter) RemoveDocument(path string) {
 
 // PublishJWKS serves the public keys as the JWK Set, replacing the one before.
 func (t *TestTransmitter) PublishJWKS(keys ...*SigningKey) {
-	set := jose.JSONWebKeySet{}
+	jwks := make([]jose.JSONWebKey, 0, len(keys))
 	for _, key := range keys {
-		set.Keys = append(set.Keys, key.PublicJWK())
+		jwks = append(jwks, key.PublicJWK())
+	}
+	t.PublishJWKs(jwks...)
+}
+
+// PublishJWKs serves keys of any type as the JWK Set, replacing the one before, for tests with a
+// transmitter that does not sign with RSA.
+func (t *TestTransmitter) PublishJWKs(keys ...jose.JSONWebKey) {
+	set := jose.JSONWebKeySet{Keys: keys}
+	if set.Keys == nil {
+		set.Keys = []jose.JSONWebKey{}
 	}
 	body, _ := json.Marshal(set)
 	t.PublishDocument(realm+jwksPath, string(body))
@@ -420,6 +451,10 @@ func (t *TestTransmitter) addStream(request ssf.Claims) ssf.Claims {
 	}
 	stream["events_delivered"] = delivered
 	delivery := copyClaims(ssf.ObjectMember(stream, "delivery"))
+	// kept to itself, as transmitters do with the secret of the receiver
+	if header, ok := delivery["authorization_header"].(string); ok {
+		t.pushAuthorizationHeaders[streamID] = header
+	}
 	delete(delivery, "authorization_header")
 	if ssf.StringMember(delivery, "method") == ssf.PollURI {
 		delivery["endpoint_url"] = t.PollURL()
@@ -567,6 +602,12 @@ func (t *TestTransmitter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		respond(w, http.StatusUnauthorized, "")
 		return
 	}
+	if !t.presentsBoundCertificate(r, endpoint) {
+		// RFC 8705, section 3: the token is of no use without the certificate it is bound to
+		w.Header().Set("WWW-Authenticate", `Bearer error="invalid_token"`)
+		respond(w, http.StatusUnauthorized, "")
+		return
+	}
 	request := ssf.Claims{}
 	if strings.TrimSpace(string(body)) != "" {
 		if parsed, err := ssf.ParseClaims(body); err == nil {
@@ -614,13 +655,15 @@ func (t *TestTransmitter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 func (t *TestTransmitter) handleToken(w http.ResponseWriter, r *http.Request, form string) {
 	values, _ := url.ParseQuery(form)
-	user, password, basic := r.BasicAuth()
-	authenticated := (basic && user == ClientID && password == ClientSecret) ||
-		(values.Get("client_id") == ClientID && values.Get("client_secret") == ClientSecret)
-	if !authenticated || values.Get("grant_type") != "client_credentials" {
-		respondJSON(w, http.StatusUnauthorized, ssf.Claims{"error": "invalid_client"})
+	if failure := t.authenticateClient(r, values); failure != "" {
+		respondJSON(w, http.StatusUnauthorized, ssf.Claims{"error": "invalid_client", "error_description": failure})
 		return
 	}
+	if values.Get("grant_type") != "client_credentials" {
+		respondJSON(w, http.StatusBadRequest, ssf.Claims{"error": "unsupported_grant_type"})
+		return
+	}
+	t.bindAccessToken(r)
 	t.tokens.Add(1)
 	t.mu.Lock()
 	token := t.validAccessToken

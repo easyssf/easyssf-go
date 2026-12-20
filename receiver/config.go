@@ -143,6 +143,10 @@ type TransmitterConfig struct {
 	// AllowInsecureHTTP accepts http for the issuer and the endpoints on hosts other than
 	// loopback. For development only.
 	AllowInsecureHTTP bool `json:"allow-insecure-http" yaml:"allow-insecure-http" mapstructure:"allow-insecure-http"`
+	// SubjectIssuers are issuers the transmitter is responsible for besides its own: its events
+	// only take effect on the sessions and access tokens of users of these issuers. To set when
+	// the transmitter is not the identity provider that issues the tokens.
+	SubjectIssuers []string `json:"subject-issuers" yaml:"subject-issuers" mapstructure:"subject-issuers"`
 	// ExpectedAudience is the audience the SETs must be addressed to, this receiver. Learned
 	// from the stream when the receiver registers or looks it up.
 	ExpectedAudience string `json:"expected-audience" yaml:"expected-audience" mapstructure:"expected-audience"`
@@ -172,16 +176,28 @@ type OAuth2Config struct {
 	// TokenURI is the token endpoint to obtain access tokens from with the client credentials
 	// grant.
 	TokenURI string `json:"token-uri" yaml:"token-uri" mapstructure:"token-uri"`
-	// ClientID is the client id of this receiver.
+	// ClientID is the client id of this receiver. Optional with client-assertion, for an
+	// authorization server that tells the client by the assertion.
 	ClientID string `json:"client-id" yaml:"client-id" mapstructure:"client-id"`
-	// ClientSecret is the client secret of this receiver.
+	// ClientSecret is the client secret of this receiver. Not needed when it authenticates with
+	// its TLS client certificate (tls-client-auth) or a JWT (private-key-jwt, client-assertion).
 	ClientSecret string `json:"client-secret" yaml:"client-secret" mapstructure:"client-secret"`
 	// Scopes are the scopes to request.
 	Scopes []string `json:"scopes" yaml:"scopes" mapstructure:"scopes"`
-	// ClientAuthenticationMethod is how the client authenticates at the token endpoint (RFC
-	// 6749, section 2.3.1): client_secret_basic (also "basic", the default) or
-	// client_secret_post (also "post").
+	// ClientAuthenticationMethod is how the client authenticates at the token endpoint:
+	// client_secret_basic (also "basic", the default) or client_secret_post (also "post") with
+	// its secret (RFC 6749, section 2.3.1); private-key-jwt with a JWT signed with the key of
+	// private-key-jwt.private-key (private_key_jwt); client-assertion with a JWT of the
+	// platform, read from client-assertion.file or provided through
+	// WithClientAssertionProvider; or tls-client-auth with the client certificate of the
+	// *http.Client given with WithHTTPClient (tls_client_auth and self_signed_tls_client_auth of
+	// RFC 8705). The names are accepted with '-' or '_'.
 	ClientAuthenticationMethod string `json:"client-authentication-method" yaml:"client-authentication-method" mapstructure:"client-authentication-method"`
+	// PrivateKeyJWT is the JWT the client authenticates with, with the method private-key-jwt.
+	PrivateKeyJWT PrivateKeyJWTConfig `json:"private-key-jwt" yaml:"private-key-jwt" mapstructure:"private-key-jwt"`
+	// ClientAssertion is the JWT of the platform the client authenticates with, with the method
+	// client-assertion.
+	ClientAssertion ClientAssertionConfig `json:"client-assertion" yaml:"client-assertion" mapstructure:"client-assertion"`
 	// ExpirySafetyWindow is how long before its expiry an access token is renewed; never more
 	// than a quarter of the token's lifetime.
 	ExpirySafetyWindow Duration `json:"expiry-safety-window" yaml:"expiry-safety-window" mapstructure:"expiry-safety-window"`
@@ -190,17 +206,77 @@ type OAuth2Config struct {
 	AdditionalParameters map[string]string `json:"additional-parameters" yaml:"additional-parameters" mapstructure:"additional-parameters"`
 }
 
+// PrivateKeyJWTConfig is the JWT the client authenticates with at the token endpoint, with the
+// client authentication method private-key-jwt.
+type PrivateKeyJWTConfig struct {
+	// PrivateKey is the private key of this receiver to sign the JWT with, an RSA or EC key in
+	// PEM format: its location (file:/etc/ssf/receiver.key or a plain path) or the PEM content
+	// itself. Encrypted keys are not supported.
+	PrivateKey string `json:"private-key" yaml:"private-key" mapstructure:"private-key"`
+	// KeyID is the key id (kid) of the JWT, by which the authorization server picks the key from
+	// the JWK Set of the client. None is sent when not set.
+	KeyID string `json:"key-id" yaml:"key-id" mapstructure:"key-id"`
+	// Algorithm is the JWS algorithm of the JWT. When not set: RS256 for an RSA key, ES256,
+	// ES384 or ES512 by the curve of an EC key.
+	Algorithm string `json:"algorithm" yaml:"algorithm" mapstructure:"algorithm"`
+	// Audience is the audience (aud) of the JWT, for an authorization server that expects its
+	// issuer there. The token endpoint when not set.
+	Audience string `json:"audience" yaml:"audience" mapstructure:"audience"`
+}
+
+// ClientAssertionConfig is the JWT of the platform the client authenticates with at the token
+// endpoint, with the client authentication method client-assertion.
+type ClientAssertionConfig struct {
+	// File holds the JWT, such as the projected service account token of a Kubernetes pod. It is
+	// read for every token request. When not set, the ClientAssertionProvider given with
+	// WithClientAssertionProvider provides the JWT.
+	File string `json:"file" yaml:"file" mapstructure:"file"`
+}
+
+// Client authentication methods of OAuth2Config, as OAuth2Config.AuthenticationMethod returns
+// them.
+const (
+	// ClientSecretBasic: the secret with HTTP basic authentication (RFC 6749, section 2.3.1).
+	ClientSecretBasic = "client_secret_basic"
+	// ClientSecretPost: the secret in the request body.
+	ClientSecretPost = "client_secret_post"
+	// PrivateKeyJWT: a JWT signed with the private key of the client (OpenID Connect Core 1.0,
+	// section 9; RFC 7523).
+	PrivateKeyJWT = "private_key_jwt"
+	// ClientAssertion: a JWT the client is given instead of one it signs (RFC 7523, section
+	// 2.2), such as the service account token of a Kubernetes pod.
+	ClientAssertion = "client_assertion"
+	// TLSClientAuth: the client certificate the HTTP client presents in the TLS handshake, and
+	// client_id in the request body (tls_client_auth or self_signed_tls_client_auth, RFC 8705,
+	// section 2).
+	TLSClientAuth = "tls_client_auth"
+)
+
+// AuthenticationMethod is the configured client authentication method, one of
+// ClientSecretBasic, ClientSecretPost, PrivateKeyJWT, ClientAssertion and TLSClientAuth; ok is
+// false for an unknown name.
+func (c *OAuth2Config) AuthenticationMethod() (method string, ok bool) {
+	switch strings.ReplaceAll(strings.ToLower(strings.TrimSpace(c.ClientAuthenticationMethod)), "-", "_") {
+	case "", "basic", ClientSecretBasic:
+		return ClientSecretBasic, true
+	case "post", ClientSecretPost:
+		return ClientSecretPost, true
+	case PrivateKeyJWT:
+		return PrivateKeyJWT, true
+	case ClientAssertion:
+		return ClientAssertion, true
+	case TLSClientAuth, "self_signed_tls_client_auth":
+		return TLSClientAuth, true
+	}
+	return "", false
+}
+
 // AuthenticatesWithRequestBody says whether the client credentials are sent in the request
 // body (client_secret_post) rather than with HTTP basic authentication; ok is false for an
 // unknown method.
 func (c *OAuth2Config) AuthenticatesWithRequestBody() (post bool, ok bool) {
-	switch strings.ToLower(strings.TrimSpace(c.ClientAuthenticationMethod)) {
-	case "", "basic", "client_secret_basic":
-		return false, true
-	case "post", "client_secret_post":
-		return true, true
-	}
-	return false, false
+	method, ok := c.AuthenticationMethod()
+	return method == ClientSecretPost, ok
 }
 
 // Stream management modes.
@@ -244,6 +320,10 @@ type PollConfig struct {
 	LongPolling bool `json:"long-polling" yaml:"long-polling" mapstructure:"long-polling"`
 	// LongPollingHold is how long the transmitter holds a request, 30 seconds by default.
 	LongPollingHold Duration `json:"long-polling-hold" yaml:"long-polling-hold" mapstructure:"long-polling-hold"`
+	// AllowEmptyResponse says whether a poll response with an empty body or without the sets
+	// member counts as a response without SETs. RFC 8936 requires an empty sets object, so such
+	// an answer fails the poll by default. For a transmitter that does not follow the RFC there.
+	AllowEmptyResponse bool `json:"allow-empty-response" yaml:"allow-empty-response" mapstructure:"allow-empty-response"`
 	// RateLimit is how the poller backs off on 429 and Retry-After.
 	RateLimit RateLimitConfig `json:"rate-limit" yaml:"rate-limit" mapstructure:"rate-limit"`
 }
@@ -260,9 +340,13 @@ type RateLimitConfig struct {
 
 // SetValidationConfig configures how SETs are verified.
 type SetValidationConfig struct {
-	// AcceptedAlgorithms are the JWS algorithms accepted; RS256 while empty.
+	// AcceptedAlgorithms are the JWS algorithms accepted; RS256, RS384, RS512, PS256, PS384,
+	// PS512, ES384 and ES512 while empty (DefaultAcceptedAlgorithms). The algorithms on 256-bit
+	// elliptic curves (ES256, EdDSA) are being deprecated and accepted only when listed here,
+	// with a warning.
 	AcceptedAlgorithms []string `json:"accepted-algorithms" yaml:"accepted-algorithms" mapstructure:"accepted-algorithms"`
-	// MinRSAKeySize is the minimum RSA key size in bits, 0 for any.
+	// MinRSAKeySize is the minimum RSA key size in bits, 0 for any; 3072 where the transmitter
+	// signs with such a key.
 	MinRSAKeySize int `json:"min-rsa-key-size" yaml:"min-rsa-key-size" mapstructure:"min-rsa-key-size"`
 	// RequireTypeHeader requires the typ header of secevent+jwt.
 	RequireTypeHeader bool `json:"require-type-header" yaml:"require-type-header" mapstructure:"require-type-header"`
@@ -282,8 +366,39 @@ type PushConfig struct {
 	// DeliveryEndpointURL is the URL under which the transmitter reaches the push endpoint of
 	// this application, for a stream the receiver registers.
 	DeliveryEndpointURL string `json:"delivery-endpoint-url" yaml:"delivery-endpoint-url" mapstructure:"delivery-endpoint-url"`
-	// EndpointPath is where the push endpoint is mounted, /ssf/push by default.
+	// EndpointPath is where the push endpoint is mounted, /ssf/push by default. Read at
+	// easyssf.receiver.push only, as it is one for the receiver.
 	EndpointPath string `json:"endpoint-path" yaml:"endpoint-path" mapstructure:"endpoint-path"`
+	// Endpoints says which push endpoints Receiver.PushEndpoints serves: PushEndpointsShared
+	// (the default), one for all transmitters at the endpoint path, which the issuer of a SET
+	// tells apart; PushEndpointsPerTransmitter, one for each transmitter at the endpoint path
+	// followed by its name, that only accepts the SETs and the Authorization header of that
+	// transmitter; or PushEndpointsBoth. Read at easyssf.receiver.push only.
+	Endpoints string `json:"endpoints" yaml:"endpoints" mapstructure:"endpoints"`
+}
+
+// The push endpoints of a receiver, PushConfig.Endpoints.
+const (
+	// PushEndpointsShared: one endpoint for all transmitters.
+	PushEndpointsShared = "shared"
+	// PushEndpointsPerTransmitter: an endpoint for each transmitter, at a path with its name.
+	PushEndpointsPerTransmitter = "per-transmitter"
+	// PushEndpointsBoth: the shared endpoint and the ones per transmitter.
+	PushEndpointsBoth = "both"
+)
+
+// PushEndpoints is the configured mode, PushEndpointsShared if none; ok is false for an unknown
+// name.
+func (c *PushConfig) PushEndpoints() (mode string, ok bool) {
+	switch strings.ReplaceAll(strings.ToLower(strings.TrimSpace(c.Endpoints)), "_", "-") {
+	case "", PushEndpointsShared:
+		return PushEndpointsShared, true
+	case PushEndpointsPerTransmitter:
+		return PushEndpointsPerTransmitter, true
+	case PushEndpointsBoth:
+		return PushEndpointsBoth, true
+	}
+	return "", false
 }
 
 // HTTPConfig configures the calls to the transmitter.
@@ -452,7 +567,7 @@ func DefaultTransmitterConfig() TransmitterConfig {
 		Poll: PollConfig{AutoStartup: true, Interval: D(10 * time.Second), MaxEvents: 100, LongPollingHold: D(30 * time.Second),
 			RateLimit: RateLimitConfig{MaxBackoff: D(5 * time.Minute)}},
 		SetValidation: SetValidationConfig{MinRSAKeySize: 2048, RequireTypeHeader: true, SubjectCompatibility: "strict", ClockSkew: D(time.Minute)},
-		Push:          PushConfig{EndpointPath: "/ssf/push"},
+		Push:          PushConfig{EndpointPath: "/ssf/push", Endpoints: PushEndpointsShared},
 	}
 }
 
@@ -540,6 +655,9 @@ func (c *Config) Validate() error {
 	if path := c.Push.EndpointPath; strings.TrimSpace(path) == "" || !strings.HasPrefix(path, "/") {
 		failures = append(failures, fmt.Sprintf("%s.push.endpoint-path: The path of the push endpoint must start with '/' (value: '%s')", ConfigurationSection, path))
 	}
+	if _, ok := c.Push.PushEndpoints(); !ok {
+		failures = append(failures, fmt.Sprintf("%s.push.endpoints: must be shared, per-transmitter or both (value: '%s')", ConfigurationSection, c.Push.Endpoints))
+	}
 	for alias, uri := range c.EventAliases {
 		if err := eventtypes.CheckAlias(alias, uri); err != nil {
 			failures = append(failures, fmt.Sprintf("%s.event-aliases.%s: %v", ConfigurationSection, alias, err))
@@ -615,10 +733,15 @@ func (t *TransmitterConfig) SubjectCompatibility() (ssf.SubjectCompatibilityMode
 	return 0, false
 }
 
-// EffectiveAcceptedAlgorithms are the accepted algorithms, RS256 while none are configured.
+// EffectiveAcceptedAlgorithms are the accepted algorithms, the DefaultAcceptedAlgorithms while
+// none are configured.
 func (t *TransmitterConfig) EffectiveAcceptedAlgorithms() []string {
 	if len(t.SetValidation.AcceptedAlgorithms) == 0 {
-		return []string{"RS256"}
+		algorithms := make([]string, 0, len(DefaultAcceptedAlgorithms))
+		for _, algorithm := range DefaultAcceptedAlgorithms {
+			algorithms = append(algorithms, string(algorithm))
+		}
+		return algorithms
 	}
 	return t.SetValidation.AcceptedAlgorithms
 }
@@ -668,8 +791,9 @@ func (t *TransmitterConfig) Validate(name string) []string {
 			"or let the receiver look the stream up (%[1]sstream.management = \"receiver\" or %[1]sstream.id), or set "+
 			"%[1]sset-validation.allow-any-audience = true to accept SETs the transmitter issued for other receivers as well", prefix))
 	}
-	if _, ok := t.OAuth2.AuthenticatesWithRequestBody(); !ok {
-		failures = append(failures, prefix+"oauth2.client-authentication-method: must be client_secret_basic or client_secret_post")
+	method, ok := t.OAuth2.AuthenticationMethod()
+	if !ok {
+		failures = append(failures, prefix+"oauth2.client-authentication-method: must be client_secret_basic, client_secret_post, private-key-jwt, client-assertion or tls-client-auth")
 	}
 	if t.OAuth2.TokenURI != "" {
 		if u, err := url.Parse(t.OAuth2.TokenURI); err != nil || !u.IsAbs() || u.Host == "" {
@@ -686,9 +810,25 @@ func (t *TransmitterConfig) Validate(name string) []string {
 			failures = append(failures, prefix+"push.delivery-endpoint-url: must be an absolute URI with a host: "+t.Push.DeliveryEndpointURL)
 		}
 	}
-	if strings.TrimSpace(t.TransmitterAccessToken) == "" && t.OAuth2.TokenURI != "" &&
-		(strings.TrimSpace(t.OAuth2.ClientID) == "" || strings.TrimSpace(t.OAuth2.ClientSecret) == "") {
-		failures = append(failures, fmt.Sprintf("%[1]soauth2.client-id: %[1]soauth2.client-id and %[1]soauth2.client-secret are required to obtain access tokens from %[1]soauth2.token-uri", prefix))
+	if strings.TrimSpace(t.TransmitterAccessToken) == "" && t.OAuth2.TokenURI != "" && ok {
+		// RFC 8705, section 2: the certificate of the HTTP client authenticates; RFC 7523,
+		// section 2.2: a JWT does, which may tell the client as well. No secret in either case.
+		needsID := method != ClientAssertion
+		needsSecret := method == ClientSecretBasic || method == ClientSecretPost
+		if (needsID && strings.TrimSpace(t.OAuth2.ClientID) == "") || (needsSecret && strings.TrimSpace(t.OAuth2.ClientSecret) == "") {
+			failures = append(failures, fmt.Sprintf("%[1]soauth2.client-id: %[1]soauth2.client-id and %[1]soauth2.client-secret are required to obtain access tokens from %[1]soauth2.token-uri "+
+				"(no secret with %[1]soauth2.client-authentication-method = tls-client-auth, private-key-jwt or client-assertion)", prefix))
+		}
+		if method == PrivateKeyJWT {
+			if strings.TrimSpace(t.OAuth2.PrivateKeyJWT.PrivateKey) == "" {
+				failures = append(failures, fmt.Sprintf("%[1]soauth2.private-key-jwt.private-key: The private key to sign the client assertion with is required for %[1]soauth2.client-authentication-method = private-key-jwt", prefix))
+			}
+			if algorithm := strings.TrimSpace(t.OAuth2.PrivateKeyJWT.Algorithm); algorithm != "" {
+				if _, supported := SupportedAlgorithm(algorithm); !supported || algorithm == "EdDSA" {
+					failures = append(failures, prefix+"oauth2.private-key-jwt.algorithm: Not an RSA or ECDSA signature algorithm: "+algorithm)
+				}
+			}
+		}
 	}
 	delivery, _ := t.Delivery()
 	if t.Stream.Management == StreamManagementReceiver && delivery == ssf.Push && t.Push.DeliveryEndpointURL == "" {
