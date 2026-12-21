@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file. The format 
 
 ## [Unreleased]
 
+### Fixed
+
+- A poller no longer fetches a backlog again and again while no SET of it can be handled. After a
+  response with `moreAvailable` the next request was sent although none of the SETs had been
+  acknowledged or reported, so the transmitter returned the same ones (RFC 8936, section 2.4)
+  and the handlers that failed were called again, up to 100 times in one poll. More is now only
+  asked for after a request that settled at least one SET, as the Java poller does; the rest
+  comes with the next poll.
+- `Poller.Stop` does not send the pending acknowledgements while the transmitter asked to wait
+  with `Retry-After`. They stay in the `PollAckStore` and are sent with the next poll.
+
 ## [0.9.0] - 2026-12-20
 
 A release for receivers with several transmitters, and for authorization servers that take no

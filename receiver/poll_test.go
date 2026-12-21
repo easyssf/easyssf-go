@@ -167,6 +167,27 @@ func TestDoesNotAcknowledgeSetThatCouldNotBeHandledSoThatItIsDeliveredAgain(t *t
 	}
 }
 
+func TestDoesNotFetchTheBacklogAgainAndAgainWhileNoSetCanBeHandled(t *testing.T) {
+	transmitter := ssftest.New()
+	var attempts atomic.Int32
+	failing := receiver.HandlerFunc(func(context.Context, *receiver.Context) error {
+		attempts.Add(1)
+		return errors.New("the handler is down")
+	})
+	options := pollerOptions()
+	options.MaxEvents = 1
+	p := pollerWith(t, transmitter, processor(t, transmitter, failing), options)
+	queue(transmitter)
+	queue(transmitter)
+	// the transmitter says there is more, and returns the SET that was not acknowledged again
+	if pollNow(t, p) != 1 || attempts.Load() != 1 || transmitter.PollRequests() != 1 {
+		t.Fatalf("one request and one attempt per poll: %d requests, %d attempts", transmitter.PollRequests(), attempts.Load())
+	}
+	if pollNow(t, p) != 1 || attempts.Load() != 2 || transmitter.PollRequests() != 2 || transmitter.QueuedSetCount() != 2 {
+		t.Fatalf("tried again with the next poll: %d requests, %d attempts", transmitter.PollRequests(), attempts.Load())
+	}
+}
+
 func TestPollerObtainsNewAccessTokenWhenTheTransmitterRejectsTheCurrentOne(t *testing.T) {
 	transmitter := ssftest.New()
 	p := receiver.NewPoller(transmitter.Client, tokenProvider(t, transmitter), receiver.FixedPollEndpoint(pollURL(t, transmitter)), processor(t, transmitter, &recorder{}), pollerOptions())
@@ -365,6 +386,27 @@ func TestStopFlushesThePendingAcknowledgements(t *testing.T) {
 	}
 }
 
+func TestStopDoesNotFlushWhileTheTransmitterAskedToWait(t *testing.T) {
+	transmitter := ssftest.New()
+	limited := &rateLimiting{next: transmitter.Client.Transport, status: 429, retryAfter: "60"}
+	store := receiver.NewInMemoryPollAckStore()
+	options := receiver.DefaultPollerOptions()
+	options.AckStore = store
+	options.Transmitter = transmitter.Issuer()
+	options.Interval = time.Minute
+	p := receiver.NewPoller(&http.Client{Transport: limited}, receiver.FixedToken(ssftest.AccessToken), receiver.FixedPollEndpoint(pollURL(t, transmitter)), processor(t, transmitter), options)
+	p.Start(ctx)
+	ssftest.Eventually(t, 2*time.Second, "the poll that is told to wait", func() bool { return !p.PausedUntil().IsZero() })
+	_ = store.Record(ctx, transmitter.Issuer(), receiver.Ack("owed"))
+	p.Stop(ctx)
+	if requests := limited.requests.Load(); requests != 1 {
+		t.Fatalf("no request while paused, there were %d", requests)
+	}
+	if size, _ := store.Size(ctx, transmitter.Issuer()); size != 1 {
+		t.Fatal("the acknowledgement stays pending")
+	}
+}
+
 // roundTripperFunc is an http.RoundTripper made of a function.
 type roundTripperFunc func(*http.Request) (*http.Response, error)
 
@@ -482,10 +524,12 @@ type rateLimiting struct {
 	next       http.RoundTripper
 	status     int
 	retryAfter string
+	requests   atomic.Int32
 }
 
 func (r *rateLimiting) RoundTrip(request *http.Request) (*http.Response, error) {
 	if strings.HasSuffix(request.URL.Path, "/poll") {
+		r.requests.Add(1)
 		response := &http.Response{StatusCode: r.status, Header: http.Header{}, Body: http.NoBody, Request: request}
 		if r.retryAfter != "" {
 			response.Header.Set("Retry-After", r.retryAfter)

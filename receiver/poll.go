@@ -561,8 +561,10 @@ func (p *Poller) poll(ctx context.Context, hold bool) (pollResult, error) {
 
 func (p *Poller) pollRequests(ctx context.Context, endpoint *url.URL, key string, hold bool) (pollResult, error) {
 	var result pollResult
+	// processAll returns how many SETs of the response were settled
 	processAll := func(response ssf.Claims) int {
 		sets := setsOf(response)
+		settledBefore := result.settled
 		for _, set := range sets {
 			settled, failure := p.process(ctx, key, set.jti, set.encoded)
 			if settled {
@@ -573,7 +575,7 @@ func (p *Poller) pollRequests(ctx context.Context, endpoint *url.URL, key string
 			}
 		}
 		result.fetched += len(sets)
-		return len(sets)
+		return result.settled - settledBefore
 	}
 	moreAvailable := true
 	for request := 0; moreAvailable && request < maxRequestsPerPoll; request++ {
@@ -582,9 +584,12 @@ func (p *Poller) pollRequests(ctx context.Context, endpoint *url.URL, key string
 		if err != nil {
 			return pollResult{}, err
 		}
-		sets := processAll(response)
+		settled := processAll(response)
 		more, _ := response["moreAvailable"].(bool)
-		moreAvailable = more && sets > 0
+		// more is only asked for after progress: SETs that were neither acknowledged nor
+		// reported come back with the next request (RFC 8936, section 2.4), which would fetch
+		// the same ones and call the handlers that failed on them again, request after request
+		moreAvailable = more && settled > 0
 	}
 	if size, err := p.options.AckStore.Size(ctx, key); !hold && err == nil && size > 0 {
 		// acknowledge right away instead of with the next poll; a long poll sends its next
@@ -769,7 +774,8 @@ func (p *Poller) pollResponse(body []byte) (ssf.Claims, error) {
 // flushAcks sends the pending acknowledgements with requests that ask for no SETs, best effort:
 // a request carries a batch (MaxAckBatch), so there are as many as it takes, until one fails,
 // one leaves as many pending as there were, FlushTime is over or ctx ends; the time that is left
-// is also the most a request waits for its response. What is left is sent with the next poll,
+// is also the most a request waits for its response. None is sent while the transmitter asked
+// to wait (PausedUntil). What is left is sent with the next poll,
 // by a store that outlives the process, or delivered again by the transmitter.
 func (p *Poller) flushAcks(ctx context.Context) {
 	endpoint := p.endpoint()
@@ -787,6 +793,11 @@ func (p *Poller) flushAcks(ctx context.Context) {
 		return
 	}
 	defer p.polling.Unlock()
+	// a transmitter that asked to wait (Retry-After) is not sent a request for stopping either
+	if until := p.PausedUntil(); !until.IsZero() {
+		p.log.Debug("Not acknowledging the pending SETs before stopping, the SSF transmitter asked to wait; they are sent with the next poll", "until", until, "pending", pending)
+		return
+	}
 	for pending > 0 && ctx.Err() == nil {
 		if _, err := p.request(ctx, endpoint, key, 0, true); err != nil {
 			p.log.Debug("Could not acknowledge the pending SETs before stopping, they are sent with the next poll", "error", err)
