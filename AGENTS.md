@@ -36,7 +36,7 @@ One Go module, `github.com/easyssf/easyssf-go`. Packages, in dependency order:
 | `ssftest` | `TestTransmitter`: signs SETs, serves metadata and JWK Set, issues tokens, emulates stream management and the poll endpoint, in-process over an `http.RoundTripper` | `easyssf-test` | `ssf`, `go-jose/v4` |
 | `receiver/sqlstore` | The three tables shared with Java, .NET and Rust, on `database/sql`, with the `SQLite`, `PostgreSQL` and `MySQL` dialects | `easyssf-receiver-sqlx` | `receiver` |
 | `conformance` (module `github.com/easyssf/easyssf-go/conformance`, `replace`d to `../`) | The OpenID conformance suite started with testcontainers-go, the receiver under test that plays the scenarios, the four plan tests (`EASYSSF_CONFORMANCE_TESTS=true`) and `cmd/cts` for manual runs | `easyssf-test-conformance`, `easyssf-receiver-spring-boot-conformance-tests` | `receiver`, `ssftest`, testcontainers-go |
-| `examples/*` | The ports of the Spring Boot examples (`resource-server`, `oidc-client`, `scim-provisioning`) and the Keycloak compose setup (`keycloak/`, the same files as in the Java and Rust repositories), in the main module, not published | `examples/` | `receiver`, `ssftest` |
+| `receiver-examples/*` | The ports of the Spring Boot examples (`resource-server`, `oidc-client`, `scim-provisioning`) and the Keycloak compose setup (`keycloak/`, the same files as in the Java and Rust repositories), in the main module, not published | `receiver-examples/` | `receiver`, `ssftest` |
 
 **No package per web framework.** `net/http` is the standard library, so `receiver.PushHandler`
 is an `http.Handler` and `receiver.RevocationMiddleware` is `func(http.Handler) http.Handler`:
@@ -57,7 +57,7 @@ go test -race ./...                      # everything, in-process, no network, n
 go test ./receiver -run TestRejects      # the negative verifier tests
 go vet ./... && gofmt -l .               # CI fails on either
 make lint                                # golangci-lint (.golangci.yml, includes staticcheck) and govulncheck; CI runs both
-go run ./examples/resource-server        # against the Keycloak of examples/keycloak, see examples/README.md
+go run ./receiver-examples/resource-server        # against the Keycloak of receiver-examples/keycloak, see receiver-examples/README.md
 EASYSSF_DATABASE_TESTS=true EASYSSF_POSTGRES_URL=postgres://... EASYSSF_MYSQL_URL=user:pw@tcp(host:3306)/db go test ./receiver/sqlstore
 cd conformance && go test ./...            # the scenarios against the test transmitter, no Docker
 cd conformance && EASYSSF_CONFORMANCE_TESTS=true go test -run Plan -timeout 60m -v .   # the suite in Docker, minutes per plan
@@ -213,7 +213,7 @@ purpose: nothing in production sends them.
 
 Not included, on purpose, as in the other ports: a transmitter, an OpenTelemetry `Metrics`
 implementation (a separate module when it comes), session integrations for gorilla/sessions or
-scs (`examples/oidc-client/sessions.go` shows the few lines they need).
+scs (`receiver-examples/oidc-client/sessions.go` shows the few lines they need).
 
 ## Documentation that changes with the code
 

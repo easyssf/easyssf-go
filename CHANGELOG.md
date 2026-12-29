@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file. The format 
 
 ## [Unreleased]
 
+### Changed
+
+- The examples moved from `examples/` to `receiver-examples/`, to leave room for the examples of
+  a transmitter: `go run ./receiver-examples/resource-server`, and the Keycloak setup is in
+  `receiver-examples/keycloak`. The applications themselves did not change.
+
 ### Fixed
 
 - A poller no longer fetches a backlog again and again while no SET of it can be handled. After a

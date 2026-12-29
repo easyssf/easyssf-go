@@ -81,7 +81,7 @@ linters:
       - path: _test\.go
         linters: [noctx, bodyclose, gosec, unparam]
       # the examples shut the receiver down with a context of their own after the signal
-      - path: ^examples/
+      - path: ^receiver-examples/
         linters: [contextcheck]
 
 formatters:

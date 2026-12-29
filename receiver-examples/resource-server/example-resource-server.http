@@ -1,7 +1,7 @@
 # Requests for the example resource server (IntelliJ IDEA / JetBrains HTTP Client, VS Code REST Client).
 #
-# Prerequisites: Keycloak (examples/keycloak, `docker compose up`) and the resource server
-# (`go run ./examples/resource-server`, or with `-poll`) are running.
+# Prerequisites: Keycloak (receiver-examples/keycloak, `docker compose up`) and the resource server
+# (`go run ./receiver-examples/resource-server`, or with `-poll`) are running.
 # Run the requests of a scenario from top to bottom, or all requests of the file.
 
 @keycloak = http://localhost:8080

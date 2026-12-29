@@ -8,8 +8,8 @@
 // the requests to /demo/scim. Against a real SCIM service provider, the receiver configuration is
 // all that changes; the handler and the directory stay as they are.
 //
-//	go run ./examples/scim-provisioning                      # plays the life of two users
-//	go run ./examples/scim-provisioning -autoplay=false      # starts with an empty directory
+//	go run ./receiver-examples/scim-provisioning                      # plays the life of two users
+//	go run ./receiver-examples/scim-provisioning -autoplay=false      # starts with an empty directory
 //	curl -s localhost:8083/users
 package main
 

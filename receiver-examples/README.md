@@ -27,7 +27,7 @@ next start.
 ## 1. Start Keycloak
 
 ```sh
-cd examples/keycloak
+cd receiver-examples/keycloak
 docker compose up
 ```
 
@@ -43,7 +43,7 @@ application in `ssf.validPushUrls`; `example-cli` is a public client for `curl`.
 ## 2. Resource server
 
 ```sh
-go run ./examples/resource-server
+go run ./receiver-examples/resource-server
 ```
 
 ```sh
@@ -86,7 +86,7 @@ authenticates with the service account of the client `example-poll-receiver` ins
 POLL stream for it and polls Keycloak for events every two seconds:
 
 ```sh
-go run ./examples/resource-server -poll
+go run ./receiver-examples/resource-server -poll
 ```
 
 ```
@@ -101,7 +101,7 @@ the application rejects in this profile.
 ## 3. OIDC client
 
 ```sh
-go run ./examples/oidc-client     # KEYCLOAK_ISSUER, KEYCLOAK_CLIENT_SECRET, SSF_PUSH_URL, BASE_URL override the defaults
+go run ./receiver-examples/oidc-client     # KEYCLOAK_ISSUER, KEYCLOAK_CLIENT_SECRET, SSF_PUSH_URL, BASE_URL override the defaults
 ```
 
 Open <http://localhost:8082>, log in as `tester` / `test`. The page polls `/auth/check` every few
@@ -115,8 +115,8 @@ of the client `example-oidc-client` in the realm.
 ## 4. SCIM provisioning
 
 ```sh
-go run ./examples/scim-provisioning                  # plays the life of two users
-go run ./examples/scim-provisioning -autoplay=false  # starts with an empty directory
+go run ./receiver-examples/scim-provisioning                  # plays the life of two users
+go run ./receiver-examples/scim-provisioning -autoplay=false  # starts with an empty directory
 curl -s localhost:8083/users
 ```
 

@@ -468,12 +468,12 @@ set, err := signer.Sign(claims)                                   // typ seceven
 
 ## Examples
 
-[`examples/`](examples) holds the ports of the Spring Boot examples: a resource server that rejects
+[`receiver-examples/`](receiver-examples) holds the ports of the Spring Boot examples: a resource server that rejects
 the access tokens of revoked sessions (`-poll` polls instead of receiving pushes), an OIDC client
 that ends local sessions
 when Keycloak reports a revoked session or changed credentials, and a SCIM provisioning
 application that mirrors SCIM `Users` from SCIM Events, with a demo service provider of its own.
-The two Keycloak applications run against [`examples/keycloak`](examples/keycloak), the Docker
+The two Keycloak applications run against [`receiver-examples/keycloak`](receiver-examples/keycloak), the Docker
 Compose setup with the `ssf-demo` realm shared with the Java and Rust repositories.
 
 ## Conformance
@@ -499,7 +499,7 @@ manual runs against a suite of your own.
 - An OpenTelemetry or Prometheus implementation of `Metrics`; it is a small interface, implement
   it over your meter.
 - Session integrations for gorilla/sessions or scs; `SessionTerminator` and `SubjectMatchesWithin` are
-  what one needs, see `examples/oidc-client/sessions.go`.
+  what one needs, see `receiver-examples/oidc-client/sessions.go`.
 
 ## Build
 
@@ -507,5 +507,5 @@ manual runs against a suite of your own.
 go test -race ./...                                   # everything, in-process, no network, no Docker
 EASYSSF_DATABASE_TESTS=true EASYSSF_POSTGRES_URL=... EASYSSF_MYSQL_URL=... go test ./receiver/sqlstore
 go vet ./... && gofmt -l . && make lint    # golangci-lint and govulncheck
-go run ./examples/resource-server              # against the Keycloak of examples/keycloak
+go run ./receiver-examples/resource-server              # against the Keycloak of receiver-examples/keycloak
 ```

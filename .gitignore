@@ -7,7 +7,7 @@ coverage.*
 
 # --- Project ---
 /scratch/
-# binaries a `go build ./examples/...` without -o drops into the working directory
+# binaries a `go build ./receiver-examples/...` without -o drops into the working directory
 /resource-server
 /oidc-client
 /scim-provisioning

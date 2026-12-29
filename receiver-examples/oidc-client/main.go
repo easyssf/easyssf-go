@@ -2,11 +2,11 @@
 // example-oidc-client. The SSF receiver adds the push endpoint and ends the local session of a
 // user when Keycloak reports that their session was revoked or their credentials changed.
 // Keycloak is both the identity provider and the SSF transmitter; run it from the Keycloak
-// compose setup of the Java repository (see examples/README.md).
+// compose setup of the Java repository (see receiver-examples/README.md).
 //
 //	KEYCLOAK_ISSUER=http://localhost:8080/realms/ssf-demo \
 //	KEYCLOAK_CLIENT_SECRET=example-oidc-client-secret \
-//	SSF_PUSH_URL=http://host.docker.internal:8082/ssf/push go run ./examples/oidc-client
+//	SSF_PUSH_URL=http://host.docker.internal:8082/ssf/push go run ./receiver-examples/oidc-client
 //
 // The application contains no SSF code apart from the receiver configuration in main and the
 // session store that implements receiver.SessionTerminator; oidc.go is the login, which Spring

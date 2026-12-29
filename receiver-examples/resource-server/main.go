@@ -2,10 +2,10 @@
 // The SSF receiver adds the push endpoint and rejects the access tokens of sessions the identity
 // provider revoked. The identity provider is both the issuer of the access tokens and the SSF
 // transmitter: any transmitter that supports CAEP session-revoked events does; the defaults fit
-// the Keycloak of examples/keycloak. The Go port of the Spring Boot example-resource-server.
+// the Keycloak of receiver-examples/keycloak. The Go port of the Spring Boot example-resource-server.
 //
-//	go run ./examples/resource-server          # PUSH stream of the client example-resource-server
-//	go run ./examples/resource-server -poll    # POLL stream of the client example-poll-receiver
+//	go run ./receiver-examples/resource-server          # PUSH stream of the client example-resource-server
+//	go run ./receiver-examples/resource-server -poll    # POLL stream of the client example-poll-receiver
 //
 // SSF_TRANSMITTER_ISSUER, SSF_TOKEN_URI, SSF_CLIENT_ID, SSF_CLIENT_SECRET and SSF_PUSH_URL
 // override the defaults. The application contains no SSF code apart from the receiver
@@ -40,7 +40,7 @@ func env(name, fallback string) string {
 
 // receiverConfig is the receiver configuration: the application registers its own stream on
 // startup with the client credentials of its OAuth2 client, the transmitter assigns the
-// audience. The defaults are the clients of the realm in examples/keycloak.
+// audience. The defaults are the clients of the realm in receiver-examples/keycloak.
 func receiverConfig(poll bool) receiver.Config {
 	issuer := env("SSF_TRANSMITTER_ISSUER", "http://localhost:8080/realms/ssf-demo")
 	clientID, clientSecret := "example-resource-server", "example-resource-server-secret" //nolint:gosec // the demo realm's secret
