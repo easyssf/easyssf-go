@@ -124,6 +124,17 @@ type Config struct {
 	Revocation RevocationConfig `json:"revocation" yaml:"revocation" mapstructure:"revocation"`
 	// SessionTermination configures the termination of server-side sessions by security events.
 	SessionTermination SessionTerminationConfig `json:"session-termination" yaml:"session-termination" mapstructure:"session-termination"`
+	// EventActions say what the receiver does when an event arrives, by event type (alias or
+	// URI): the name of an EventAction of the application (WithEventAction), or of one of the
+	// receiver. log logs the event and its subject and changes nothing; ignore does nothing,
+	// which also takes a default away. With session termination on (SessionTermination.Enabled
+	// and WithSessionTerminator) there are terminate-session, which ends the session the event
+	// names, or all sessions of the user if it names none; logout-user, which ends all sessions
+	// of the user; and require-authentication, which makes the user log in again and keeps the
+	// session (AuthenticationRequirer); and CaepSessionRevoked: terminate-session and
+	// CaepCredentialChange: logout-user are the defaults, which entries add to. An event type
+	// has one action; a handler (WithHandler) is the place for what does not fit a name.
+	EventActions map[string]string `json:"event-actions" yaml:"event-actions" mapstructure:"event-actions"`
 	// Data configures the database stores of receiver/sqlstore, when the application uses them.
 	Data DataConfig `json:"data" yaml:"data" mapstructure:"data"`
 }
@@ -216,6 +227,12 @@ type PrivateKeyJWTConfig struct {
 	// KeyID is the key id (kid) of the JWT, by which the authorization server picks the key from
 	// the JWK Set of the client. None is sent when not set.
 	KeyID string `json:"key-id" yaml:"key-id" mapstructure:"key-id"`
+	// Certificate is the certificate of the private key in PEM format, as a location or as
+	// content, for an authorization server that finds the key of the client by its certificate,
+	// Microsoft Entra ID for instance: the JWT names it in its x5t#S256 header, the SHA-256
+	// thumbprint of its DER encoding (RFC 7515, section 4.1.8), next to the kid if one is set.
+	// With algorithm = PS256 that is what Entra documents for its certificate credentials.
+	Certificate string `json:"certificate" yaml:"certificate" mapstructure:"certificate"`
 	// Algorithm is the JWS algorithm of the JWT. When not set: RS256 for an RSA key, ES256,
 	// ES384 or ES512 by the curve of an EC key.
 	Algorithm string `json:"algorithm" yaml:"algorithm" mapstructure:"algorithm"`
@@ -354,8 +371,73 @@ type SetValidationConfig struct {
 	SubjectCompatibility string `json:"subject-compatibility" yaml:"subject-compatibility" mapstructure:"subject-compatibility"`
 	// ClockSkew is how far in the future a SET may be issued.
 	ClockSkew Duration `json:"clock-skew" yaml:"clock-skew" mapstructure:"clock-skew"`
+	// MaxAge is how long ago a SET may have been issued (iat); an older one is refused with
+	// invalid_request. Not set: any age, as RFC 8417 does not limit it. A transmitter delivers
+	// a SET again that could not be delivered, with the iat it had, so the value has to be
+	// longer than the transmitter keeps trying.
+	MaxAge Duration `json:"max-age" yaml:"max-age" mapstructure:"max-age"`
+	// EventMaxAge is the same for the SETs with an event of one type, by its alias or URI, of
+	// one family (caep, risc, scim, wise, ssf), or of an application, by what the URIs of its
+	// event types start with, ending in / or :, in place of MaxAge: the event type comes before
+	// such a start, the longest first, that before its family, and that before MaxAge. A SET
+	// with several events is held to the shortest. An alias is found whatever its case is; a
+	// name that is none of these fails the validation. See SETMaxAgePolicy; what else an
+	// application demands of a SET is a SETPolicy (WithSETPolicy).
+	EventMaxAge map[string]Duration `json:"event-max-age" yaml:"event-max-age" mapstructure:"event-max-age"`
 	// AllowAnyAudience accepts SETs the transmitter issued for other receivers as well.
 	AllowAnyAudience bool `json:"allow-any-audience" yaml:"allow-any-audience" mapstructure:"allow-any-audience"`
+}
+
+// maxAgePolicy is how old the SETs of the transmitter may be, as the configuration says it:
+// MaxAge for all, and EventMaxAge by event type, namespace or family; nil if it says nothing of
+// the age. eventType finds the event type a key names, the aliases of the configuration among
+// them, which are not registered while it is validated. The failures name their keys.
+func (v SetValidationConfig) maxAgePolicy(prefix string, eventType func(string) (string, bool, bool), clock Clock) (*SETMaxAgePolicy, []string) {
+	var failures []string
+	builder := NewSETMaxAgePolicyBuilder()
+	if clock != nil {
+		builder.Clock(clock)
+	}
+	if v.MaxAge < 0 {
+		failures = append(failures, fmt.Sprintf("%sset-validation.max-age: must be positive (value: %s)", prefix, v.MaxAge))
+	} else {
+		builder.MaxAge(v.MaxAge.Std())
+	}
+	names := make([]string, 0, len(v.EventMaxAge))
+	for name := range v.EventMaxAge {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		maxAge := v.EventMaxAge[name].Std()
+		key := prefix + "set-validation.event-max-age." + name
+		switch family := eventtypes.FamilyNamed(name); {
+		case maxAge <= 0:
+			failures = append(failures, fmt.Sprintf("%s: must be positive (value: %s)", key, maxAge))
+		case strings.TrimSpace(name) == "":
+			failures = append(failures, key+": An age limit needs an event type, a family or what the URIs of event types start with")
+		case family != 0:
+			builder.FamilyMaxAge(family, maxAge)
+		case strings.HasSuffix(name, "/") || strings.HasSuffix(name, ":"):
+			builder.NamespaceMaxAge(name, maxAge)
+		default:
+			uri, _, ok := eventType(name)
+			if !ok {
+				failures = append(failures, fmt.Sprintf("%s: '%s' is no event type: not the URI of one, no alias, no family "+
+					"(caep, risc, scim, wise, ssf) and not what URIs start with, which ends in / or :", key, name))
+				continue
+			}
+			builder.EventMaxAge(uri, maxAge)
+		}
+	}
+	policy, err := builder.Build()
+	if err != nil {
+		return nil, append(failures, prefix+"set-validation.event-max-age: "+err.Error())
+	}
+	if len(failures) > 0 || policy.IsEmpty() {
+		return nil, failures
+	}
+	return policy, nil
 }
 
 // PushConfig configures push delivery (RFC 8935).
@@ -472,15 +554,144 @@ type SessionTerminationConfig struct {
 	// a session terminator is given.
 	Enabled bool `json:"enabled" yaml:"enabled" mapstructure:"enabled"`
 	// SessionEventTypes (alias or URI) terminate the sessions identified by the event's subject
-	// (session id and / or user); CaepSessionRevoked when empty.
+	// (session id and / or user). If set, the events that Config.EventActions gives
+	// terminate-session are not looked at. An event type that logs the user out, by
+	// UserEventTypes or by its default, keeps doing that: only EventActions makes it end one
+	// session.
+	//
+	// Deprecated: use Config.EventActions; still read, and removed in 0.11.0.
 	SessionEventTypes []string `json:"session-event-types" yaml:"session-event-types" mapstructure:"session-event-types"`
 	// UserEventTypes (alias or URI) terminate all sessions of the user identified by the
-	// event's subject; CaepCredentialChange when empty.
+	// event's subject. If set, the events that Config.EventActions gives logout-user are not
+	// looked at.
+	//
+	// Deprecated: use Config.EventActions; still read, and removed in 0.11.0.
 	UserEventTypes []string `json:"user-event-types" yaml:"user-event-types" mapstructure:"user-event-types"`
 	// ScimAttributeClaims are the attributes of the scim subject of a SCIM Event (RFC 9967) and
 	// the claim of the logged-in user each is compared with, e.g. externalId: sub; the
 	// DefaultScimAttributeClaims when empty.
 	ScimAttributeClaims map[string]string `json:"scim-attribute-claims" yaml:"scim-attribute-claims" mapstructure:"scim-attribute-claims"`
+}
+
+// The actions the receiver has, the values of easyssf.receiver.event-actions. ActionLog and
+// ActionIgnore are for any event; the others are for an application that logs users in and need
+// session termination to be on. An application adds others with WithEventAction.
+const (
+	// ActionTerminateSession ends the session the event names; if the event names a user and no
+	// session, all sessions of that user.
+	ActionTerminateSession = "terminate-session"
+	// ActionLogoutUser ends all sessions of the user the event names, and the session it names
+	// besides. If it names a session and no user, that session is ended.
+	ActionLogoutUser = "logout-user"
+	// ActionRequireAuthentication makes the user of the session the event names log in again, or
+	// of all sessions of the user if it names none: the login is taken out of the session, and
+	// what else the session holds stays (AuthenticationRequirer).
+	ActionRequireAuthentication = "require-authentication"
+	// ActionLog logs the event and its subject and changes nothing: to see what a transmitter
+	// sends before acting on it.
+	ActionLog = "log"
+	// ActionIgnore does nothing: for a default that is not wanted, and an event the application
+	// handles itself.
+	ActionIgnore = "ignore"
+)
+
+// eventTypeNamed is the event type a key of the configuration names: its URI, its alias, one of
+// EventAliases as well, which are registered only once receiver.New took the configuration, or
+// an alias in another case than it is written in, as an environment variable has it
+// (eventtypes.ResolveName). asWritten is false for an alias in another case; ok is false for a
+// name that is no event type.
+func (c Config) eventTypeNamed(name string) (uri string, asWritten, ok bool) {
+	if uri, ok := c.EventAliases[name]; ok {
+		return uri, true, true
+	}
+	if uri, ok := eventtypes.ResolveName(name); ok {
+		return uri, eventtypes.Resolve(name) == uri, true
+	}
+	for alias, aliased := range c.EventAliases {
+		if strings.EqualFold(alias, name) {
+			if uri != "" && uri != aliased {
+				return "", false, false
+			}
+			uri = aliased
+		}
+	}
+	return uri, false, uri != ""
+}
+
+// ResolvedEventActions say what every event type does, by its URI: the entries of EventActions
+// with the names of their actions in lower case and, where session termination is on, its
+// defaults and, in place of the events of terminate-session and logout-user, those of the lists
+// SessionTermination had before, where one of them is set. No entry for ignore.
+//
+// An alias is found whatever its case is, as an environment variable does not keep it
+// (EASYSSF_RECEIVER_EVENTACTIONS_CAEPSESSIONREVOKED); such an entry goes before one that writes
+// the alias as it is, a default or the entry of a file for instance. A key that is no event
+// type is left out here and fails Validate.
+func (c Config) ResolvedEventActions() map[string]string {
+	resolved := map[string]string{}
+	if c.SessionTermination.Enabled {
+		resolved[eventtypes.Resolve("CaepSessionRevoked")] = ActionTerminateSession
+		resolved[eventtypes.Resolve("CaepCredentialChange")] = ActionLogoutUser
+	}
+	// Go maps keep no order: the keys by name, the aliases as they are written first, then the
+	// URIs, which are the more specific spelling, then what is written in another case, which
+	// came from where the case is not kept, the environment, and is to win over a file
+	keys := make([]string, 0, len(c.EventActions))
+	for eventType := range c.EventActions {
+		keys = append(keys, eventType)
+	}
+	sort.Strings(keys)
+	for pass := range 3 {
+		for _, eventType := range keys {
+			uri, asWritten, ok := c.eventTypeNamed(eventType)
+			if !ok || strings.TrimSpace(c.EventActions[eventType]) == "" {
+				continue
+			}
+			of := 0
+			switch {
+			case !asWritten:
+				of = 2
+			case uri == eventType:
+				of = 1
+			}
+			if of == pass {
+				resolved[uri] = normalizedAction(c.EventActions[eventType])
+			}
+		}
+	}
+	without := func(action string) {
+		for eventType, mapped := range resolved {
+			if mapped == action {
+				delete(resolved, eventType)
+			}
+		}
+	}
+	//nolint:staticcheck // the deprecated lists are still read
+	sessionEventTypes, userEventTypes := c.SessionTermination.SessionEventTypes, c.SessionTermination.UserEventTypes
+	if c.SessionTermination.Enabled && len(userEventTypes) > 0 {
+		without(ActionLogoutUser)
+		for _, eventType := range userEventTypes {
+			resolved[eventtypes.Resolve(eventType)] = ActionLogoutUser
+		}
+	}
+	if c.SessionTermination.Enabled && len(sessionEventTypes) > 0 {
+		without(ActionTerminateSession)
+		// an event type of both lists did both until 0.9.0, which ended all sessions of the
+		// user: the list of sessions does not take that away from an event that logs the user
+		// out, by a list or by its default
+		for _, eventType := range sessionEventTypes {
+			if uri := eventtypes.Resolve(eventType); resolved[uri] != ActionLogoutUser {
+				resolved[uri] = ActionTerminateSession
+			}
+		}
+	}
+	without(ActionIgnore)
+	return resolved
+}
+
+// normalizedAction is the name of an action as the actions are named: lower case with hyphens.
+func normalizedAction(action string) string {
+	return strings.ReplaceAll(strings.ToLower(strings.TrimSpace(action)), "_", "-")
 }
 
 // EffectiveScimAttributeClaims are the attribute-claim pairs a scim subject is matched by: the
@@ -645,6 +856,8 @@ func (c *Config) Validate() error {
 			failures = append(failures, fmt.Sprintf("%[1]s.transmitters: A transmitter under %[1]s.transmitters needs a name", ConfigurationSection))
 		}
 		failures = append(failures, transmitter.Validate(name)...)
+		_, tooOld := transmitter.SetValidation.maxAgePolicy(transmitter.prefix(name), c.eventTypeNamed, nil)
+		failures = append(failures, tooOld...)
 		if issuer := strings.TrimSpace(transmitter.TransmitterIssuer); issuer != "" {
 			if other, seen := byIssuer[issuer]; seen {
 				failures = append(failures, fmt.Sprintf("%s.transmitters: The transmitters '%s' and '%s' have the same issuer %s", ConfigurationSection, name, other, issuer))
@@ -661,6 +874,19 @@ func (c *Config) Validate() error {
 	for alias, uri := range c.EventAliases {
 		if err := eventtypes.CheckAlias(alias, uri); err != nil {
 			failures = append(failures, fmt.Sprintf("%s.event-aliases.%s: %v", ConfigurationSection, alias, err))
+		}
+	}
+	eventActions := make([]string, 0, len(c.EventActions))
+	for eventType := range c.EventActions {
+		eventActions = append(eventActions, eventType)
+	}
+	sort.Strings(eventActions)
+	for _, eventType := range eventActions {
+		// a setting for nothing is noticed: a misspelt alias would leave its event without the
+		// action, and a default in place
+		if _, _, ok := c.eventTypeNamed(eventType); !ok {
+			failures = append(failures, fmt.Sprintf("%[1]s.event-actions.%[2]s: '%[2]s' is no event type: neither the URI of one nor an alias",
+				ConfigurationSection, eventType))
 		}
 	}
 	if c.HTTP.Timeout <= 0 {

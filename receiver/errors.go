@@ -4,6 +4,8 @@ import (
 	"errors"
 	"fmt"
 	"time"
+
+	"github.com/easyssf/easyssf-go/ssf"
 )
 
 // Clock is the time now. Tests replace it.
@@ -19,13 +21,19 @@ type ErrorCode string
 
 const (
 	// InvalidRequest: the SET is malformed or lacks a claim.
-	InvalidRequest ErrorCode = "invalid_request"
+	InvalidRequest ErrorCode = ssf.ErrorCodeInvalidRequest
 	// InvalidKey: the SET is signed with a key the receiver does not accept.
-	InvalidKey ErrorCode = "invalid_key"
+	InvalidKey ErrorCode = ssf.ErrorCodeInvalidKey
 	// InvalidIssuer: the SET was issued by another transmitter.
-	InvalidIssuer ErrorCode = "invalid_issuer"
+	InvalidIssuer ErrorCode = ssf.ErrorCodeInvalidIssuer
 	// InvalidAudience: the SET is not addressed to this receiver.
-	InvalidAudience ErrorCode = "invalid_audience"
+	InvalidAudience ErrorCode = ssf.ErrorCodeInvalidAudience
+	// AuthenticationFailed: whoever delivered the SET could not be authenticated; for a SETPolicy
+	// that asks more of the sender than the push endpoint does.
+	AuthenticationFailed ErrorCode = ssf.ErrorCodeAuthenticationFailed
+	// AccessDenied: the transmitter may not deliver this SET to the receiver; for a SETPolicy
+	// that does not take an event type or a subject from a transmitter.
+	AccessDenied ErrorCode = ssf.ErrorCodeAccessDenied
 	// InvalidState: the state of a verification event is not the expected one.
 	InvalidState ErrorCode = "invalid_state"
 )

@@ -1,20 +1,21 @@
 package receiver
 
 import (
+	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
 	"net/url"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
+	"github.com/easyssf/easyssf-go/internal/wtf8"
 	"github.com/easyssf/easyssf-go/ssf"
 )
 
@@ -241,6 +242,24 @@ const (
 	FlushTime = 5 * time.Second
 )
 
+const (
+	// maxUnstoredAcks is how many acknowledgements and error reports the poller keeps itself,
+	// for SETs whose jti a store does not keep, see Poller.record. A transmitter that sends such
+	// identifiers is broken or hostile, so what is kept is bounded, for all the transmitters or
+	// endpoints the poller has polled together.
+	maxUnstoredAcks = 100
+	// maxReportedJTILength is the longest jti that is sent back to the transmitter, in
+	// characters. A SET with a longer one is not reported.
+	maxReportedJTILength = 8192
+)
+
+// unstoredAck is an acknowledgement the poller keeps itself, under the key the store would keep
+// it under, the transmitter or the endpoint.
+type unstoredAck struct {
+	key string
+	ack PendingAck
+}
+
 type pollResult struct {
 	// fetched is the number of SETs the transmitter returned
 	fetched int
@@ -290,6 +309,10 @@ type Poller struct {
 	ended                <-chan struct{} // the Done of the context the goroutine runs with
 	wake                 chan struct{}
 	emptyResponseSeen    atomic.Bool
+
+	unstoredMu sync.Mutex
+	// what waits for a transmitter and is not in the store, oldest first, see record
+	unstored []unstoredAck
 }
 
 // NewPoller is a poller that fetches from endpoint (which supplies nil as long as the endpoint
@@ -428,11 +451,134 @@ func (p *Poller) PendingAckCount(ctx context.Context) int {
 	if key == "" {
 		return 0
 	}
-	size, err := p.options.AckStore.Size(ctx, key)
+	size, err := p.pendingAckCount(ctx, key)
 	if err != nil {
 		return 0
 	}
 	return size
+}
+
+func (p *Poller) pendingAckCount(ctx context.Context, key string) (int, error) {
+	size, err := p.options.AckStore.Size(ctx, key)
+	return size + len(p.unstoredAcks(key, maxUnstoredAcks)), err
+}
+
+// record keeps an acknowledgement or error report for the next poll request. One whose jti a
+// database may not keep is not given to the store, see storable: a SET that is neither
+// acknowledged nor reported is delivered again for good. The poller keeps it itself until a
+// request carried it, under the key the store would keep it under, so that it reaches the
+// transmitter the SET came from and no other one, should the endpoint change. A restart loses
+// it: the transmitter delivers the SET once more, and it is reported then. As a rule these are
+// error reports, the verifier rejects such a SET; the key of a SET in the response, under which
+// a SET with another jti is reported, is whatever the transmitter sent.
+//
+// The description of an error is text for a person and may quote what the transmitter sent, the
+// jti of a SET listed under another one for instance: what a database does not keep is replaced
+// in it, so that the report can be stored.
+//
+// settled is false if the jti is longer than maxReportedJTILength or maxUnstoredAcks are waiting
+// already for this key: the transmitter is not told and delivers the SET again. An error is the
+// one of the store.
+func (p *Poller) record(ctx context.Context, key string, ack PendingAck) (settled bool, err error) {
+	ack.Description = wtf8.Storable(ack.Description)
+	jti := ack.JTI
+	if storable(jti) {
+		if err := p.options.AckStore.Record(ctx, key, ack); err != nil {
+			return false, err
+		}
+		return true, nil
+	}
+	if length := utf8.RuneCountInString(jti); length > maxReportedJTILength {
+		p.log.Warn("Not reporting polled SET to the transmitter, which will deliver it again: its jti is too long",
+			"jti", abbreviate(jti), "characters", length, "limit", maxReportedJTILength)
+		return false, nil
+	}
+	p.unstoredMu.Lock()
+	defer p.unstoredMu.Unlock()
+	for i, waiting := range p.unstored {
+		if waiting.key == key && waiting.ack.JTI == jti {
+			p.unstored[i].ack = ack
+			return true, nil
+		}
+	}
+	if len(p.unstored) >= maxUnstoredAcks {
+		// the bound holds for all keys together. What waits for another key makes room, the
+		// oldest first: with an endpoint that changes it may wait for a transmitter that is not
+		// polled any more
+		other := -1
+		for i, waiting := range p.unstored {
+			if waiting.key != key {
+				other = i
+				break
+			}
+		}
+		if other < 0 {
+			p.log.Warn("Not reporting polled SET to the transmitter, which will deliver it again: too many SETs with a jti the store does not keep wait to be reported",
+				"jti", abbreviate(jti), "limit", maxUnstoredAcks)
+			return false, nil
+		}
+		dropped := p.unstored[other]
+		p.unstored = append(p.unstored[:other], p.unstored[other+1:]...)
+		p.log.Warn("Not reporting polled SET to a transmitter that is not the one polled now, which will deliver it again: too many SETs with a jti the store does not keep wait to be reported",
+			"jti", abbreviate(dropped.ack.JTI), "waitingFor", dropped.key, "polled", key, "limit", maxUnstoredAcks)
+	}
+	p.unstored = append(p.unstored, unstoredAck{key: key, ack: ack})
+	return true, nil
+}
+
+// storable tells whether an acknowledgement store can be expected to keep a jti: not one longer
+// than MaxJTILength, the length of the column of the sqlstore, not one that is not Unicode, a
+// surrogate without its pair (RFC 8259, section 8.2), which a database refuses or replaces, and
+// not one with U+0000, which is Unicode but which PostgreSQL does not take in a text column.
+func storable(jti string) bool {
+	return utf8.ValidString(jti) && utf8.RuneCountInString(jti) <= MaxJTILength && !strings.Contains(jti, "\x00")
+}
+
+// unstoredAcks is what the poller keeps itself for a key, oldest first.
+func (p *Poller) unstoredAcks(key string, limit int) []PendingAck {
+	p.unstoredMu.Lock()
+	defer p.unstoredMu.Unlock()
+	var acks []PendingAck
+	for _, waiting := range p.unstored {
+		if len(acks) >= limit {
+			break
+		}
+		if waiting.key == key {
+			acks = append(acks, waiting.ack)
+		}
+	}
+	return acks
+}
+
+// removeUnstoredAcks forgets what a request carried, unless it was recorded anew meanwhile.
+func (p *Poller) removeUnstoredAcks(key string, sent []PendingAck) {
+	p.unstoredMu.Lock()
+	defer p.unstoredMu.Unlock()
+	kept := p.unstored[:0]
+	for _, waiting := range p.unstored {
+		carried := false
+		for _, ack := range sent {
+			if waiting.key == key && waiting.ack == ack {
+				carried = true
+				break
+			}
+		}
+		if !carried {
+			kept = append(kept, waiting)
+		}
+	}
+	p.unstored = kept
+}
+
+// abbreviate is a jti for a log message or an error description: the transmitter decides how
+// long it is, and whether it is text.
+func abbreviate(jti string) string {
+	jti = wtf8.Storable(jti)
+	length := utf8.RuneCountInString(jti)
+	if length <= MaxJTILength {
+		return jti
+	}
+	return fmt.Sprintf("%s... (%d characters)", string([]rune(jti)[:64]), length)
 }
 
 // PollNow fetches and processes the SETs that are available at the transmitter and acknowledges
@@ -562,8 +708,8 @@ func (p *Poller) poll(ctx context.Context, hold bool) (pollResult, error) {
 func (p *Poller) pollRequests(ctx context.Context, endpoint *url.URL, key string, hold bool) (pollResult, error) {
 	var result pollResult
 	// processAll returns how many SETs of the response were settled
-	processAll := func(response ssf.Claims) int {
-		sets := setsOf(response)
+	processAll := func(response *pollResponse) int {
+		sets := response.sets
 		settledBefore := result.settled
 		for _, set := range sets {
 			settled, failure := p.process(ctx, key, set.jti, set.encoded)
@@ -585,13 +731,13 @@ func (p *Poller) pollRequests(ctx context.Context, endpoint *url.URL, key string
 			return pollResult{}, err
 		}
 		settled := processAll(response)
-		more, _ := response["moreAvailable"].(bool)
+		more := response.moreAvailable
 		// more is only asked for after progress: SETs that were neither acknowledged nor
 		// reported come back with the next request (RFC 8936, section 2.4), which would fetch
 		// the same ones and call the handlers that failed on them again, request after request
 		moreAvailable = more && settled > 0
 	}
-	if size, err := p.options.AckStore.Size(ctx, key); !hold && err == nil && size > 0 {
+	if size, err := p.pendingAckCount(ctx, key); !hold && err == nil && size > 0 {
 		// acknowledge right away instead of with the next poll; a long poll sends its next
 		// request at once anyway
 		response, err := p.request(ctx, endpoint, key, 0, true)
@@ -614,8 +760,8 @@ func (p *Poller) process(ctx context.Context, key, jti, encodedSET string) (sett
 	// RFC 8936, section 2.3: the member name of a SET in sets is its jti, and the receiver
 	// acknowledges by that name. A SET filed under another jti is not handled: an
 	// acknowledgement by the name would clear a different SET at the transmitter
-	if actual := ssf.StringMember(UnverifiedPayload(encodedSET), "jti"); actual != "" && actual != jti {
-		err = Rejected(InvalidRequest, "The SET is listed under the jti %s but carries the jti %s", jti, actual)
+	if actual := unverifiedJTI(encodedSET); actual != "" && actual != jti {
+		err = Rejected(InvalidRequest, "The SET is listed under the jti %s but carries the jti %s", abbreviate(jti), abbreviate(actual))
 	} else {
 		_, err = p.processor.Process(ctx, encodedSET, ssf.Poll)
 	}
@@ -625,35 +771,36 @@ func (p *Poller) process(ctx context.Context, key, jti, encodedSET string) (sett
 		ack = &a
 	case RejectionOf(err) != nil:
 		rejected := RejectionOf(err)
-		p.log.Warn("Rejecting polled SET", "jti", jti, "code", string(rejected.Code), "description", rejected.Description)
+		p.log.Warn("Rejecting polled SET", "jti", abbreviate(jti), "code", string(rejected.Code), "description", rejected.Description)
 		a := AckError(jti, rejected.Code, rejected.Description)
 		ack = &a
 	case errors.Is(err, ErrInProgress):
 		// another instance is on it, the transmitter delivers the SET again
-		p.log.Debug("Not acknowledging polled SET, another instance is handling it", "jti", jti)
+		p.log.Debug("Not acknowledging polled SET, another instance is handling it", "jti", abbreviate(jti))
 	default:
 		// not acknowledged, the transmitter delivers the SET again
-		p.log.Warn("Could not process polled SET", "jti", jti, "error", err)
+		p.log.Warn("Could not process polled SET", "jti", abbreviate(jti), "error", err)
 		var handling *HandlingError
 		if !errors.As(err, &handling) && !IsTransmitterUnavailable(err) {
 			// a handler that failed was logged and is expected to recover; a store that fails
 			// is not
-			failure = fmt.Sprintf("Could not process SET %s: %v", jti, err)
+			failure = fmt.Sprintf("Could not process SET %s: %v", abbreviate(jti), err)
 		}
 	}
 	if ack == nil {
 		return false, failure
 	}
-	if err := p.options.AckStore.Record(ctx, key, *ack); err != nil {
-		p.log.Warn("Could not record the acknowledgement of the polled SET", "jti", jti, "error", err)
-		return false, fmt.Sprintf("Could not record the acknowledgement of SET %s: %v", jti, err)
+	settled, err = p.record(ctx, key, *ack)
+	if err != nil {
+		p.log.Warn("Could not record the acknowledgement of the polled SET", "jti", abbreviate(jti), "error", err)
+		return false, fmt.Sprintf("Could not record the acknowledgement of SET %s: %v", abbreviate(jti), err)
 	}
 	p.reportPending(ctx, key)
-	return true, ""
+	return settled, ""
 }
 
 func (p *Poller) reportPending(ctx context.Context, key string) {
-	if size, err := p.options.AckStore.Size(ctx, key); err == nil {
+	if size, err := p.pendingAckCount(ctx, key); err == nil {
 		p.options.Metrics.PendingAcksChanged(p.options.Transmitter, size)
 	}
 }
@@ -661,38 +808,24 @@ func (p *Poller) reportPending(ctx context.Context, key string) {
 // request sends one poll request with the pending acknowledgements and returns the parsed
 // response body. Every poll request goes through it, the one that flushes the acknowledgements
 // on Stop included, so the endpoint is checked here.
-func (p *Poller) request(ctx context.Context, endpoint *url.URL, key string, maxEvents int, returnImmediately bool) (ssf.Claims, error) {
+func (p *Poller) request(ctx context.Context, endpoint *url.URL, key string, maxEvents int, returnImmediately bool) (*pollResponse, error) {
 	options := p.options
 	// the endpoint of a registered stream comes from the transmitter and may change: checked
 	// like a configured one, the receiver's token must not go to http
 	if err := options.Policy.CheckEndpoint(endpoint, "the poll endpoint of the SSF stream"); err != nil {
 		return nil, err
 	}
-	pending, err := options.AckStore.Pending(ctx, key, options.MaxAckBatch)
-	if err != nil {
-		return nil, &PollError{Message: "Could not read the pending acknowledgements", Cause: err}
-	}
-	var acks []any
-	errs := map[string]any{}
-	for _, ack := range pending {
-		if ack.IsError() {
-			report := map[string]any{"err": string(ack.Error)}
-			if ack.Description != "" {
-				report["description"] = ack.Description
-			}
-			errs[ack.JTI] = report
-		} else {
-			acks = append(acks, ack.JTI)
+	// what the poller keeps itself first, as a restart loses it; both count for the batch
+	unstored := p.unstoredAcks(key, options.MaxAckBatch)
+	var pending []PendingAck
+	if len(unstored) < options.MaxAckBatch {
+		var err error
+		pending, err = options.AckStore.Pending(ctx, key, options.MaxAckBatch-len(unstored))
+		if err != nil {
+			return nil, &PollError{Message: "Could not read the pending acknowledgements", Cause: err}
 		}
 	}
-	body := map[string]any{"maxEvents": maxEvents, "returnImmediately": returnImmediately}
-	if len(acks) > 0 {
-		body["ack"] = acks
-	}
-	if len(errs) > 0 {
-		body["setErrs"] = errs
-	}
-	jsonBody, _ := json.Marshal(body)
+	jsonBody := pollRequestBody(maxEvents, returnImmediately, append(append([]PendingAck{}, unstored...), pending...))
 	timeout := options.Timeout
 	if !returnImmediately && options.LongPollingHold > 0 {
 		timeout = options.LongPollingHold + LongPollMargin
@@ -716,6 +849,7 @@ func (p *Poller) request(ctx context.Context, endpoint *url.URL, key string, max
 	}
 	// only a poll response tells that the transmitter took the acknowledgements: after any other
 	// answer they stay pending and are sent again, which does no harm
+	p.removeUnstoredAcks(key, unstored)
 	if len(pending) > 0 {
 		jtis := make([]string, 0, len(pending))
 		for _, ack := range pending {
@@ -724,6 +858,8 @@ func (p *Poller) request(ctx context.Context, endpoint *url.URL, key string, max
 		if err := options.AckStore.Remove(ctx, key, jtis); err != nil {
 			p.log.Warn("Could not remove the delivered acknowledgements", "error", err)
 		}
+	}
+	if len(pending)+len(unstored) > 0 {
 		p.reportPending(ctx, key)
 	}
 	options.Metrics.PollCompleted(options.Transmitter, time.Since(started), true)
@@ -735,7 +871,16 @@ func (p *Poller) request(ctx context.Context, endpoint *url.URL, key string, max
 // SETs. Anything else is not the answer of a poll endpoint: taken for "no SETs" it would let a
 // transmitter that does not deliver look like one that has nothing to deliver. An empty body and
 // a JSON object without sets are taken for that only where AllowEmptyResponse says so.
-func (p *Poller) pollResponse(body []byte) (ssf.Claims, error) {
+func (p *Poller) pollResponse(body []byte) (*pollResponse, error) {
+	response, err := p.pollResponseClaims(body)
+	if err != nil {
+		return nil, err
+	}
+	more, _ := response["moreAvailable"].(bool)
+	return &pollResponse{sets: setsOf(body), moreAvailable: more}, nil
+}
+
+func (p *Poller) pollResponseClaims(body []byte) (ssf.Claims, error) {
 	empty := len(strings.TrimSpace(string(body))) == 0
 	var response ssf.Claims
 	if !empty {
@@ -785,7 +930,7 @@ func (p *Poller) flushAcks(ctx context.Context) {
 	key := p.ackKeyFor(endpoint)
 	ctx, cancel := context.WithTimeout(ctx, FlushTime)
 	defer cancel()
-	pending, err := p.options.AckStore.Size(ctx, key)
+	pending, err := p.pendingAckCount(ctx, key)
 	if err != nil || pending == 0 {
 		return
 	}
@@ -803,7 +948,7 @@ func (p *Poller) flushAcks(ctx context.Context) {
 			p.log.Debug("Could not acknowledge the pending SETs before stopping, they are sent with the next poll", "error", err)
 			return
 		}
-		left, err := p.options.AckStore.Size(ctx, key)
+		left, err := p.pendingAckCount(ctx, key)
 		if err != nil || left >= pending {
 			break
 		}
@@ -860,22 +1005,79 @@ func (p *Poller) pauseIfAsked(response *httpResponse) {
 
 type polledSET struct{ jti, encoded string }
 
-// setsOf are the SETs of a poll response by jti, in the order of their jti so that the order is
-// deterministic.
-func setsOf(response ssf.Claims) []polledSET {
-	sets := ssf.ObjectMember(response, "sets")
-	result := make([]polledSET, 0, len(sets))
-	for _, jti := range sortedKeys(sets) {
-		result = append(result, polledSET{jti: jti, encoded: stringOf(sets[jti])})
+// pollResponse is what a poll response says (RFC 8936, section 2.3).
+type pollResponse struct {
+	sets          []polledSET
+	moreAvailable bool
+}
+
+// setsOf are the SETs of a poll response in the order of the document, each under the name it is
+// listed by, which is its jti as the transmitter wrote it: one that is not Unicode, an escaped
+// surrogate without its pair (RFC 8259, section 8.2), is kept that way (see the package wtf8)
+// and goes back in the acknowledgement as it came. Read as U+FFFD it would be another jti, and
+// the SET would come again with every poll.
+func setsOf(body []byte) []polledSET {
+	members, _ := wtf8.ObjectMembers(body)
+	var result []polledSET
+	for i := len(members) - 1; i >= 0; i-- {
+		if members[i].Name != "sets" {
+			continue
+		}
+		sets, _ := wtf8.ObjectMembers(members[i].Value)
+		seen := map[string]int{}
+		for _, set := range sets {
+			encoded, isString := wtf8.Unquote(bytes.TrimSpace(set.Value))
+			if !isString {
+				// not a SET, and rejected as that
+				encoded = string(set.Value)
+			}
+			if at, twice := seen[set.Name]; twice {
+				// the last one counts, as for a JSON parser
+				result[at].encoded = encoded
+				continue
+			}
+			seen[set.Name] = len(result)
+			result = append(result, polledSET{jti: set.Name, encoded: encoded})
+		}
+		break
 	}
 	return result
 }
 
-func sortedKeys(object ssf.Claims) []string {
-	keys := make([]string, 0, len(object))
-	for key := range object {
-		keys = append(keys, key)
+// pollRequestBody is the body of a poll request (RFC 8936, section 2.2). Written by hand so that
+// a jti with a surrogate that has no pair goes back as it came, escaped; encoding/json would
+// write U+FFFD, another jti.
+func pollRequestBody(maxEvents int, returnImmediately bool, pending []PendingAck) []byte {
+	body := []byte(`{"maxEvents":`)
+	body = strconv.AppendInt(body, int64(maxEvents), 10)
+	body = append(body, `,"returnImmediately":`...)
+	body = strconv.AppendBool(body, returnImmediately)
+	var acks, errs []byte
+	for _, ack := range pending {
+		if !ack.IsError() {
+			if acks != nil {
+				acks = append(acks, ',')
+			}
+			acks = wtf8.AppendQuote(acks, ack.JTI)
+			continue
+		}
+		if errs != nil {
+			errs = append(errs, ',')
+		}
+		errs = wtf8.AppendQuote(errs, ack.JTI)
+		errs = append(errs, `:{"err":`...)
+		errs = wtf8.AppendQuote(errs, string(ack.Error))
+		if ack.Description != "" {
+			errs = append(errs, `,"description":`...)
+			errs = wtf8.AppendQuote(errs, ack.Description)
+		}
+		errs = append(errs, '}')
 	}
-	sort.Strings(keys)
-	return keys
+	if acks != nil {
+		body = append(append(append(body, `,"ack":[`...), acks...), ']')
+	}
+	if errs != nil {
+		body = append(append(append(body, `,"setErrs":{`...), errs...), '}')
+	}
+	return append(body, '}')
 }

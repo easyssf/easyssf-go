@@ -9,6 +9,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -17,6 +18,9 @@ import (
 
 	"github.com/easyssf/easyssf-go/receiver"
 	"github.com/easyssf/easyssf-go/ssf"
+	"github.com/easyssf/easyssf-go/ssf/caep"
+	"github.com/easyssf/easyssf-go/ssf/eventtypes"
+	"github.com/easyssf/easyssf-go/ssf/risc"
 	"github.com/easyssf/easyssf-go/ssftest"
 )
 
@@ -300,6 +304,110 @@ func TestTransmitterIsResponsibleForItsOwnIssuerAndThoseItWasGiven(t *testing.T)
 	}
 	if !given.IsSubjectIssuer(idp) || own.IsSubjectIssuer(idp) || own.IsSubjectIssuer("") {
 		t.Fatal("the issuers of the transmitter only")
+	}
+}
+
+func contextOf(events ssf.Claims) *receiver.Context {
+	return receiver.NewContext(ssf.EventTokenFromClaims(ssf.Claims{"jti": "jti-1", "iss": idp, "iat": float64(1), "events": events}), ssf.Push)
+}
+
+func TestEventsAreOfTheTypeOfTheirFamily(t *testing.T) {
+	vendorType := "https://schemas.example.org/event-type/widget-replaced"
+	set := contextOf(ssf.Claims{
+		eventtypes.CaepSessionRevoked:    ssf.Claims{"initiating_entity": "admin"},
+		eventtypes.RiscAccountDisabled:   ssf.Claims{"reason": "hijacking"},
+		eventtypes.SSFStreamVerification: ssf.Claims{"state": "abc"},
+		vendorType:                       ssf.Claims{"widget": "w-1"},
+	})
+	// in the order of their event type URIs
+	types := map[string]ssf.Event{}
+	previous := ""
+	for _, event := range set.Events() {
+		if event.EventType() < previous {
+			t.Fatalf("%s after %s", event.EventType(), previous)
+		}
+		previous = event.EventType()
+		types[event.EventType()] = event
+	}
+	if len(types) != 4 {
+		t.Fatalf("%v", types)
+	}
+	if _, ok := types[eventtypes.CaepSessionRevoked].(*caep.Event); !ok {
+		t.Fatal("a CAEP event")
+	}
+	if _, ok := types[eventtypes.RiscAccountDisabled].(*risc.Event); !ok {
+		t.Fatal("a RISC event")
+	}
+	if _, ok := types[eventtypes.SSFStreamVerification].(*ssf.StreamEvent); !ok {
+		t.Fatal("a stream event")
+	}
+	// an event type without a model is still an event
+	if generic, ok := types[vendorType].(*ssf.GenericEvent); !ok || generic.Payload()["widget"] != "w-1" {
+		t.Fatal("a generic event")
+	}
+	if events := receiver.EventsOf[*caep.Event](set); len(events) != 1 || events[0].Initiator() != ssf.InitiatingEntityAdmin {
+		t.Fatalf("%v", events)
+	}
+	if events := receiver.EventsOf[*ssf.StreamEvent](set); len(events) != 1 || events[0].State() != "abc" {
+		t.Fatalf("%v", events)
+	}
+	if len(receiver.EventsOf[*ssf.GenericEvent](set)) != 1 || len(receiver.EventsOf[ssf.Event](set)) != 4 {
+		t.Fatal("generic, and all")
+	}
+	if len(receiver.EventsOf[*caep.Event](contextOf(ssf.Claims{vendorType: ssf.Claims{}}))) != 0 {
+		t.Fatal("no CAEP event")
+	}
+	// an event whose payload is no object is still an event
+	if events := contextOf(ssf.Claims{vendorType: "text"}).Events(); len(events) != 1 || events[0].EventType() != vendorType {
+		t.Fatalf("%v", events)
+	}
+}
+
+func TestTypedHandlerIsCalledForEveryEventOfItsTypeAndForNoOther(t *testing.T) {
+	var handled []string
+	caepEvents := receiver.ForEvents(func(_ context.Context, event *caep.Event, set *receiver.Context) error {
+		handled = append(handled, event.Alias()+" of "+set.IdempotencyKey())
+		return nil
+	})
+	set := contextOf(ssf.Claims{eventtypes.CaepSessionRevoked: ssf.Claims{}, eventtypes.CaepCredentialChange: ssf.Claims{}, eventtypes.RiscAccountDisabled: ssf.Claims{}})
+	if err := caepEvents.Handle(ctx, set); err != nil {
+		t.Fatal(err)
+	}
+	sort.Strings(handled)
+	if len(handled) != 2 || handled[0] != "CaepCredentialChange of "+idp+"::jti-1" || handled[1] != "CaepSessionRevoked of "+idp+"::jti-1" {
+		t.Fatalf("%v", handled)
+	}
+	handled = nil
+	if err := caepEvents.Handle(ctx, contextOf(ssf.Claims{eventtypes.RiscAccountDisabled: ssf.Claims{}})); err != nil || len(handled) != 0 {
+		t.Fatalf("%v %v", handled, err)
+	}
+	// an error ends the SET: it is delivered again with all its events
+	failing := receiver.ForEvents(func(context.Context, *caep.Event, *receiver.Context) error { return errors.New("down") })
+	if err := failing.Handle(ctx, set); err == nil {
+		t.Fatal("failed")
+	}
+}
+
+func TestEventActionIsAppliedToTheEventsOfTheTypesItIsMappedTo(t *testing.T) {
+	var applied []string
+	note := receiver.EventActionFunc("note", func(_ context.Context, event ssf.Event, set *receiver.Context) error {
+		applied = append(applied, ssf.EventAlias(event)+" of "+set.EventToken().JTI())
+		return nil
+	})
+	// by alias or URI; a type without an action is left to the other handlers
+	handler := receiver.NewEventActionHandler(map[string]receiver.EventAction{"CaepSessionRevoked": note, eventtypes.RiscAccountDisabled: note, "CaepCredentialChange": nil})
+	set := contextOf(ssf.Claims{eventtypes.CaepSessionRevoked: ssf.Claims{}, eventtypes.CaepCredentialChange: ssf.Claims{}, eventtypes.RiscAccountDisabled: ssf.Claims{}})
+	if err := handler.Handle(ctx, set); err != nil {
+		t.Fatal(err)
+	}
+	sort.Strings(applied)
+	if note.Name() != "note" || len(applied) != 2 || applied[0] != "CaepSessionRevoked of jti-1" || applied[1] != "RiscAccountDisabled of jti-1" {
+		t.Fatalf("%v", applied)
+	}
+	failing := receiver.NewEventActionHandler(map[string]receiver.EventAction{"CaepSessionRevoked": receiver.EventActionFunc("fail",
+		func(context.Context, ssf.Event, *receiver.Context) error { return errors.New("down") })})
+	if err := failing.Handle(ctx, set); err == nil {
+		t.Fatal("an action that fails has the SET delivered again")
 	}
 }
 

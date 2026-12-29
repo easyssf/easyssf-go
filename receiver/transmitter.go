@@ -3,6 +3,7 @@ package receiver
 import (
 	"bytes"
 	"context"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -10,7 +11,6 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
-	"net/netip"
 	"net/url"
 	"reflect"
 	"strings"
@@ -60,14 +60,9 @@ func IsInsecure(u *url.URL) bool { return strings.EqualFold(u.Scheme, "http") }
 // under it (RFC 6761), an address of 127.0.0.0/8, ::1 or an IPv4-mapped one of those. A name
 // that merely starts with "127." (127.attacker.example) is not: that is a host name resolved by
 // DNS, which goes wherever its owner points it.
-func IsLoopback(u *url.URL) bool {
-	host := strings.ToLower(u.Hostname())
-	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
-		return true
-	}
-	ip, err := netip.ParseAddr(host)
-	return err == nil && ip.Unmap().IsLoopback()
-}
+//
+// It is ssf.IsLoopback, which a transmitter asks as well.
+func IsLoopback(u *url.URL) bool { return ssf.IsLoopback(u) }
 
 // CheckIssuer checks the issuer of a transmitter and returns it as a URL.
 func (p URIPolicy) CheckIssuer(issuer string) (*url.URL, error) {
@@ -514,6 +509,15 @@ type ClientCredentialsOptions struct {
 	// identifier there instead of the token endpoint; the token endpoint if "". Without effect
 	// on an assertion the client is given (NewClientAssertionTokenProvider).
 	ClientAssertionAudience string
+	// ClientAssertionCertificate makes the client assertion of NewPrivateKeyJWTTokenProvider
+	// name the certificate of its key, for an authorization server that has a certificate
+	// registered for the client and finds it by its thumbprint instead of a kid: the assertion
+	// carries the x5t#S256 header, the SHA-256 thumbprint of the DER encoding of the certificate
+	// (RFC 7515, section 4.1.8). Microsoft Entra ID requires it ("Microsoft identity platform
+	// certificate credentials", which also asks for the algorithm PS256, see
+	// ClientAssertionAlgorithm). The kid is sent as well if one is given. A certificate that is
+	// not the one of the private key is refused. nil names none.
+	ClientAssertionCertificate *x509.Certificate
 	// ExpirySafetyWindow is how long before its expiry a token is renewed, 30 seconds by
 	// default; never more than a quarter of the token's lifetime.
 	ExpirySafetyWindow time.Duration

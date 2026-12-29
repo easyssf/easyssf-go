@@ -4,10 +4,14 @@ import (
 	"context"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/easyssf/easyssf-go/ssf"
+	"github.com/easyssf/easyssf-go/ssf/caep"
 	"github.com/easyssf/easyssf-go/ssf/eventtypes"
+	"github.com/easyssf/easyssf-go/ssf/risc"
+	"github.com/easyssf/easyssf-go/ssf/scim"
 )
 
 // Context is a verified ssf.EventToken together with convenient, alias-aware access to its events
@@ -17,6 +21,10 @@ type Context struct {
 	subject        *ssf.Subject
 	delivery       ssf.DeliveryMethod
 	subjectIssuers []string
+
+	// the events as the types of their families, made when first asked for
+	typed     sync.Once
+	allEvents []ssf.Event
 }
 
 // NewContext is the context of a verified SET of a transmitter that is responsible for its own
@@ -87,6 +95,56 @@ func (c *Context) Event(aliasOrURI string) ssf.Claims {
 	return ssf.Object(c.token.Events()[eventtypes.Resolve(aliasOrURI)])
 }
 
+// Events are the events of the SET, each as the type of its family: *caep.Event, *risc.Event,
+// *scim.Event, *ssf.StreamEvent for the events about the stream itself, and *ssf.GenericEvent
+// for an event type that has no model here. An event knows its type and payload and has the
+// accessors of its family; its subject is SubjectFor of its type. In the order of their event
+// type URIs, as Go maps keep none; most SETs carry one event. The slice is shared, do not change
+// it. EventsOf returns the events of one type.
+func (c *Context) Events() []ssf.Event {
+	c.typed.Do(func() {
+		c.allEvents = make([]ssf.Event, 0, len(c.token.Events()))
+		for _, eventType := range c.EventTypes() {
+			c.allEvents = append(c.allEvents, c.typedEvent(eventType, ssf.Object(c.token.Events()[eventType])))
+		}
+	})
+	return c.allEvents
+}
+
+// typedEvent is an event of the SET as the type of its family, the families one after another
+// until one knows it, or as a generic event if none has its type.
+func (c *Context) typedEvent(eventType string, payload ssf.Claims) ssf.Event {
+	if payload == nil {
+		payload = ssf.Claims{}
+	}
+	if event := caep.Of(eventType, payload); event != nil {
+		return event
+	}
+	if event := risc.Of(eventType, payload); event != nil {
+		return event
+	}
+	if event := scim.Of(eventType, scim.SubjectOf(c.subject), payload); event != nil {
+		return event
+	}
+	if event := ssf.StreamEventOf(eventType, payload); event != nil {
+		return event
+	}
+	return ssf.NewGenericEvent(eventType, payload)
+}
+
+// EventsOf are the events of the SET that are of a type, in the order of Context.Events:
+// EventsOf[*caep.Event](event) for the CAEP events, EventsOf[*ssf.GenericEvent](event) for those
+// of event types that have no model. Empty if there is none.
+func EventsOf[T ssf.Event](c *Context) []T {
+	var events []T
+	for _, event := range c.Events() {
+		if typed, ok := event.(T); ok {
+			events = append(events, typed)
+		}
+	}
+	return events
+}
+
 // Subject is the subject of the SET, taken from its top-level sub_id claim; empty if the SET has
 // none.
 func (c *Context) Subject() *ssf.Subject { return c.subject }
@@ -152,4 +210,90 @@ func ForEvent(aliasOrURI string, handler Handler) Handler {
 // ForEventFunc is ForEvent with a function.
 func ForEventFunc(aliasOrURI string, handler func(ctx context.Context, event *Context) error) Handler {
 	return ForEvent(aliasOrURI, HandlerFunc(handler))
+}
+
+// ForEvents is a handler for the events of one type, which is called once for each such event
+// of a SET and not at all for a SET without one:
+//
+//	receiver.ForEvents(func(ctx context.Context, event *caep.Event, set *receiver.Context) error {
+//		if event.Kind() == caep.SessionRevoked { ... }
+//		return nil
+//	})
+//
+// T is a family, *caep.Event, *risc.Event, *scim.Event or *ssf.StreamEvent, or
+// *ssf.GenericEvent for the event types that have no model, see EventsOf. What Handler says
+// about handling at least once holds here as well: an error has the SET delivered again, with
+// all its events.
+func ForEvents[T ssf.Event](handler func(ctx context.Context, event T, set *Context) error) Handler {
+	return HandlerFunc(func(ctx context.Context, set *Context) error {
+		for _, event := range EventsOf[T](set) {
+			if err := handler(ctx, event, set); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+// EventAction is something an application does when an event arrives, under a name the
+// configuration maps event types to (easyssf.receiver.event-actions): "this event logs the user
+// out, that one isolates the workload, a third is only logged". An application adds actions of
+// its own with WithEventAction, or replaces one of the receiver by an action of the same name.
+//
+// What Handler says about handling at least once holds here as well: an action is idempotent,
+// and one that returns an error has the SET delivered again.
+type EventAction interface {
+	// Name is the name the configuration refers to the action by, in lower case with hyphens,
+	// require-authentication for instance.
+	Name() string
+	// Apply applies the action to one event of a SET: event with the accessors of its type, set
+	// the SET it came in, with its subject, issuer and jti and the issuers its transmitter is
+	// responsible for.
+	Apply(ctx context.Context, event ssf.Event, set *Context) error
+}
+
+// EventActionFunc is an EventAction made of a name and a function.
+func EventActionFunc(name string, apply func(ctx context.Context, event ssf.Event, set *Context) error) EventAction {
+	return eventActionFunc{name: name, apply: apply}
+}
+
+type eventActionFunc struct {
+	name  string
+	apply func(ctx context.Context, event ssf.Event, set *Context) error
+}
+
+func (a eventActionFunc) Name() string { return a.name }
+
+func (a eventActionFunc) Apply(ctx context.Context, event ssf.Event, set *Context) error {
+	return a.apply(ctx, event, set)
+}
+
+// EventActionHandler applies to every event of a SET the EventAction its type is mapped to; an
+// event of a type without an action is left to the other handlers.
+type EventActionHandler struct {
+	actions map[string]EventAction
+}
+
+// NewEventActionHandler is a handler with the action of each event type (alias or URI); an
+// event type with a nil action has none.
+func NewEventActionHandler(actions map[string]EventAction) *EventActionHandler {
+	resolved := make(map[string]EventAction, len(actions))
+	for eventType, action := range actions {
+		if action != nil {
+			resolved[eventtypes.Resolve(eventType)] = action
+		}
+	}
+	return &EventActionHandler{actions: resolved}
+}
+
+// Handle implements Handler.
+func (h *EventActionHandler) Handle(ctx context.Context, set *Context) error {
+	for _, event := range set.Events() {
+		if action := h.actions[event.EventType()]; action != nil {
+			if err := action.Apply(ctx, event, set); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }

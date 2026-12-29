@@ -98,6 +98,24 @@ func (s *Sessions) TerminateSessions(_ context.Context, subject *ssf.Subject, is
 	return terminated, nil
 }
 
+// RequireAuthentication implements receiver.AuthenticationRequirer, for the events of the
+// action require-authentication: the login is taken out of the sessions of the subject and the
+// sessions stay, so that the next request finds nobody logged in and what else a session holds
+// is still there. This example keeps nothing else in a session; an application that does decides
+// what of it another user who logs in to the session may find.
+func (s *Sessions) RequireAuthentication(_ context.Context, subject *ssf.Subject, issuers []string) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	asked := 0
+	for _, session := range s.sessions {
+		if session.User != nil && receiver.SubjectMatchesWithin(subject, session.User.Claims, session.User.Username, nil, issuers) {
+			session.User = nil
+			asked++
+		}
+	}
+	return asked, nil
+}
+
 // RevocationCheck is middleware that ends a session whose user or Keycloak session an event
 // revoked after the login, on its next request: the counterpart of the session revocation
 // layers of the other ports, for a session store the receiver cannot reach otherwise. Both the

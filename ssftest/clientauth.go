@@ -1,7 +1,9 @@
 package ssftest
 
 import (
+	"crypto/sha256"
 	"crypto/x509"
+	"encoding/base64"
 	"net/http"
 	"net/url"
 	"time"
@@ -49,6 +51,21 @@ func (t *TestTransmitter) RequirePrivateKeyJWT(clientKeys ...jose.JSONWebKey) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.clientAuth.method, t.clientAuth.keys, t.clientAuth.bound = withPrivateKeyJWT, clientKeys, nil
+}
+
+// RequirePrivateKeyJWTCertificates makes the token endpoint authenticate the client with
+// private_key_jwt like an authorization server that has certificates registered for the client
+// and finds the one of an assertion by its thumbprint, as Microsoft Entra ID does: next to what
+// RequirePrivateKeyJWT asks for, the assertion has to name one of the certificates in its
+// x5t#S256 header (RFC 7515, section 4.1.8) and to be signed with its key. A kid does not find a
+// certificate.
+func (t *TestTransmitter) RequirePrivateKeyJWTCertificates(clientCertificates ...*x509.Certificate) {
+	keys := make([]jose.JSONWebKey, 0, len(clientCertificates))
+	for _, certificate := range clientCertificates {
+		thumbprint := sha256.Sum256(certificate.Raw)
+		keys = append(keys, jose.JSONWebKey{Key: certificate.PublicKey, CertificateThumbprintSHA256: thumbprint[:]})
+	}
+	t.RequirePrivateKeyJWT(keys...)
 }
 
 // RequireClientAssertion makes the token endpoint authenticate the client by a JWT the platform
@@ -165,14 +182,27 @@ func (t *TestTransmitter) verifyClientAssertion(form url.Values, issuer, subject
 	}
 	var payload []byte
 	keyID := assertion.Signatures[0].Header.KeyID
+	named, _ := assertion.Signatures[0].Header.ExtraHeaders[jose.HeaderKey("x5t#S256")].(string)
+	certificateNamed, certificateRegistered := false, false
 	for _, key := range t.clientAuth.keys {
-		if keyID != "" && key.KeyID != "" && keyID != key.KeyID {
+		if len(key.CertificateThumbprintSHA256) > 0 {
+			// a certificate is found by its thumbprint alone, as Microsoft Entra ID does with
+			// the x5t#S256 header (RFC 7515, section 4.1.8)
+			certificateRegistered = true
+			if base64.RawURLEncoding.EncodeToString(key.CertificateThumbprintSHA256) != named {
+				continue
+			}
+			certificateNamed = true
+		} else if keyID != "" && key.KeyID != "" && keyID != key.KeyID {
 			continue
 		}
 		// an error: a key of another type than the algorithm of the assertion, or not this key
 		if payload, err = assertion.Verify(key.Key); err == nil {
 			break
 		}
+	}
+	if payload == nil && certificateRegistered && !certificateNamed {
+		return "The client assertion does not name a certificate of the client in its x5t#S256 header"
 	}
 	if payload == nil {
 		if once {

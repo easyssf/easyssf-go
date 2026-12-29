@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -52,8 +53,10 @@ type options struct {
 	revocations TokenRevocationStore
 	acks        PollAckStore
 	terminator  SessionTerminator
+	actions     []EventAction
 	assertions  ClientAssertionProvider
 	customizers []func(*Transmitter)
+	policies    []SETPolicy
 }
 
 // WithLogger logs with the given logger; discarded by default.
@@ -89,9 +92,29 @@ func WithTokenRevocationStore(store TokenRevocationStore) Option {
 func WithPollAckStore(store PollAckStore) Option { return func(o *options) { o.acks = store } }
 
 // WithSessionTerminator ends the server-side sessions of the application when a session event
-// arrives, see SessionTerminationHandler and easyssf.receiver.session-termination.
+// arrives, see SessionTerminationHandler and easyssf.receiver.session-termination. A terminator
+// that is an AuthenticationRequirer can take the login out of a session and keep it, for the
+// events of the action require-authentication.
 func WithSessionTerminator(terminator SessionTerminator) Option {
 	return func(o *options) { o.terminator = terminator }
+}
+
+// WithEventAction adds actions of the application that easyssf.receiver.event-actions maps event
+// types to by their names: what the receiver does on an event of a workload, a device or a
+// tenant as much as on one of a user. An action with the name of one of the receiver
+// (ActionLog, ActionTerminateSession, ...) takes its place; of two with the same name the first
+// counts.
+func WithEventAction(actions ...EventAction) Option {
+	return func(o *options) { o.actions = append(o.actions, actions...) }
+}
+
+// WithSETPolicy adds what the receiver demands of a SET beyond what makes it a valid SET of its
+// transmitter (the SsfSetPolicy beans in Java): each policy is asked about every SET that is
+// verified, of every transmitter, after the age limits of the configuration
+// (set-validation.max-age, event-max-age), and refuses one with Rejected. The verifier a
+// transmitter ends up with is held to them, also one a customizer puts in.
+func WithSETPolicy(policies ...SETPolicy) Option {
+	return func(o *options) { o.policies = append(o.policies, policies...) }
 }
 
 // WithClientAssertionProvider provides the JWT the receiver authenticates with at the token
@@ -175,21 +198,56 @@ func New(config Config, opts ...Option) (*Receiver, error) {
 		r.processor.AddHandler(NewTokenRevocationHandler(r.revocations,
 			nonEmpty(config.Revocation.SessionEventTypes, DefaultSessionEventTypes), config.Revocation.UserEventTypes, log))
 	}
-	if config.SessionTermination.Enabled && o.terminator != nil {
-		r.processor.AddHandler(NewSessionTerminationHandler(o.terminator,
-			nonEmpty(config.SessionTermination.SessionEventTypes, DefaultSessionEventTypes),
-			nonEmpty(config.SessionTermination.UserEventTypes, DefaultSessionTerminationUserEventTypes), log))
+	sessions, actions, err := eventActionHandlers(config, &o, log)
+	if err != nil {
+		return nil, err
+	}
+	if sessions != nil {
+		r.processor.AddHandler(sessions)
+	}
+	if actions != nil {
+		r.processor.AddHandler(actions)
 	}
 	r.processor.AddHandler(o.handlers...)
 
 	all := config.AllTransmitters()
 	for _, name := range config.TransmitterNames() {
-		transmitter, err := r.buildTransmitter(name, all[name], o)
+		transmitterConfig := all[name]
+		transmitter, err := r.buildTransmitter(name, transmitterConfig, o)
 		if err != nil {
 			return nil, fmt.Errorf("transmitter %s: %w", name, err)
 		}
 		for _, customize := range o.customizers {
 			customize(transmitter)
+		}
+		// after the customizers: whatever verifier the transmitter ends up with is held to the
+		// age the configuration says, then to the policies of the application
+		if transmitter.Verifier != nil {
+			var policies []SETPolicy
+			if maxAge, _ := transmitterConfig.SetValidation.maxAgePolicy(transmitterConfig.prefix(name), config.eventTypeNamed, o.clock); maxAge != nil {
+				policies = append(policies, maxAge)
+			}
+			transmitter.Verifier = ApplySETPolicies(transmitter.Verifier, append(policies, o.policies...)...)
+		}
+		// said now and not with the first SET or poll: the stores in a database keep an issuer
+		// of 255 characters, and the poller is known by the issuer. Only of a store that is
+		// used: one for acknowledgements is there without a poller as well, and there is none
+		// for processed SETs with de-duplication switched off
+		stores := []any{r.dedup}
+		if transmitter.Poller != nil {
+			stores = append(stores, r.acks)
+		}
+		for _, store := range stores {
+			if checker, ok := store.(StorableIssuerChecker); ok {
+				if err := checker.RequireStorableIssuer(transmitter.Issuer); err != nil {
+					// the default transmitter may be configured under transmitters.default
+					key := transmitterConfig.prefix(name)
+					if _, named := config.Transmitters[name]; named {
+						key = ConfigurationSection + ".transmitters." + name + "."
+					}
+					return nil, fmt.Errorf("%stransmitter-issuer: %w", key, err)
+				}
+			}
 		}
 		if _, seen := r.byIssuer[transmitter.Issuer]; seen {
 			return nil, fmt.Errorf("%s.transmitters: two transmitters have the issuer %s", ConfigurationSection, transmitter.Issuer)
@@ -431,6 +489,13 @@ func (r *Receiver) tokenProvider(prefix string, config TransmitterConfig, timeou
 		}
 		options.ClientAssertionAlgorithm = jose.SignatureAlgorithm(strings.TrimSpace(jwt.Algorithm))
 		options.ClientAssertionAudience = jwt.Audience
+		if strings.TrimSpace(jwt.Certificate) != "" {
+			certificate, err := LoadCertificate(jwt.Certificate)
+			if err != nil {
+				return nil, fmt.Errorf("%soauth2.private-key-jwt.certificate: The certificate could not be read: %w", prefix, err)
+			}
+			options.ClientAssertionCertificate = certificate
+		}
 		provider, err := NewPrivateKeyJWTTokenProvider(r.client, tokenURL, clientID, key, jwt.KeyID, options)
 		if err != nil {
 			return nil, fmt.Errorf("%soauth2.private-key-jwt: %w", prefix, err)
@@ -440,14 +505,95 @@ func (r *Receiver) tokenProvider(prefix string, config TransmitterConfig, timeou
 	return NewClientCredentialsTokenProvider(r.client, tokenURL, clientID, config.OAuth2.ClientSecret, options), nil
 }
 
+// eventActionHandlers are the handlers of easyssf.receiver.event-actions: the one that does to
+// the sessions what the session actions say, nil unless session termination is on and there is a
+// SessionTerminator, and the one that applies the other actions, those of the application and
+// log, nil if no event type is mapped to one. An action of the application with the name of one
+// of the receiver takes its place. An error for an event type that is mapped to an action nobody
+// has.
+func eventActionHandlers(config Config, o *options, log *slog.Logger) (*SessionTerminationHandler, *EventActionHandler, error) {
+	actions := map[string]EventAction{ActionLog: logAction{log: orDiscard(log)}}
+	custom := map[string]struct{}{}
+	for _, action := range o.actions {
+		if _, taken := custom[action.Name()]; !taken {
+			custom[action.Name()] = struct{}{}
+			actions[action.Name()] = action
+		}
+	}
+	options := SessionTerminationOptions{Log: log}
+	sessionActions := map[string]*[]string{ActionTerminateSession: &options.SessionEventTypes, ActionLogoutUser: &options.UserEventTypes,
+		ActionRequireAuthentication: &options.ReauthenticationEventTypes}
+	terminates := config.SessionTermination.Enabled && o.terminator != nil
+	resolved := config.ResolvedEventActions()
+	eventTypes := make([]string, 0, len(resolved))
+	for eventType := range resolved {
+		eventTypes = append(eventTypes, eventType)
+	}
+	sort.Strings(eventTypes)
+	mapped := map[string]EventAction{}
+	for _, eventType := range eventTypes {
+		name := resolved[eventType]
+		if action := actions[name]; action != nil {
+			mapped[eventType] = action
+		} else if into := sessionActions[name]; into != nil {
+			*into = append(*into, eventType)
+		} else {
+			known := make([]string, 0, 1+len(sessionActions)+len(actions))
+			known = append(known, ActionIgnore)
+			for action := range sessionActions {
+				known = append(known, action)
+			}
+			for action := range actions {
+				known = append(known, action)
+			}
+			sort.Strings(known)
+			return nil, nil, fmt.Errorf("easyssf.receiver.event-actions.%s: There is no action %q. Known are %s; "+
+				"an application adds one with WithEventAction", eventtypes.AliasOf(eventType), name, strings.Join(known, ", "))
+		}
+	}
+	if !terminates {
+		// not for the defaults, which every receiver has: for what the configuration says
+		// itself. An entry that says what a default says is not told from the default
+		defaults := map[string]string{eventtypes.CaepSessionRevoked: ActionTerminateSession, eventtypes.CaepCredentialChange: ActionLogoutUser}
+		for _, eventType := range eventTypes {
+			if name := resolved[eventType]; sessionActions[name] != nil && actions[name] == nil && defaults[eventType] != name {
+				orDiscard(log).Warn("easyssf.receiver.event-actions maps an event type to an action for the local sessions: there are none here, "+
+					"so the event does nothing. It needs easyssf.receiver.session-termination.enabled and a SessionTerminator "+
+					"(WithSessionTerminator); or map it to log, to an action of the application, or to ignore",
+					"event", eventtypes.AliasOf(eventType), "action", name)
+			}
+		}
+	}
+	var sessions *SessionTerminationHandler
+	if terminates {
+		sessions = NewSessionTerminationHandlerWith(o.terminator, options)
+	}
+	var handler *EventActionHandler
+	if len(mapped) > 0 {
+		handler = NewEventActionHandler(mapped)
+	}
+	return sessions, handler, nil
+}
+
+// logAction is the action log: the event and its subject are logged, nothing changes.
+type logAction struct{ log *slog.Logger }
+
+func (logAction) Name() string { return ActionLog }
+
+func (a logAction) Apply(_ context.Context, event ssf.Event, set *Context) error {
+	a.log.Info("event logged, nothing was changed", "event", ssf.EventAlias(event), "jti", set.EventToken().JTI(),
+		"transmitter", set.EventToken().Issuer(), "subject", set.SubjectFor(event.EventType()).Raw())
+	return nil
+}
+
 // desiredStream is the stream the receiver wants at the transmitter, from its configuration.
-func desiredStream(config TransmitterConfig) *ssf.StreamConfiguration {
+func desiredStream(config TransmitterConfig) *ssf.StreamRequest {
 	events := config.Stream.EventsRequested
 	if delivery, _ := config.Delivery(); delivery == ssf.Poll {
-		return ssf.PollStream(events, config.Stream.Description)
+		return ssf.PollRequest(events, config.Stream.Description)
 	}
 	endpoint, _ := url.Parse(config.Push.DeliveryEndpointURL) // validated
-	return ssf.PushStream(endpoint, strings.TrimSpace(config.Push.ExpectedAuthHeader), events, config.Stream.Description)
+	return ssf.PushRequest(endpoint, strings.TrimSpace(config.Push.ExpectedAuthHeader), events, config.Stream.Description)
 }
 
 func (r *Receiver) criticalSubjectMembers(issuer string) []string {

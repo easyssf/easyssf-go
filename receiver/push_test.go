@@ -91,6 +91,32 @@ func TestRejectsTransmitterThatDoesNotAuthenticate(t *testing.T) {
 	}
 }
 
+func TestRejectsSETWithAJTIThatHoldsNUL(t *testing.T) {
+	transmitter := ssftest.New()
+	r := &recorder{}
+	claims := transmitter.SetClaims("CaepSessionRevoked", alice(transmitter))
+	claims["jti"] = "order-\x00-1"
+	response := pushHandler(t, transmitter, r).Handle(ctx, secret, []byte(transmitter.SignSET(claims)))
+	if response.Status != 400 || errorCode(t, response) != "invalid_request" || r.count.Load() != 0 {
+		t.Fatalf("%+v", response)
+	}
+}
+
+func TestRejectsSETWithTextThatIsNotUnicode(t *testing.T) {
+	transmitter := ssftest.New()
+	r := &recorder{}
+	// an escaped surrogate without its pair (RFC 8259, section 8.2), as jti and in a claim the
+	// receiver does not read
+	for _, claim := range []string{"jti", "txn"} {
+		claims := transmitter.SetClaims("CaepSessionRevoked", alice(transmitter))
+		claims[claim] = "PLACEHOLDER"
+		response := pushHandler(t, transmitter, r).Handle(ctx, secret, []byte(transmitter.SignSETJSON(notUnicode(t, claims))))
+		if response.Status != 400 || errorCode(t, response) != "invalid_request" || r.count.Load() != 0 {
+			t.Fatalf("%s: %+v", claim, response)
+		}
+	}
+}
+
 func TestRejectsInvalidSETWithErrorDocument(t *testing.T) {
 	transmitter := ssftest.New()
 	r := &recorder{}

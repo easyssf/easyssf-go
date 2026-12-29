@@ -374,7 +374,8 @@ func (r *Run) execute(ctx context.Context) error {
 		return err
 	}
 	r.logf("Transmitter metadata: jwks_uri %v, configuration_endpoint %v", metadata.JWKSURI(), metadata.ConfigurationEndpoint())
-	desired := r.desiredStream("easyssf conformance run " + r.id)
+	description := "easyssf conformance run " + r.id
+	desired := r.desiredStream(description)
 	stream, err := r.streams.CreateStream(ctx, desired)
 	var mismatch *receiver.IssuerMismatchError
 	if errors.As(err, &mismatch) {
@@ -414,12 +415,12 @@ func (r *Run) execute(ctx context.Context) error {
 	}
 	r.logf("Read stream status: %s", status.Status)
 	if r.scenario == StreamManagement {
-		updated, err := r.streams.UpdateStream(ctx, stream.StreamID(), ssf.Claims{"description": desired.Description() + " (updated)"})
+		updated, err := r.streams.UpdateStream(ctx, stream.StreamID(), ssf.NewStreamRequestBuilder().Description(description+" (updated)").MustBuild())
 		if err != nil {
 			return err
 		}
 		r.logf("Updated stream: description '%s'", updated.Description())
-		replaced, err := r.streams.ReplaceStream(ctx, stream.StreamID(), r.desiredStream(desired.Description()+" (replaced)"))
+		replaced, err := r.streams.ReplaceStream(ctx, stream.StreamID(), r.desiredStream(description+" (replaced)"))
 		if err != nil {
 			return err
 		}
@@ -513,12 +514,12 @@ func (r *Run) verifyStream(ctx context.Context) error {
 	return nil
 }
 
-func (r *Run) desiredStream(description string) *ssf.StreamConfiguration {
+func (r *Run) desiredStream(description string) *ssf.StreamRequest {
 	if r.delivery == ssf.Poll {
-		return ssf.PollStream(r.settings.EventsRequested, description)
+		return ssf.PollRequest(r.settings.EventsRequested, description)
 	}
 	pushURL, _ := url.Parse(r.settings.PushURL)
-	return ssf.PushStream(pushURL, r.pushHeader, r.settings.EventsRequested, description)
+	return ssf.PushRequest(pushURL, r.pushHeader, r.settings.EventsRequested, description)
 }
 
 func (r *Run) deleteStream(ctx context.Context) {

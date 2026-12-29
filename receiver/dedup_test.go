@@ -57,6 +57,31 @@ func TestClaimInProgressProcessedForget(t *testing.T) {
 	}
 }
 
+func TestSetsOfTwoIssuersWhoseIssuerAndJTIJoinToTheSameTextAreDifferentSets(t *testing.T) {
+	store := receiver.NewInMemoryJTIDedupStore(10, 0, nil)
+	set := func(issuer, jti string) *ssf.EventToken {
+		return ssf.EventTokenFromClaims(ssf.Claims{"jti": jti, "iss": issuer, "iat": float64(1), "events": ssf.Claims{"e": ssf.Claims{}}})
+	}
+	first := set("https://idp.example", "tenant::jti-1")
+	second := set("https://idp.example::tenant", "jti-1")
+	if first.IdempotencyKey() != second.IdempotencyKey() {
+		t.Fatal("the two join to the same key, which is what the test is about")
+	}
+	claim, err := store.Claim(ctx, first)
+	if state(t, claim, err) != receiver.Granted {
+		t.Fatal("first")
+	}
+	if err := store.Processed(ctx, first, claim); err != nil {
+		t.Fatal(err)
+	}
+	if claimState(t, store, second) != receiver.Granted {
+		t.Fatal("the SET of the other issuer is not a duplicate")
+	}
+	if claimState(t, store, first) != receiver.Processed {
+		t.Fatal("the first stays processed")
+	}
+}
+
 func TestAbandonedClaimIsTakenOverAfterTheLease(t *testing.T) {
 	clock := newTestClock()
 	store := receiver.NewInMemoryJTIDedupStore(10, 60*time.Second, clock.Now)

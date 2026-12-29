@@ -8,6 +8,9 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/sha512"
+	"encoding/base64"
+	"encoding/json"
 	"github.com/easyssf/easyssf-go/ssf/signing"
 	"log/slog"
 	"net/url"
@@ -447,6 +450,32 @@ func TestAcceptsRSAAndTheLargerCurvesByDefault(t *testing.T) {
 	}
 }
 
+func TestRejectsECDSASignatureMadeWithAKeyOfAnotherCurveThanTheOneOfTheAlgorithm(t *testing.T) {
+	transmitter := ssftest.New()
+	p384 := ecKey(t, elliptic.P384())
+	transmitter.PublishJWKs(jose.JSONWebKey{Key: &p384.PublicKey, KeyID: "ec", Use: "sig"})
+	claims := transmitter.SetClaims("CaepSessionRevoked", alice(transmitter))
+	// RFC 7518, section 3.4: ES512 is ECDSA with the curve P-521. go-jose does not sign such a
+	// SET, so it is signed by hand
+	payload, _ := json.Marshal(claims)
+	input := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"ES512","typ":"secevent+jwt","kid":"ec"}`)) + "." +
+		base64.RawURLEncoding.EncodeToString(payload)
+	digest := sha512.Sum512([]byte(input))
+	r, sValue, err := ecdsa.Sign(rand.Reader, p384, digest[:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	signature := append(r.FillBytes(make([]byte, 48)), sValue.FillBytes(make([]byte, 48))...)
+	labelledES512 := input + "." + base64.RawURLEncoding.EncodeToString(signature)
+	// a key of the curve P-384 is one for ES384 only: there is no key for this SET
+	if _, err := verifier(t, transmitter).Verify(ctx, labelledES512); code(t, err) != receiver.InvalidKey {
+		t.Fatalf("a key of the curve P-384 verifies for ES384 only: %v", err)
+	}
+	if _, err := verifier(t, transmitter).Verify(ctx, signEC(t, p384, jose.ES384, claims)); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestRejectsSETWithAJTITheStoresCannotKeep(t *testing.T) {
 	transmitter := ssftest.New()
 	claims := transmitter.SetClaims("CaepSessionRevoked", alice(transmitter))
@@ -458,6 +487,76 @@ func TestRejectsSETWithAJTITheStoresCannotKeep(t *testing.T) {
 	_, err := verifier(t, transmitter).Verify(ctx, transmitter.SignSET(claims))
 	if code(t, err) != receiver.InvalidRequest || !strings.Contains(err.Error(), "255") {
 		t.Fatal(err)
+	}
+}
+
+// notUnicode is the claims as JSON text in which the placeholder is an escaped surrogate without
+// its pair, which no JSON writer produces (RFC 8259, section 8.2).
+func notUnicode(t *testing.T, claims ssf.Claims) string {
+	t.Helper()
+	text, err := json.Marshal(claims)
+	if err != nil || !strings.Contains(string(text), "PLACEHOLDER") {
+		t.Fatalf("no placeholder in %s: %v", text, err)
+	}
+	return strings.ReplaceAll(string(text), "PLACEHOLDER", `\uD800`)
+}
+
+func TestRejectsTextThatIsNotUnicodeWhereverItIs(t *testing.T) {
+	transmitter := ssftest.New()
+	v := verifier(t, transmitter)
+	sets := map[string]ssf.Claims{}
+	jti := transmitter.SetClaims("CaepSessionRevoked", alice(transmitter))
+	jti["jti"] = "PLACEHOLDER"
+	sets["the jti"] = jti
+	// in a claim the verifier does not read
+	txn := transmitter.SetClaims("CaepSessionRevoked", alice(transmitter))
+	txn["txn"] = "txn-PLACEHOLDER"
+	sets["a claim the verifier does not read"] = txn
+	// inside an event, as a value and as the name of a member
+	sets["a value of an event"] = transmitter.SetClaimsWithPayload("CaepSessionRevoked", alice(transmitter),
+		ssf.Claims{"reason_admin": ssf.Claims{"en": []any{"PLACEHOLDER"}}})
+	sets["the name of a member of an event"] = transmitter.SetClaimsWithPayload("CaepSessionRevoked", alice(transmitter), ssf.Claims{"PLACEHOLDER": 1})
+	for where, claims := range sets {
+		_, err := v.Verify(ctx, transmitter.SignSETJSON(notUnicode(t, claims)))
+		if err == nil || code(t, err) != receiver.InvalidRequest || !strings.Contains(err.Error(), "Unicode") {
+			t.Fatalf("%s: %v", where, err)
+		}
+	}
+}
+
+func TestRejectsJTIThatHoldsNUL(t *testing.T) {
+	transmitter := ssftest.New()
+	// Unicode and valid in JSON as \u0000, but PostgreSQL keeps it in no text column
+	claims := transmitter.SetClaims("CaepSessionRevoked", alice(transmitter))
+	claims["jti"] = "order-\x00-1"
+	_, err := verifier(t, transmitter).Verify(ctx, transmitter.SignSET(claims))
+	if err == nil || code(t, err) != receiver.InvalidRequest || !strings.Contains(err.Error(), "U+0000") {
+		t.Fatal(err)
+	}
+}
+
+func TestRejectsSETWithAnEventThatHasNoType(t *testing.T) {
+	transmitter := ssftest.New()
+	// RFC 8417, section 2.2: the name of a member of events is a URI. An empty one next to a
+	// real event must not get as far as the handlers
+	for _, name := range []string{"", "  "} {
+		claims := transmitter.SetClaims("CaepSessionRevoked", alice(transmitter))
+		ssf.ObjectMember(claims, "events")[name] = ssf.Claims{}
+		_, err := verifier(t, transmitter).Verify(ctx, transmitter.SignSET(claims))
+		if err == nil || code(t, err) != receiver.InvalidRequest || !strings.Contains(err.Error(), "event type") {
+			t.Fatalf("%q: %v", name, err)
+		}
+	}
+}
+
+func TestAcceptsEscapedSurrogatesThatAreAPair(t *testing.T) {
+	transmitter := ssftest.New()
+	claims := transmitter.SetClaims("CaepSessionRevoked", alice(transmitter))
+	claims["txn"] = "PLACEHOLDER"
+	text, _ := json.Marshal(claims)
+	token, err := verifier(t, transmitter).Verify(ctx, transmitter.SignSETJSON(strings.ReplaceAll(string(text), "PLACEHOLDER", `\uD83D\uDE00`)))
+	if err != nil || token.Txn() != "\U0001F600" {
+		t.Fatalf("%v %v", token, err)
 	}
 }
 

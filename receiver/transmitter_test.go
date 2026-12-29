@@ -10,6 +10,7 @@ import (
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/rsa"
+	"crypto/sha256"
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
@@ -199,7 +200,7 @@ func TestPollerFetchesAsSoonAsTheStreamIsRegistered(t *testing.T) {
 	tokens := receiver.FixedToken(ssftest.AccessToken)
 	client := receiver.NewStreamClient(resolver, test.Client, tokens)
 	stream := receiver.NewReceiverStream()
-	registrar := receiver.NewStreamRegistrarForManagedStream(client, stream, ssf.PollStream([]string{"CaepSessionRevoked"}, ""))
+	registrar := receiver.NewStreamRegistrarForManagedStream(client, stream, ssf.PollRequest([]string{"CaepSessionRevoked"}, ""))
 	options := receiver.DefaultPollerOptions()
 	options.Interval, options.EndpointRetry = time.Minute, time.Minute
 	poller := receiver.NewPoller(test.Client, tokens, stream.PollEndpointURL, processor(t, test), options)
@@ -379,7 +380,7 @@ func TestStreamManagementCallsRefuseRedirectToHTTP(t *testing.T) {
 	// the configuration endpoint of the metadata redirects to http
 	configurationEndpoint := "https://transmitter.example/redirect/streams?to=" + url.QueryEscape("http://transmitter.example/realms/test/ssf/streams")
 	metadata, _ := json.Marshal(map[string]any{"issuer": transmitter.Issuer(), "jwks_uri": transmitter.JWKSURL(),
-		"spec_version": ssf.SpecVersion1_0, "delivery_methods_supported": []string{ssf.PushURI}, "configuration_endpoint": configurationEndpoint})
+		"spec_version": string(ssf.Version1_0), "delivery_methods_supported": []string{ssf.PushURI}, "configuration_endpoint": configurationEndpoint})
 	transmitter.PublishDocument("/.well-known/ssf-configuration/realms/test", string(metadata))
 	resolver, _ := receiver.NewMetadataResolver(transmitter.Issuer(), nil, client, receiver.URIPolicy{}, nil)
 	streams := receiver.NewStreamClient(resolver, client, receiver.FixedToken(ssftest.AccessToken))
@@ -581,6 +582,11 @@ func TestPrivateKeyJWTSendsANewSignedAssertionWithEveryTokenRequest(t *testing.T
 		claims["aud"] != test.TokenURL() || claims["jti"] == "" || expiresAt-issuedAt != 60 {
 		t.Fatalf("%+v %v", header, claims)
 	}
+	// optional in RFC 7523, listed by Microsoft Entra ID: the typ header and nbf
+	notBefore, _ := ssf.Int64(claims["nbf"])
+	if header.ExtraHeaders[jose.HeaderType] != "JWT" || header.ExtraHeaders["x5t#S256"] != nil || notBefore != issuedAt {
+		t.Fatalf("%+v %v", header, claims)
+	}
 	if requests.last().Get("client_id") != ssftest.ClientID || requests.last().Has("client_secret") || requests.basics[0] != "" {
 		t.Fatalf("%v", requests.last())
 	}
@@ -591,6 +597,75 @@ func TestPrivateKeyJWTSendsANewSignedAssertionWithEveryTokenRequest(t *testing.T
 	}
 	if _, again := assertionOf(t, requests.last()); again["jti"] == claims["jti"] {
 		t.Fatal("a new jti")
+	}
+}
+
+func TestCertificateOfTheClientAssertionHasToBeTheOneOfTheKey(t *testing.T) {
+	test := ssftest.New()
+	identity, other := ssftest.NewTLSIdentity("receiver"), ssftest.NewTLSIdentity("other")
+	options := receiver.DefaultClientCredentialsOptions()
+	options.ClientAssertionCertificate = other.Certificate
+	_, err := receiver.NewPrivateKeyJWTTokenProvider(test.Client, tokenURLOf(test), ssftest.ClientID, identity.Key, "", options)
+	if err == nil || !strings.Contains(err.Error(), "CN=other") || !strings.Contains(err.Error(), "not the one of the private key") {
+		t.Fatal(err)
+	}
+	// a certificate for a key of another type
+	options.ClientAssertionCertificate = identity.Certificate
+	_, err = receiver.NewPrivateKeyJWTTokenProvider(test.Client, tokenURLOf(test), ssftest.ClientID, ssftest.SharedKey().Key, "", options)
+	if err == nil || !strings.Contains(err.Error(), "not the one of the private key") {
+		t.Fatal(err)
+	}
+}
+
+func TestPrivateKeyJWTNamesTheCertificateOfItsKeyByItsThumbprint(t *testing.T) {
+	test := ssftest.New()
+	identity := ssftest.NewTLSIdentity("receiver")
+	test.RequirePrivateKeyJWTCertificates(identity.Certificate)
+	requests := &tokenRequests{}
+	options := receiver.DefaultClientCredentialsOptions()
+	options.ClientAssertionCertificate = identity.Certificate
+	provider, err := receiver.NewPrivateKeyJWTTokenProvider(requests.client(test), tokenURLOf(test), ssftest.ClientID, identity.Key, "key-1", options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if token, err := provider.AccessToken(ctx); err != nil || token != ssftest.AccessToken {
+		t.Fatalf("%v %v", err, test.ClientAuthenticationFailures())
+	}
+	header, _ := assertionOf(t, requests.last())
+	// RFC 7515, section 4.1.8: the SHA-256 digest of the DER encoding, base64url
+	digest := sha256.Sum256(identity.Certificate.Raw)
+	if header.ExtraHeaders["x5t#S256"] != base64.RawURLEncoding.EncodeToString(digest[:]) || header.ExtraHeaders[jose.HeaderType] != "JWT" ||
+		header.KeyID != "key-1" || header.Algorithm != "ES256" {
+		t.Fatalf("%+v", header)
+	}
+}
+
+func TestAssertionThatDoesNotNameTheCertificateOfTheClientIsRefused(t *testing.T) {
+	test := ssftest.New()
+	identity, stranger := ssftest.NewTLSIdentity("receiver"), ssftest.NewTLSIdentity("stranger")
+	test.RequirePrivateKeyJWTCertificates(identity.Certificate)
+	// signed with the right key, but only a kid tells which
+	withKeyID, err := receiver.NewPrivateKeyJWTTokenProvider(test.Client, tokenURLOf(test), ssftest.ClientID, identity.Key, "receiver", receiver.DefaultClientCredentialsOptions())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := withKeyID.AccessToken(ctx); !receiver.IsTransmitterUnavailable(err) {
+		t.Fatal(err)
+	}
+	// a certificate the client has not registered, with its key
+	options := receiver.DefaultClientCredentialsOptions()
+	options.ClientAssertionCertificate = stranger.Certificate
+	unknown, err := receiver.NewPrivateKeyJWTTokenProvider(test.Client, tokenURLOf(test), ssftest.ClientID, stranger.Key, "", options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := unknown.AccessToken(ctx); !receiver.IsTransmitterUnavailable(err) {
+		t.Fatal(err)
+	}
+	failures := test.ClientAuthenticationFailures()
+	expected := "The client assertion does not name a certificate of the client in its x5t#S256 header"
+	if len(failures) != 2 || failures[0] != expected || failures[1] != expected {
+		t.Fatalf("%v", failures)
 	}
 }
 
@@ -845,6 +920,37 @@ func TestReceiverWithAnRSAKeyRegistersItsStreamAndPolls(t *testing.T) {
 	config.OAuth2.PrivateKeyJWT.KeyID = "receiver-key"
 	config.OAuth2.PrivateKeyJWT.Algorithm = "PS256"
 	registersItsStreamAndPolls(t, test, config, receiver.WithHTTPClient(test.Client))
+}
+
+func TestReceiverThatNamesItsCertificateRegistersItsStreamAndPolls(t *testing.T) {
+	test := ssftest.New()
+	identity, stranger := ssftest.NewTLSIdentity("receiver"), ssftest.NewTLSIdentity("stranger")
+	test.RequirePrivateKeyJWTCertificates(stranger.Certificate, identity.Certificate)
+	der, err := x509.MarshalPKCS8PrivateKey(identity.Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	config := receiverThatPolls(test)
+	config.OAuth2.ClientAuthenticationMethod = "private-key-jwt"
+	config.OAuth2.PrivateKeyJWT.PrivateKey = string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der}))
+	// the location of the certificate
+	file := filepath.Join(t.TempDir(), "receiver.crt")
+	_ = os.WriteFile(file, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: identity.Certificate.Raw}), 0o600)
+	config.OAuth2.PrivateKeyJWT.Certificate = file
+	registersItsStreamAndPolls(t, test, config, receiver.WithHTTPClient(test.Client))
+	if failures := test.ClientAuthenticationFailures(); len(failures) != 0 {
+		t.Fatalf("%v", failures)
+	}
+
+	// a certificate that cannot be read, or is not the one of the key, fails the start
+	config.OAuth2.PrivateKeyJWT.Certificate = "-----BEGIN CERTIFICATE-----\nnot one\n-----END CERTIFICATE-----"
+	if _, err := receiver.New(config, receiver.WithHTTPClient(test.Client)); err == nil || !strings.Contains(err.Error(), "oauth2.private-key-jwt.certificate") {
+		t.Fatal(err)
+	}
+	config.OAuth2.PrivateKeyJWT.Certificate = string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: stranger.Certificate.Raw}))
+	if _, err := receiver.New(config, receiver.WithHTTPClient(test.Client)); err == nil || !strings.Contains(err.Error(), "not the one of the private key") {
+		t.Fatal(err)
+	}
 }
 
 func TestReceiverWithAnECKeyRegistersItsStreamAndPolls(t *testing.T) {

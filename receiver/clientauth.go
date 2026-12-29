@@ -5,7 +5,9 @@ import (
 	"crypto"
 	"crypto/ecdsa"
 	"crypto/rsa"
+	"crypto/sha256"
 	"crypto/x509"
+	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
 	"errors"
@@ -130,8 +132,11 @@ func NewClientAssertionTokenProvider(client *http.Client, tokenURL *url.URL, cli
 // signs with its private key, the method private_key_jwt (OpenID Connect Core 1.0, section 9;
 // RFC 7523, sections 2.2 and 3). The authorization server verifies the JWT with the public key
 // registered for the client, as a certificate or in its JWK Set. Every token request carries a
-// new assertion that is valid for a minute, with the client id as iss and sub, a jti of its own
-// and the token endpoint as aud, unless options.ClientAssertionAudience names another audience.
+// new assertion that is valid for a minute from now (iat, nbf, exp), with the client id as iss
+// and sub, a jti of its own and the token endpoint as aud, unless
+// options.ClientAssertionAudience names another audience. For an authorization server that finds
+// the key by its certificate, Microsoft Entra ID for instance, see
+// options.ClientAssertionCertificate.
 //
 // privateKey is the *rsa.PrivateKey or *ecdsa.PrivateKey to sign with. The algorithm is RS256
 // for an RSA key and ES256, ES384 or ES512 by the curve of an EC key, unless
@@ -162,6 +167,16 @@ func NewPrivateKeyJWTTokenProvider(client *http.Client, tokenURL *url.URL, clien
 	signerOptions := (&jose.SignerOptions{}).WithType("JWT")
 	if keyID = strings.TrimSpace(keyID); keyID != "" {
 		signerOptions = signerOptions.WithHeader(jose.HeaderKey("kid"), keyID)
+	}
+	if certificate := options.ClientAssertionCertificate; certificate != nil {
+		signer, isSigner := privateKey.(crypto.Signer)
+		certified, hasEqual := certificate.PublicKey.(interface{ Equal(crypto.PublicKey) bool })
+		if !isSigner || !hasEqual || !certified.Equal(signer.Public()) {
+			return nil, fmt.Errorf("the certificate %s is not the one of the private key of the client", certificate.Subject)
+		}
+		// RFC 7515, section 4.1.8: the SHA-256 digest of the DER encoding, base64url
+		thumbprint := sha256.Sum256(certificate.Raw)
+		signerOptions = signerOptions.WithHeader(jose.HeaderKey("x5t#S256"), base64.RawURLEncoding.EncodeToString(thumbprint[:]))
 	}
 	signer, err := jose.NewSigner(jose.SigningKey{Algorithm: algorithm, Key: privateKey}, signerOptions)
 	if err != nil {
@@ -199,7 +214,9 @@ func defaultAssertionAlgorithm(privateKey crypto.PrivateKey) (jose.SignatureAlgo
 }
 
 // signedClientAssertion is the JWT the client authenticates with: RFC 7523, section 3 for the
-// claims, a new jti each time, as the authorization server may refuse a second use.
+// claims, a new jti each time, as the authorization server may refuse a second use. The typ
+// header and nbf are optional there; Microsoft Entra ID lists both for its certificate
+// credentials.
 func (p *ClientCredentialsTokenProvider) signedClientAssertion() (string, error) {
 	now := p.options.Clock()
 	audience := strings.TrimSpace(p.options.ClientAssertionAudience)
@@ -208,7 +225,7 @@ func (p *ClientCredentialsTokenProvider) signedClientAssertion() (string, error)
 	}
 	payload, _ := json.Marshal(map[string]any{
 		"iss": p.clientID, "sub": p.clientID, "aud": audience, "jti": ssf.NewJTI(),
-		"iat": now.Unix(), "exp": now.Add(clientAssertionLifetime).Unix(),
+		"iat": now.Unix(), "nbf": now.Unix(), "exp": now.Add(clientAssertionLifetime).Unix(),
 	})
 	jws, err := p.assertionSigner.Sign(payload)
 	if err != nil {
@@ -287,4 +304,31 @@ func LoadPrivateKey(value string) (crypto.PrivateKey, error) {
 		return nil, err
 	}
 	return ParsePrivateKeyPEM(content)
+}
+
+// ParseCertificatePEM reads the first X.509 certificate of a PEM document (CERTIFICATE).
+func ParseCertificatePEM(content []byte) (*x509.Certificate, error) {
+	for rest := content; ; {
+		var block *pem.Block
+		if block, rest = pem.Decode(rest); block == nil {
+			return nil, errors.New("it holds no certificate in PEM format")
+		}
+		if block.Type == "CERTIFICATE" {
+			return x509.ParseCertificate(block.Bytes)
+		}
+	}
+}
+
+// LoadCertificate reads the certificate of easyssf.receiver.oauth2.private-key-jwt.certificate:
+// the PEM content itself, or its location, a path with or without the file: prefix.
+func LoadCertificate(value string) (*x509.Certificate, error) {
+	if strings.Contains(value, "-----BEGIN ") {
+		return ParseCertificatePEM([]byte(value))
+	}
+	path := strings.TrimPrefix(strings.TrimSpace(value), "file:")
+	content, err := os.ReadFile(path) //nolint:gosec // the location of the certificate is configuration, not input
+	if err != nil {
+		return nil, err
+	}
+	return ParseCertificatePEM(content)
 }

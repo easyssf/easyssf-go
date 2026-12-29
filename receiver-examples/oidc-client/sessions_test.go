@@ -48,6 +48,29 @@ func TestSessionRevokedEventEndsTheLocalSession(t *testing.T) {
 	}
 }
 
+func TestEventThatAsksForANewLoginKeepsTheSessionAndTakesTheLoginOut(t *testing.T) {
+	transmitter := ssftest.New()
+	sessions := NewSessions()
+	alice := loggedIn(t, sessions, "alice", "s1")
+	bob := loggedIn(t, sessions, "bob", "s2")
+	config := receiver.DefaultConfig()
+	config.TransmitterIssuer = transmitter.Issuer()
+	config.ExpectedAudience = ssftest.Audience
+	config.SubjectIssuers = []string{idp}
+	config.EventActions = map[string]string{"CaepCredentialChange": receiver.ActionRequireAuthentication}
+	rcv, err := receiver.New(config, receiver.WithHTTPClient(transmitter.Client), receiver.WithSessionTerminator(sessions))
+	if err != nil {
+		t.Fatal(err)
+	}
+	set := []byte(transmitter.Set("CaepCredentialChange", ssf.IssSub(idp, "alice")))
+	if rcv.PushHandler().Handle(context.Background(), "", set).Status != 202 {
+		t.Fatal("accepted")
+	}
+	if len(sessions.sessions) != 2 || alice.User != nil || bob.User == nil {
+		t.Fatal("both sessions stay, alice has to log in again")
+	}
+}
+
 func TestRevocationCheckEndsASessionRevokedAfterTheLogin(t *testing.T) {
 	sessions := NewSessions()
 	session := loggedIn(t, sessions, "alice", "s1")

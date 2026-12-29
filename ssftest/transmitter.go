@@ -28,6 +28,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -35,6 +36,7 @@ import (
 
 	"github.com/go-jose/go-jose/v4"
 
+	"github.com/easyssf/easyssf-go/internal/wtf8"
 	"github.com/easyssf/easyssf-go/ssf"
 	"github.com/easyssf/easyssf-go/ssf/eventtypes"
 	"github.com/easyssf/easyssf-go/ssf/signing"
@@ -313,7 +315,25 @@ func (t *TestTransmitter) QueuedSetCount() int {
 
 // QueueSet makes the SET available at the poll endpoint, under its jti.
 func (t *TestTransmitter) QueueSet(set string) {
-	t.QueueSetWithJTI(ssf.StringMember(ClaimsOf(set), "jti"), set)
+	t.QueueSetWithJTI(JTIOf(set), set)
+}
+
+// JTIOf is the jti of a JWS in compact serialization as it stands in the payload, without any
+// verification: one with an escaped surrogate that has no pair (RFC 8259, section 8.2) is kept
+// as it was written, where ClaimsOf reads U+FFFD for the surrogate. Such a jti is not valid
+// UTF-8; QueueSetWithJTI, AcknowledgedSets and ReportedErrors have it the same way, so that it
+// can be compared. "" if there is none.
+func JTIOf(jws string) string {
+	parts := strings.Split(jws, ".")
+	if len(parts) != 3 {
+		panic("not a JWS in compact serialization")
+	}
+	payload, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		panic(err)
+	}
+	jti, _ := wtf8.StringMember(payload, "jti")
+	return jti
 }
 
 // QueueSetWithJTI makes the SET available at the poll endpoint under the given jti.
@@ -408,7 +428,7 @@ func (t *TestTransmitter) PublishMetadata(location MetadataLocation) {
 	metadata, _ := json.Marshal(map[string]any{
 		"issuer":                     t.issuer,
 		"jwks_uri":                   t.JWKSURL(),
-		"spec_version":               ssf.SpecVersion1_0,
+		"spec_version":               string(ssf.Version1_0),
 		"delivery_methods_supported": []string{ssf.PushURI, ssf.PollURI},
 		"configuration_endpoint":     t.issuer + "/ssf/streams",
 		"status_endpoint":            t.issuer + "/ssf/status",
@@ -536,6 +556,25 @@ func SignWith(key *SigningKey, algorithm jose.SignatureAlgorithm, typ string, cl
 	return compact
 }
 
+// SignSETJSON signs the claims of a SET given as JSON text, as they are: for a SET no JSON writer
+// produces, with an escaped surrogate that has no pair for instance (RFC 8259, section 8.2).
+func (t *TestTransmitter) SignSETJSON(claimsJSON string) string {
+	options := (&jose.SignerOptions{}).WithHeader(jose.HeaderKey("kid"), t.key.KeyID).WithType(jose.ContentType(SecEventJWTType))
+	signer, err := jose.NewSigner(jose.SigningKey{Algorithm: jose.RS256, Key: t.key.Key}, options)
+	if err != nil {
+		panic(err)
+	}
+	jws, err := signer.Sign([]byte(claimsJSON))
+	if err != nil {
+		panic(err)
+	}
+	compact, err := jws.CompactSerialize()
+	if err != nil {
+		panic(err)
+	}
+	return compact
+}
+
 // Signer is the transmitter's key as a signing.Signer, RS256, for SETs built with ssf.NewSET.
 func (t *TestTransmitter) Signer() *signing.Signer {
 	signer, err := signing.NewSigner(t.key.Key, jose.RS256, t.key.KeyID)
@@ -637,7 +676,9 @@ func (t *TestTransmitter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		t.mu.Unlock()
 		respond(w, http.StatusNoContent, "")
 	case strings.TrimPrefix(pollPath, "/"):
-		respondJSON(w, http.StatusOK, t.poll(r.Context(), request))
+		// a jti with a surrogate that has no pair is read as it was sent and returned as it was
+		// queued
+		respond(w, http.StatusOK, t.poll(r.Context(), request, body))
 	case "ssf/subjects:add":
 		t.mu.Lock()
 		t.addedSubjects = append(t.addedSubjects, ssf.ObjectMember(request, "subject"))
@@ -724,25 +765,25 @@ func (t *TestTransmitter) handleStreams(w http.ResponseWriter, method, streamID 
 	}
 }
 
-func (t *TestTransmitter) poll(ctx context.Context, request ssf.Claims) ssf.Claims {
+func (t *TestTransmitter) poll(ctx context.Context, request ssf.Claims, body []byte) string {
 	t.polls.Add(1)
 	maxEvents := 10
 	if n, ok := ssf.Int64(request["maxEvents"]); ok {
 		maxEvents = int(n)
 	}
 	returnImmediately, _ := request["returnImmediately"].(bool)
+	acks, reports := acknowledgementsOf(body)
 	t.mu.Lock()
 	t.lastPollRequest = copyClaims(request)
 	hold := t.longPollHold
-	for _, jti := range ssf.Strings(request["ack"]) {
+	for _, jti := range acks {
 		if t.removeQueuedLocked(jti) {
 			t.acknowledged = append(t.acknowledged, jti)
 		}
 	}
-	for jti, report := range ssf.ObjectMember(request, "setErrs") {
-		t.removeQueuedLocked(jti)
-		t.reportedErrors = append(t.reportedErrors, ReportedError{JTI: jti, Code: ssf.StringMember(ssf.Object(report), "err"),
-			Description: ssf.StringMember(ssf.Object(report), "description")})
+	for _, report := range reports {
+		t.removeQueuedLocked(report.JTI)
+		t.reportedErrors = append(t.reportedErrors, report)
 	}
 	t.mu.Unlock()
 	// a long poll (returnImmediately false or absent, RFC 8936 section 2.5) is held until a SET
@@ -768,14 +809,51 @@ func (t *TestTransmitter) poll(ctx context.Context, request ssf.Claims) ssf.Clai
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	sets := ssf.Claims{}
+	response := []byte(`{"sets":{`)
+	returned := 0
 	for i, queued := range t.queued {
 		if i >= maxEvents {
 			break
 		}
-		sets[queued.jti] = queued.set
+		if i > 0 {
+			response = append(response, ',')
+		}
+		response = wtf8.AppendQuote(response, queued.jti)
+		response = append(response, ':')
+		response = wtf8.AppendQuote(response, queued.set)
+		returned++
 	}
-	return ssf.Claims{"sets": sets, "moreAvailable": len(t.queued) > len(sets)}
+	response = append(response, `},"moreAvailable":`...)
+	response = strconv.AppendBool(response, len(t.queued) > returned)
+	return string(append(response, '}'))
+}
+
+// acknowledgementsOf reads ack and setErrs of a poll request (RFC 8936, section 2.2) with every
+// jti as it was sent.
+func acknowledgementsOf(body []byte) (acks []string, reports []ReportedError) {
+	members, _ := wtf8.ObjectMembers(body)
+	for _, member := range members {
+		switch member.Name {
+		case "ack":
+			var literals []json.RawMessage
+			if json.Unmarshal(member.Value, &literals) != nil {
+				continue
+			}
+			for _, literal := range literals {
+				if jti, ok := wtf8.Unquote(literal); ok {
+					acks = append(acks, jti)
+				}
+			}
+		case "setErrs":
+			errs, _ := wtf8.ObjectMembers(member.Value)
+			for _, report := range errs {
+				details, _ := ssf.ParseClaims(report.Value)
+				reports = append(reports, ReportedError{JTI: report.Name, Code: ssf.StringMember(details, "err"),
+					Description: ssf.StringMember(details, "description")})
+			}
+		}
+	}
+	return acks, reports
 }
 
 func (t *TestTransmitter) removeQueuedLocked(jti string) bool {

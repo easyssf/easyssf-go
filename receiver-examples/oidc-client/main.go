@@ -69,10 +69,16 @@ func run() error {
 	config.Push.ExpectedAuthHeader = "Bearer example-oidc-client-push-secret"
 	config.OAuth2 = receiver.OAuth2Config{TokenURI: issuer + "/protocol/openid-connect/token", ClientID: "example-oidc-client",
 		ClientSecret: clientSecret, Scopes: []string{"ssf.read", "ssf.manage"}}
-	// which events end local sessions (these are the defaults); the TTL of the revocations has
-	// to cover the lifetime of the local sessions
-	config.SessionTermination.SessionEventTypes = []string{"CaepSessionRevoked"}
-	config.SessionTermination.UserEventTypes = []string{"CaepCredentialChange"}
+	// what an event does to the local sessions (these are the defaults; require-authentication
+	// would keep the session and take the login out of it, log only logs). Keycloak only
+	// delivers the events the stream requested. The TTL of the revocations has to cover the
+	// lifetime of the local sessions
+	config.EventActions = map[string]string{
+		// ends the session the event names, or all sessions of the user if it names none
+		"CaepSessionRevoked": receiver.ActionTerminateSession,
+		// ends all sessions of the user
+		"CaepCredentialChange": receiver.ActionLogoutUser,
+	}
 	config.Revocation.UserEventTypes = []string{"CaepCredentialChange"}
 	config.Revocation.TTL = receiver.D(14 * 24 * time.Hour)
 

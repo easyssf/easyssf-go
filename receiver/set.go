@@ -14,11 +14,12 @@ import (
 
 	"github.com/go-jose/go-jose/v4"
 
+	"github.com/easyssf/easyssf-go/internal/wtf8"
 	"github.com/easyssf/easyssf-go/ssf"
 )
 
 // SecEventJWTType is the media type a SET must be explicitly typed with (RFC 8417, section 2.3).
-const SecEventJWTType = "secevent+jwt"
+const SecEventJWTType = ssf.SETJWTType
 
 // Verifier verifies an encoded Security Event Token (RFC 8417): its signature and claims, in JWS
 // compact serialization. It returns a RejectedError for an invalid SET and a
@@ -106,6 +107,10 @@ type VerifierOptions struct {
 	// ClockSkew is how far in the future a SET may be issued according to the local clock. One
 	// minute by default.
 	ClockSkew time.Duration
+	// Policies are asked about every SET once its signature and claims are verified, in their
+	// order: SETMaxAgePolicy for the age of a SET by its events, or one of the application. A
+	// SET a policy refuses is not returned. ApplySETPolicies adds to them.
+	Policies []SETPolicy
 	// Clock is the clock iat is checked against.
 	Clock Clock
 	// Log is where the verifier warns about accepted algorithms that are being deprecated;
@@ -188,7 +193,7 @@ func (v *JWTVerifier) Verify(ctx context.Context, encodedSET string) (*ssf.Event
 	if parts[2] == "" {
 		return nil, Rejected(InvalidRequest, "The SET is not a signed JWT")
 	}
-	header, err := decodeHeader(parts[0])
+	rawHeader, header, err := decodeHeader(parts[0])
 	if err != nil {
 		return nil, Rejected(InvalidRequest, "The SET is not a signed JWT: %v", err)
 	}
@@ -216,7 +221,24 @@ func (v *JWTVerifier) Verify(ctx context.Context, encodedSET string) (*ssf.Event
 	if err != nil {
 		return nil, Rejected(InvalidRequest, "The payload of the SET is not a JSON object: %v", err)
 	}
-	return v.validateClaims(claims)
+	// RFC 8259, section 8.2: a JSON string may hold an escaped surrogate without its pair, which
+	// is not Unicode. encoding/json reads it as U+FFFD, so an identifier with one, a jti for
+	// instance, would be remembered and acknowledged as another one than the transmitter sent;
+	// in any other claim the handlers would get text the transmitter did not write
+	if !ssf.IsUnicodeJSON(rawHeader) || !ssf.IsUnicodeJSON(payload) {
+		return nil, Rejected(InvalidRequest, "The SET holds text that is not Unicode, a surrogate without its pair (RFC 8259, section 8.2)")
+	}
+	token, err := v.validateClaims(claims)
+	if err != nil {
+		return nil, err
+	}
+	// a SET of the transmitter, whatever comes now: what the receiver demands of it
+	for _, policy := range v.options.Policies {
+		if err := policy.Check(ctx, token); err != nil {
+			return nil, err
+		}
+	}
+	return token, nil
 }
 
 func (v *JWTVerifier) expectedAudiences() ([]string, error) {
@@ -300,6 +322,11 @@ func (v *JWTVerifier) validateClaims(claims ssf.Claims) (*ssf.EventToken, error)
 	if utf8.RuneCountInString(jti) > MaxJTILength {
 		return nil, Rejected(InvalidRequest, "The jti claim of the SET is longer than %d characters", MaxJTILength)
 	}
+	if strings.Contains(jti, "\x00") {
+		// Unicode, and JSON can write it (RFC 8259, section 7), but PostgreSQL does not take it
+		// in a text column: the SET could not be recorded as processed
+		return nil, Rejected(InvalidRequest, "The jti claim of the SET holds the character U+0000")
+	}
 	issuedAt, ok := ssf.Int64(claims["iat"])
 	if !ok {
 		return nil, Rejected(InvalidRequest, "The SET has no iat claim")
@@ -307,8 +334,16 @@ func (v *JWTVerifier) validateClaims(claims ssf.Claims) (*ssf.EventToken, error)
 	if issuedAt > v.options.Clock().Unix()+int64(v.options.ClockSkew/time.Second) {
 		return nil, Rejected(InvalidRequest, "The SET was issued in the future")
 	}
-	if len(ssf.ObjectMember(claims, "events")) == 0 {
+	events := ssf.ObjectMember(claims, "events")
+	if len(events) == 0 {
 		return nil, Rejected(InvalidRequest, "The SET has no events claim")
+	}
+	// RFC 8417, section 2.2: the name of an event is a URI. One without a name is refused here,
+	// rather than failing in every handler and coming back forever
+	for eventType := range events {
+		if strings.TrimSpace(eventType) == "" {
+			return nil, Rejected(InvalidRequest, "The SET has an event without an event type")
+		}
 	}
 	if v.options.SubjectCompatibility == ssf.Strict && len(ssf.ObjectMember(claims, "sub_id")) == 0 {
 		return nil, Rejected(InvalidRequest, "The SET has no top-level sub_id claim, which SSF 1.0 requires "+
@@ -376,12 +411,29 @@ func contains(algorithms []jose.SignatureAlgorithm, algorithm jose.SignatureAlgo
 	return false
 }
 
-func decodeHeader(segment string) (ssf.Claims, error) {
+func decodeHeader(segment string) ([]byte, ssf.Claims, error) {
 	raw, err := base64.RawURLEncoding.DecodeString(segment)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return ssf.ParseClaims(raw)
+	header, err := ssf.ParseClaims(raw)
+	return raw, header, err
+}
+
+// unverifiedJTI reads the jti claim of a SET before it is verified, as it stands in the payload:
+// one that is not Unicode is kept as the transmitter wrote it (see the package wtf8), where
+// UnverifiedPayload reads U+FFFD. "" if the SET cannot be parsed or has no jti.
+func unverifiedJTI(encodedSET string) string {
+	parts := strings.Split(strings.TrimSpace(encodedSET), ".")
+	if len(parts) < 2 {
+		return ""
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		return ""
+	}
+	jti, _ := wtf8.StringMember(raw, "jti")
+	return jti
 }
 
 // UnverifiedPayload reads the claims of a SET before it is verified, to decide how to verify it.

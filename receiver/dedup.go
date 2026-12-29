@@ -33,6 +33,18 @@ type JTIClaim struct {
 // IsGranted reports whether the claim was granted: the caller handles the SET.
 func (c JTIClaim) IsGranted() bool { return c.State == Granted }
 
+// StorableIssuerChecker is implemented by a store that cannot keep every issuer, a store in a
+// database for instance whose column is shorter than the issuer: the stores of
+// receiver/sqlstore for processed SETs and for poll acknowledgements do. receiver.New asks a
+// JTIDedupStore and a PollAckStore that implement it for the issuer of every transmitter, which
+// is also what a poller is known by, so that what cannot work is said then and not with the
+// first SET or poll (the default methods requireStorableIssuer of SsfJtiDedupStore and
+// SsfPollAckStore in Java). The error does not quote the issuer: what a poller is known by may
+// be a poll endpoint that holds a secret.
+type StorableIssuerChecker interface {
+	RequireStorableIssuer(issuer string) error
+}
+
 // JTIDedupStore remembers which SETs were processed, so that a redelivery of a handled SET is
 // skipped and a SET another instance is handling is left alone. It does not make handling exactly
 // once: an instance that dies after a handler ran and before Processed hands the SET to the next
@@ -87,13 +99,23 @@ type known struct {
 // the in-progress state only matters when the same SET arrives twice while a handler of this
 // instance still runs.
 type InMemoryJTIDedupStore struct {
-	capacity  int
-	lease     time.Duration
-	clock     Clock
-	mu        sync.Mutex
-	entries   map[string]*known
+	capacity int
+	lease    time.Duration
+	clock    Clock
+	mu       sync.Mutex
+	// by issuer and jti as a pair, not as the one string of EventToken.IdempotencyKey, which is
+	// the same for the issuer https://a with the jti b::c and for the issuer https://a::b with
+	// the jti c
+	entries   map[dedupKey]*known
 	order     *list.List // keys, oldest first
 	nextToken int64
+}
+
+// dedupKey is what the in-memory store knows a SET by.
+type dedupKey struct{ issuer, jti string }
+
+func dedupKeyOf(token *ssf.EventToken) dedupKey {
+	return dedupKey{issuer: token.Issuer(), jti: token.JTI()}
 }
 
 // DefaultDedupLease is the lease by default: 60 seconds.
@@ -112,7 +134,7 @@ func NewInMemoryJTIDedupStore(capacity int, lease time.Duration, clock Clock) *I
 	if clock == nil {
 		clock = SystemClock
 	}
-	return &InMemoryJTIDedupStore{capacity: capacity, lease: lease, clock: clock, entries: map[string]*known{}, order: list.New()}
+	return &InMemoryJTIDedupStore{capacity: capacity, lease: lease, clock: clock, entries: map[dedupKey]*known{}, order: list.New()}
 }
 
 // Len is the number of SETs remembered.
@@ -122,7 +144,7 @@ func (s *InMemoryJTIDedupStore) Len() int {
 	return len(s.entries)
 }
 
-func (s *InMemoryJTIDedupStore) put(key string, state knownState, token int64) {
+func (s *InMemoryJTIDedupStore) put(key dedupKey, state knownState, token int64) {
 	if existing, ok := s.entries[key]; ok {
 		s.order.Remove(existing.element)
 	}
@@ -130,11 +152,11 @@ func (s *InMemoryJTIDedupStore) put(key string, state knownState, token int64) {
 	for len(s.entries) > s.capacity {
 		oldest := s.order.Front()
 		s.order.Remove(oldest)
-		delete(s.entries, oldest.Value.(string))
+		delete(s.entries, oldest.Value.(dedupKey))
 	}
 }
 
-func (s *InMemoryJTIDedupStore) grant(key string) JTIClaim {
+func (s *InMemoryJTIDedupStore) grant(key dedupKey) JTIClaim {
 	s.nextToken++
 	s.put(key, knownInProgress, s.nextToken)
 	return JTIClaim{State: Granted, Token: s.nextToken}
@@ -146,7 +168,7 @@ func (k *known) holds(claim JTIClaim) bool {
 
 // Claim implements JTIDedupStore.
 func (s *InMemoryJTIDedupStore) Claim(_ context.Context, token *ssf.EventToken) (JTIClaim, error) {
-	key := token.IdempotencyKey()
+	key := dedupKeyOf(token)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	existing, ok := s.entries[key]
@@ -164,7 +186,7 @@ func (s *InMemoryJTIDedupStore) Claim(_ context.Context, token *ssf.EventToken) 
 
 // Processed implements JTIDedupStore.
 func (s *InMemoryJTIDedupStore) Processed(_ context.Context, token *ssf.EventToken, claim JTIClaim) error {
-	key := token.IdempotencyKey()
+	key := dedupKeyOf(token)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	// the claim may have been evicted meanwhile: record the success anyway
@@ -176,7 +198,7 @@ func (s *InMemoryJTIDedupStore) Processed(_ context.Context, token *ssf.EventTok
 
 // Forget implements JTIDedupStore.
 func (s *InMemoryJTIDedupStore) Forget(_ context.Context, token *ssf.EventToken, claim JTIClaim) error {
-	key := token.IdempotencyKey()
+	key := dedupKeyOf(token)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if existing, ok := s.entries[key]; ok && existing.holds(claim) {
@@ -188,7 +210,7 @@ func (s *InMemoryJTIDedupStore) Forget(_ context.Context, token *ssf.EventToken,
 
 // Renew implements JTIDedupStore.
 func (s *InMemoryJTIDedupStore) Renew(_ context.Context, token *ssf.EventToken, claim JTIClaim) (JTIClaim, bool, error) {
-	key := token.IdempotencyKey()
+	key := dedupKeyOf(token)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if existing, ok := s.entries[key]; ok && !existing.holds(claim) {

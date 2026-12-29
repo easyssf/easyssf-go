@@ -80,8 +80,113 @@ func TestSessionEventTerminatesTheSessionNamed(t *testing.T) {
 func TestUserEventTerminatesAllSessionsOfTheUser(t *testing.T) {
 	transmitter := ssftest.New()
 	s := &sessions{}
-	if terminated := loginAndHandle(t, transmitter, s, "CaepCredentialChange", ssf.Complex(ssf.IssSub(idp, "alice"), ssf.Opaque("s1"))); terminated != 2 || s.terminated[0].SessionID() != "" {
-		t.Fatalf("the session of the event is ignored, the user is widened: %d", terminated)
+	if terminated := loginAndHandle(t, transmitter, s, "CaepCredentialChange", ssf.IssSub(idp, "alice")); terminated != 2 || len(s.terminated) != 1 {
+		t.Fatalf("%d", terminated)
+	}
+}
+
+func TestUserEventThatNamesASessionTerminatesThatSessionAndAllSessionsOfTheUser(t *testing.T) {
+	transmitter := ssftest.New()
+	s := &sessions{}
+	// the session by itself: a receiver that does not find the user of the event in it would
+	// otherwise leave open the one session the transmitter names
+	terminated := loginAndHandle(t, transmitter, s, "CaepCredentialChange", ssf.Complex(ssf.IssSub(idp, "alice"), ssf.Opaque("s3")))
+	if terminated != 3 || len(s.terminated) != 2 || s.terminated[0].SessionID() != "s3" || s.terminated[1].SessionID() != "" || s.terminated[1].Sub() != "alice" {
+		t.Fatalf("%d sessions ended with %d calls", terminated, len(s.terminated))
+	}
+}
+
+func TestUserEventThatNamesASessionAndNoUserTerminatesThatSession(t *testing.T) {
+	transmitter := ssftest.New()
+	s := &sessions{}
+	// nothing says whose session it is: ending no session would leave open the one the
+	// transmitter revoked
+	terminated := loginAndHandle(t, transmitter, s, "CaepCredentialChange", ssf.Complex(nil, ssf.Opaque("s1")))
+	if terminated != 1 || len(s.terminated) != 1 || s.terminated[0].SessionID() != "s1" || s.terminated[0].HasUser() {
+		t.Fatalf("%d sessions ended with %d calls", terminated, len(s.terminated))
+	}
+}
+
+func TestEventTypeOfBothListsTerminatesTheSessionAndTheSessionsOfTheUserOnceEach(t *testing.T) {
+	transmitter := ssftest.New()
+	s := &sessions{}
+	both := processor(t, transmitter, receiver.NewSessionTerminationHandler(s, []string{"CaepSessionRevoked"}, []string{"CaepSessionRevoked"}, nil))
+	// the session, where nothing says whose it is
+	if _, err := both.Process(ctx, transmitter.Set("CaepSessionRevoked", ssf.Complex(nil, ssf.Opaque("s1"))), ssf.Push); err != nil {
+		t.Fatal(err)
+	}
+	if len(s.terminated) != 1 || s.terminated[0].SessionID() != "s1" {
+		t.Fatalf("%d calls", len(s.terminated))
+	}
+	// the session and all sessions of the user, as until 0.9.0: the session also where the
+	// receiver does not find the user of the event in it
+	s.terminated = nil
+	if _, err := both.Process(ctx, transmitter.Set("CaepSessionRevoked", ssf.Complex(ssf.IssSub(idp, "alice"), ssf.Opaque("s1"))), ssf.Push); err != nil {
+		t.Fatal(err)
+	}
+	if len(s.terminated) != 2 || s.terminated[0].SessionID() != "s1" || s.terminated[1].SessionID() != "" || s.terminated[1].Sub() != "alice" {
+		t.Fatalf("%d calls", len(s.terminated))
+	}
+}
+
+// reauthenticating is a terminator that can take the login out of a session.
+type reauthenticating struct {
+	sessions
+	asked []*ssf.Subject
+}
+
+func (r *reauthenticating) RequireAuthentication(_ context.Context, subject *ssf.Subject, _ []string) (int, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.asked = append(r.asked, subject)
+	return 1, nil
+}
+
+func handleWith(t *testing.T, transmitter *ssftest.TestTransmitter, terminator receiver.SessionTerminator, options receiver.SessionTerminationOptions, eventType string, subject ssf.Claims) {
+	t.Helper()
+	p := processor(t, transmitter, receiver.NewSessionTerminationHandlerWith(terminator, options))
+	if _, err := p.Process(ctx, transmitter.Set(eventType, subject), ssf.Push); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestEventThatIsOnlyLoggedEndsNoSession(t *testing.T) {
+	transmitter := ssftest.New()
+	s := &sessions{loggedIn: []ssf.Claims{claims(idp, "alice", "s1")}}
+	handleWith(t, transmitter, s, receiver.SessionTerminationOptions{LoggedEventTypes: []string{"CaepSessionRevoked"}}, "CaepSessionRevoked", ssf.IssSub(idp, "alice"))
+	if len(s.terminated) != 0 || len(s.loggedIn) != 1 {
+		t.Fatal("nothing terminated")
+	}
+}
+
+func TestEventThatAsksForANewLoginIsNotActedOnForASubjectOfAnotherIssuer(t *testing.T) {
+	transmitter := ssftest.New()
+	r := &reauthenticating{}
+	handleWith(t, transmitter, r, receiver.SessionTerminationOptions{ReauthenticationEventTypes: []string{"CaepCredentialChange"}},
+		"CaepCredentialChange", ssf.IssSub("https://other.example", "alice"))
+	if len(r.asked) != 0 || len(r.terminated) != 0 {
+		t.Fatal("not acted on")
+	}
+}
+
+func TestEventThatAsksForANewLoginEndsNoSession(t *testing.T) {
+	transmitter := ssftest.New()
+	r := &reauthenticating{}
+	handleWith(t, transmitter, r, receiver.SessionTerminationOptions{ReauthenticationEventTypes: []string{"CaepCredentialChange"}},
+		"CaepCredentialChange", ssf.IssSub(idp, "alice"))
+	if len(r.asked) != 1 || len(r.terminated) != 0 {
+		t.Fatalf("%d asked, %d terminated", len(r.asked), len(r.terminated))
+	}
+}
+
+func TestTerminatorThatCannotTakeTheLoginOutOfASessionEndsIt(t *testing.T) {
+	transmitter := ssftest.New()
+	s := &sessions{}
+	handleWith(t, transmitter, s, receiver.SessionTerminationOptions{ReauthenticationEventTypes: []string{"CaepCredentialChange"}},
+		"CaepCredentialChange", ssf.IssSub(idp, "alice"))
+	// nobody stays logged in who should not
+	if len(s.terminated) != 1 {
+		t.Fatalf("%d terminated", len(s.terminated))
 	}
 }
 

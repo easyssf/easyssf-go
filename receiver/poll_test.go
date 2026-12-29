@@ -4,14 +4,18 @@ package receiver_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/url"
+	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/easyssf/easyssf-go/receiver"
 	"github.com/easyssf/easyssf-go/ssf"
@@ -167,24 +171,35 @@ func TestDoesNotAcknowledgeSetThatCouldNotBeHandledSoThatItIsDeliveredAgain(t *t
 	}
 }
 
-func TestDoesNotFetchTheBacklogAgainAndAgainWhileNoSetCanBeHandled(t *testing.T) {
+func TestPollDoesNotAskForMoreWhenTheHandlerFailsOnEverySetOfAResponse(t *testing.T) {
 	transmitter := ssftest.New()
 	var attempts atomic.Int32
+	var down atomic.Bool
+	down.Store(true)
 	failing := receiver.HandlerFunc(func(context.Context, *receiver.Context) error {
 		attempts.Add(1)
-		return errors.New("the handler is down")
+		if down.Load() {
+			return errors.New("the store is down")
+		}
+		return nil
 	})
 	options := pollerOptions()
 	options.MaxEvents = 1
 	p := pollerWith(t, transmitter, processor(t, transmitter, failing), options)
 	queue(transmitter)
 	queue(transmitter)
-	// the transmitter says there is more, and returns the SET that was not acknowledged again
+	// the transmitter said that there is more, and would have returned the same SET for 100
+	// requests in a row
 	if pollNow(t, p) != 1 || attempts.Load() != 1 || transmitter.PollRequests() != 1 {
 		t.Fatalf("one request and one attempt per poll: %d requests, %d attempts", transmitter.PollRequests(), attempts.Load())
 	}
 	if pollNow(t, p) != 1 || attempts.Load() != 2 || transmitter.PollRequests() != 2 || transmitter.QueuedSetCount() != 2 {
 		t.Fatalf("tried again with the next poll: %d requests, %d attempts", transmitter.PollRequests(), attempts.Load())
+	}
+	// the handler recovers: the backlog is fetched in one poll, request after request
+	down.Store(false)
+	if pollNow(t, p) != 2 || attempts.Load() != 4 || transmitter.QueuedSetCount() != 0 {
+		t.Fatalf("the backlog: %d attempts, %d queued", attempts.Load(), transmitter.QueuedSetCount())
 	}
 }
 
@@ -950,5 +965,406 @@ func TestSetAStoreFailsOnDoesNotFailThePollAndShowsInItsLastError(t *testing.T) 
 	}
 	if !strings.Contains(p.LastPollError(), first) {
 		t.Fatalf("%q", p.LastPollError())
+	}
+}
+
+// columnAckStore is an acknowledgement store that, like the sqlstore with its column of 255
+// characters, cannot keep a longer jti, nor one that is not Unicode, nor, like PostgreSQL, one
+// with U+0000.
+type columnAckStore struct{ receiver.PollAckStore }
+
+func storeWithAColumnForTheJTI() receiver.PollAckStore {
+	return &columnAckStore{PollAckStore: receiver.NewInMemoryPollAckStore()}
+}
+
+func (s *columnAckStore) Record(ctx context.Context, issuer string, ack receiver.PendingAck) error {
+	switch {
+	case utf8.RuneCountInString(ack.JTI) > 255:
+		return errors.New("value too long for column JTI")
+	case !utf8.ValidString(ack.JTI):
+		return errors.New("invalid byte sequence for encoding UTF8")
+	case strings.Contains(ack.JTI, "\x00"):
+		return errors.New(`invalid byte sequence for encoding "UTF8": 0x00`)
+	case strings.Contains(ack.Description, "\x00") || !utf8.ValidString(ack.Description):
+		return errors.New(`invalid byte sequence for encoding "UTF8" in the description`)
+	}
+	return s.PollAckStore.Record(ctx, issuer, ack)
+}
+
+// handled records the jti of every SET it is given and calls after, if set, then.
+type handled struct {
+	mu    sync.Mutex
+	jtis  []string
+	after func()
+}
+
+func (h *handled) Handle(_ context.Context, event *receiver.Context) error {
+	h.mu.Lock()
+	h.jtis = append(h.jtis, event.EventToken().JTI())
+	after := h.after
+	h.mu.Unlock()
+	if after != nil {
+		after()
+	}
+	return nil
+}
+
+func (h *handled) afterHandling(after func()) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.after = after
+}
+
+func (h *handled) only(jti string) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return len(h.jtis) == 1 && h.jtis[0] == jti
+}
+
+func queueWithJTI(transmitter *ssftest.TestTransmitter, jti string) string {
+	claims := transmitter.SetClaims("CaepSessionRevoked", alice(transmitter))
+	claims["jti"] = jti
+	transmitter.QueueSet(transmitter.SignSET(claims))
+	return jti
+}
+
+// queueWithJTIText queues a SET whose jti is the JSON text given, an escape no writer produces
+// for instance, and returns the jti as the transmitter knows it.
+func queueWithJTIText(t *testing.T, transmitter *ssftest.TestTransmitter, key, jtiText string) string {
+	t.Helper()
+	claims := transmitter.SetClaims("CaepSessionRevoked", alice(transmitter))
+	claims["jti"] = "PLACEHOLDER"
+	text, _ := json.Marshal(claims)
+	set := transmitter.SignSETJSON(strings.ReplaceAll(string(text), "PLACEHOLDER", jtiText))
+	if key == "" {
+		key = ssftest.JTIOf(set)
+	}
+	transmitter.QueueSetWithJTI(key, set)
+	return key
+}
+
+func reported(transmitter *ssftest.TestTransmitter) map[string]ssftest.ReportedError {
+	reports := map[string]ssftest.ReportedError{}
+	for _, report := range transmitter.ReportedErrors() {
+		reports[report.JTI] = report
+	}
+	return reports
+}
+
+func reportedOnly(transmitter *ssftest.TestTransmitter, jtis ...string) bool {
+	reports := reported(transmitter)
+	if len(reports) != len(jtis) {
+		return false
+	}
+	for _, jti := range jtis {
+		if reports[jti].Code != "invalid_request" && reports[jti].Code != "invalid_issuer" {
+			return false
+		}
+	}
+	return true
+}
+
+func columnPoller(t *testing.T, transmitter *ssftest.TestTransmitter, h *handled, adjust func(*receiver.PollerOptions)) *receiver.Poller {
+	t.Helper()
+	options := pollerOptions()
+	options.AckStore = storeWithAColumnForTheJTI()
+	if adjust != nil {
+		adjust(&options)
+	}
+	return pollerWith(t, transmitter, processor(t, transmitter, h), options)
+}
+
+func TestSetWithAJTITheAckStoreCannotKeepIsReportedAndNotDeliveredAgain(t *testing.T) {
+	transmitter := ssftest.New()
+	h := &handled{}
+	p := columnPoller(t, transmitter, h, nil)
+	oversized := queueWithJTI(transmitter, strings.Repeat("j", 256))
+	// a SET listed under a key that is not its jti is reported under that key, which is as long
+	// as the transmitter likes
+	oversizedKey := strings.Repeat("k", 300)
+	transmitter.QueueSetWithJTI(oversizedKey, transmitter.Set("CaepSessionRevoked", alice(transmitter)))
+	fine := queue(transmitter)
+
+	if pollNow(t, p) != 3 || !h.only(fine) {
+		t.Fatalf("three fetched, one handled: %v", h.jtis)
+	}
+	if acked := transmitter.AcknowledgedSets(); len(acked) != 1 || acked[0] != fine {
+		t.Fatalf("%v", acked)
+	}
+	if !reportedOnly(transmitter, oversized, oversizedKey) || reported(transmitter)[oversized].Code != "invalid_request" {
+		t.Fatalf("%v", transmitter.ReportedErrors())
+	}
+	if p.LastPollError() != "" || p.PendingAckCount(ctx) != 0 {
+		t.Fatalf("%q, %d pending", p.LastPollError(), p.PendingAckCount(ctx))
+	}
+	// nothing is delivered again
+	if pollNow(t, p) != 0 {
+		t.Fatal("delivered again")
+	}
+}
+
+func TestSetWithAJTIThatIsNotUnicodeIsReportedUnderThatJTIAndNotDeliveredAgain(t *testing.T) {
+	transmitter := ssftest.New()
+	h := &handled{}
+	p := columnPoller(t, transmitter, h, nil)
+	// an escaped surrogate without its pair (RFC 8259, section 8.2): read as U+FFFD, or encoded
+	// as UTF-8, it would go back as another jti, and the SET would come again
+	lone := queueWithJTIText(t, transmitter, "", `\uD800`)
+	if utf8.ValidString(lone) {
+		t.Fatal("the transmitter knows the jti as it was written")
+	}
+	fine := queue(transmitter)
+
+	if pollNow(t, p) != 2 || !h.only(fine) {
+		t.Fatalf("two fetched, one handled: %v", h.jtis)
+	}
+	if acked := transmitter.AcknowledgedSets(); len(acked) != 1 || acked[0] != fine {
+		t.Fatalf("%v", acked)
+	}
+	if !reportedOnly(transmitter, lone) || reported(transmitter)[lone].Code != "invalid_request" {
+		t.Fatalf("%q", transmitter.ReportedErrors())
+	}
+	if p.LastPollError() != "" || transmitter.QueuedSetCount() != 0 || pollNow(t, p) != 0 {
+		t.Fatalf("%q, %d queued", p.LastPollError(), transmitter.QueuedSetCount())
+	}
+}
+
+func TestReportOfASetListedUnderAnotherJTIDoesNotCarryWhatAStoreCannotKeep(t *testing.T) {
+	transmitter := ssftest.New()
+	h := &handled{}
+	p := columnPoller(t, transmitter, h, nil)
+	// the key is fine, so the report goes to the store, and its description names the jti of
+	// the SET, which holds U+0000 or is not Unicode
+	queueWithJTIText(t, transmitter, "listed-1", `order-\u0000-1`)
+	queueWithJTIText(t, transmitter, "listed-2", `order-\uD800-2`)
+	fine := queue(transmitter)
+
+	if pollNow(t, p) != 3 || !h.only(fine) {
+		t.Fatalf("three fetched, one handled: %v", h.jtis)
+	}
+	if acked := transmitter.AcknowledgedSets(); len(acked) != 1 || acked[0] != fine {
+		t.Fatalf("%v", acked)
+	}
+	reports := reported(transmitter)
+	if !reportedOnly(transmitter, "listed-1", "listed-2") {
+		t.Fatalf("%q", transmitter.ReportedErrors())
+	}
+	first := reports["listed-1"]
+	if first.Code != "invalid_request" || !strings.Contains(first.Description, "order-\uFFFD-1") || !strings.Contains(first.Description, "listed-1") ||
+		strings.Contains(first.Description, "\x00") {
+		t.Fatalf("%q", first)
+	}
+	if !strings.Contains(reports["listed-2"].Description, "order-\uFFFD-2") {
+		t.Fatalf("%q", reports["listed-2"])
+	}
+	if p.LastPollError() != "" || p.PendingAckCount(ctx) != 0 || pollNow(t, p) != 0 {
+		t.Fatalf("%q, %d pending", p.LastPollError(), p.PendingAckCount(ctx))
+	}
+}
+
+func TestSetWithAJTIThatHoldsNULIsReportedAndNotDeliveredAgain(t *testing.T) {
+	transmitter := ssftest.New()
+	h := &handled{}
+	p := columnPoller(t, transmitter, h, nil)
+	// Unicode, and written as \u0000 in JSON, but PostgreSQL keeps it in no text column: the SET
+	// could not be remembered as processed
+	nul := queueWithJTI(transmitter, "order-\x00-1")
+	fine := queue(transmitter)
+
+	if pollNow(t, p) != 2 || !h.only(fine) {
+		t.Fatalf("two fetched, one handled: %v", h.jtis)
+	}
+	if acked := transmitter.AcknowledgedSets(); len(acked) != 1 || acked[0] != fine {
+		t.Fatalf("%v", acked)
+	}
+	if !reportedOnly(transmitter, nul) || reported(transmitter)[nul].Code != "invalid_request" {
+		t.Fatalf("%q", transmitter.ReportedErrors())
+	}
+	if p.LastPollError() != "" || p.PendingAckCount(ctx) != 0 || pollNow(t, p) != 0 {
+		t.Fatalf("%q, %d pending", p.LastPollError(), p.PendingAckCount(ctx))
+	}
+}
+
+// movingPoller is a poller without a transmitter name, so that it keeps what it owes by
+// endpoint, whose endpoint the test moves between two transmitters.
+func movingPoller(t *testing.T, transmitter, other *ssftest.TestTransmitter, h *handled, adjust func(*receiver.PollerOptions)) (*receiver.Poller, *knownEndpoint) {
+	t.Helper()
+	endpoint := &knownEndpoint{}
+	endpoint.set(pollURL(t, transmitter))
+	options := pollerOptions()
+	options.AckStore = storeWithAColumnForTheJTI()
+	if adjust != nil {
+		adjust(&options)
+	}
+	p := receiver.NewPoller(ssftest.ClientFor(transmitter, other), receiver.FixedToken(ssftest.AccessToken), endpoint.get,
+		processor(t, transmitter, h), options)
+	return p, endpoint
+}
+
+func TestReportThePollerKeepsItselfIsNotSentToAnotherEndpoint(t *testing.T) {
+	transmitter, other := ssftest.New(), ssftest.WithMetadata(ssftest.MetadataSSF, "other.example")
+	h := &handled{}
+	p, endpoint := movingPoller(t, transmitter, other, h, nil)
+	oversized := queueWithJTI(transmitter, strings.Repeat("j", 256))
+	fine := queue(transmitter)
+	// the SETs are handled, the request that acknowledges them fails
+	h.afterHandling(func() { transmitter.SetAvailable(false) })
+	if _, err := p.PollNow(ctx); err == nil {
+		t.Fatal("the acknowledging request fails")
+	}
+	if p.PendingAckCount(ctx) != 2 {
+		t.Fatalf("%d pending", p.PendingAckCount(ctx))
+	}
+	h.afterHandling(nil)
+
+	// the endpoint changes: what waits for the first transmitter is not for the second one,
+	// neither what is in the store nor what the poller keeps itself
+	endpoint.set(pollURL(t, other))
+	if p.PendingAckCount(ctx) != 0 || pollNow(t, p) != 0 || other.PollRequests() != 1 {
+		t.Fatalf("%d pending, %d requests", p.PendingAckCount(ctx), other.PollRequests())
+	}
+	if request := other.LastPollRequest(); request["ack"] != nil || request["setErrs"] != nil || len(other.ReportedErrors()) != 0 {
+		t.Fatalf("%v", request)
+	}
+
+	// and it still waits for the first one
+	transmitter.SetAvailable(true)
+	endpoint.set(pollURL(t, transmitter))
+	if p.PendingAckCount(ctx) != 2 || pollNow(t, p) != 0 {
+		t.Fatalf("%d pending", p.PendingAckCount(ctx))
+	}
+	if acked := transmitter.AcknowledgedSets(); !reportedOnly(transmitter, oversized) || len(acked) != 1 || acked[0] != fine || p.PendingAckCount(ctx) != 0 {
+		t.Fatalf("%v %v", transmitter.ReportedErrors(), acked)
+	}
+}
+
+func TestReportsThePollerKeepsItselfAreBoundedForAllEndpointsTogetherAndTheOnePolledNowGoesFirst(t *testing.T) {
+	transmitter, other := ssftest.New(), ssftest.WithMetadata(ssftest.MetadataSSF, "other.example")
+	h := &handled{}
+	p, endpoint := movingPoller(t, transmitter, other, h, func(o *receiver.PollerOptions) { o.MaxEvents = 200 })
+	var oversized []string
+	for i := 0; i < 100; i++ {
+		oversized = append(oversized, queueWithJTI(transmitter, strings.Repeat("j", 256)+strconv.Itoa(i)))
+	}
+	queue(transmitter)
+	h.afterHandling(func() { transmitter.SetAvailable(false) })
+	if _, err := p.PollNow(ctx); err == nil {
+		t.Fatal("the acknowledging request fails")
+	}
+	// 100 reports the poller keeps itself and an acknowledgement in the store
+	if p.PendingAckCount(ctx) != 101 {
+		t.Fatalf("%d pending", p.PendingAckCount(ctx))
+	}
+	h.afterHandling(nil)
+
+	// a SET of the other endpoint whose report the store cannot keep either: it is not issued
+	// by the transmitter the poller verifies for, and it takes the place of the oldest report
+	// that waits for the first endpoint
+	endpoint.set(pollURL(t, other))
+	strange := queueWithJTI(other, strings.Repeat("s", 256))
+	if pollNow(t, p) != 1 || !reportedOnly(other, strange) {
+		t.Fatalf("%v", other.ReportedErrors())
+	}
+
+	// the first endpoint gets the 99 that are left, and delivers the SET whose report made room
+	// again, which is reported then
+	transmitter.SetAvailable(true)
+	endpoint.set(pollURL(t, transmitter))
+	if p.PendingAckCount(ctx) != 100 {
+		t.Fatalf("%d pending", p.PendingAckCount(ctx))
+	}
+	if pollNow(t, p) != 1 || !reportedOnly(transmitter, oversized...) || pollNow(t, p) != 0 {
+		t.Fatalf("%d reported", len(reported(transmitter)))
+	}
+}
+
+func TestSetWithAJTITooLongToReportIsNotSettledAndDoesNotMakeALongPollSpin(t *testing.T) {
+	transmitter := ssftest.New()
+	transmitter.SetLongPollHold(10 * time.Millisecond)
+	h := &handled{}
+	p := columnPoller(t, transmitter, h, func(o *receiver.PollerOptions) {
+		o.LongPollingHold = 5 * time.Second
+		o.Interval = time.Hour
+	})
+	endless := queueWithJTI(transmitter, strings.Repeat("j", 8193))
+	p.Start(ctx)
+	defer p.Stop(ctx)
+	ssftest.Eventually(t, 5*time.Second, "the first poll", func() bool { return transmitter.PollRequests() >= 1 })
+	// not reported, so the transmitter returns it at once with every request: the poller waits
+	// its interval instead of asking again right away
+	ssftest.During(t, 500*time.Millisecond, "no tight loop", func() bool { return transmitter.PollRequests() == 1 })
+	if _, isReported := reported(transmitter)[endless]; isReported || p.PendingAckCount(ctx) != 0 {
+		t.Fatal("neither reported nor pending")
+	}
+}
+
+func TestReportsThePollerKeepsItselfAreBoundedAndTheRestIsReportedLater(t *testing.T) {
+	transmitter := ssftest.New()
+	h := &handled{}
+	p := columnPoller(t, transmitter, h, func(o *receiver.PollerOptions) { o.MaxEvents = 200 })
+	var oversized []string
+	for i := 0; i < 101; i++ {
+		oversized = append(oversized, queueWithJTI(transmitter, strings.Repeat("j", 256)+strconv.Itoa(i)))
+	}
+	// one response with all of them: 100 reports are kept and sent, the SET beyond is neither
+	// reported nor settled
+	if pollNow(t, p) != 101 || !reportedOnly(transmitter, oversized[:100]...) || p.PendingAckCount(ctx) != 0 {
+		t.Fatalf("%d reported, %d pending", len(reported(transmitter)), p.PendingAckCount(ctx))
+	}
+	// it comes back with the next poll and is reported then
+	if pollNow(t, p) != 1 || !reportedOnly(transmitter, oversized...) || pollNow(t, p) != 0 {
+		t.Fatalf("%d reported", len(reported(transmitter)))
+	}
+}
+
+func TestReportsThePollerKeepsItselfCountForTheAckBatchAndGoFirst(t *testing.T) {
+	transmitter := ssftest.New()
+	h := &handled{}
+	p := columnPoller(t, transmitter, h, func(o *receiver.PollerOptions) { o.MaxAckBatch = 2 })
+	first := queueWithJTI(transmitter, strings.Repeat("a", 256))
+	second := queueWithJTI(transmitter, strings.Repeat("b", 256))
+	fine1, fine2 := queue(transmitter), queue(transmitter)
+
+	if pollNow(t, p) != 4 {
+		t.Fatal("four fetched")
+	}
+	// the one request that acknowledges right away carries a batch: the two reports a restart
+	// would lose
+	request := transmitter.LastPollRequest()
+	if errs := ssf.ObjectMember(request, "setErrs"); len(errs) != 2 || errs[first] == nil || errs[second] == nil || request["ack"] != nil {
+		t.Fatalf("%v", request)
+	}
+	if len(transmitter.AcknowledgedSets()) != 0 || p.PendingAckCount(ctx) != 2 {
+		t.Fatalf("%d pending", p.PendingAckCount(ctx))
+	}
+	if pollNow(t, p) != 0 {
+		t.Fatal("nothing more")
+	}
+	acked := transmitter.AcknowledgedSets()
+	sort.Strings(acked)
+	expected := []string{fine1, fine2}
+	sort.Strings(expected)
+	if len(acked) != 2 || acked[0] != expected[0] || acked[1] != expected[1] || p.PendingAckCount(ctx) != 0 {
+		t.Fatalf("%v", acked)
+	}
+}
+
+func TestStopSendsTheReportsThePollerKeepsItself(t *testing.T) {
+	transmitter := ssftest.New()
+	h := &handled{}
+	p := columnPoller(t, transmitter, h, func(o *receiver.PollerOptions) {
+		o.MaxAckBatch = 1
+		o.InitialDelay = time.Hour
+	})
+	first := queueWithJTI(transmitter, strings.Repeat("a", 256))
+	second := queueWithJTI(transmitter, strings.Repeat("b", 256))
+	// a poll acknowledges right away with one request, which carries one batch
+	if pollNow(t, p) != 2 || !reportedOnly(transmitter, first) || p.PendingAckCount(ctx) != 1 {
+		t.Fatalf("%d reported, %d pending", len(reported(transmitter)), p.PendingAckCount(ctx))
+	}
+	p.Start(ctx)
+	p.Stop(ctx)
+	if !reportedOnly(transmitter, first, second) || p.PendingAckCount(ctx) != 0 {
+		t.Fatalf("%d reported, %d pending", len(reported(transmitter)), p.PendingAckCount(ctx))
 	}
 }

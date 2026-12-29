@@ -39,9 +39,9 @@ func streamClient(t *testing.T, transmitter *ssftest.TestTransmitter) *receiver.
 	return receiver.NewStreamClient(metadataResolver(t, transmitter), transmitter.Client, tokenProvider(t, transmitter))
 }
 
-func pushStream(events ...string) *ssf.StreamConfiguration {
+func pushStream(events ...string) *ssf.StreamRequest {
 	endpoint, _ := url.Parse("https://app.example/ssf/push")
-	return ssf.PushStream(endpoint, "Bearer s3cr3t", events, "test stream")
+	return ssf.PushRequest(endpoint, "Bearer s3cr3t", events, "test stream")
 }
 
 func TestManagesStream(t *testing.T) {
@@ -70,7 +70,7 @@ func TestManagesStream(t *testing.T) {
 	if stream, err := client.Stream(ctx, streamID); err != nil || stream.StreamID() != streamID {
 		t.Fatalf("%v %v", stream, err)
 	}
-	updated, err := client.UpdateStream(ctx, streamID, ssf.Claims{"description": "changed"})
+	updated, err := client.UpdateStream(ctx, streamID, ssf.NewStreamRequestBuilder().Description("changed").MustBuild())
 	if err != nil || updated.Description() != "changed" {
 		t.Fatalf("%v %v", updated, err)
 	}
@@ -234,7 +234,7 @@ func TestRegistrarUpdatesRequestedEventsOfExistingStream(t *testing.T) {
 
 func TestRegistrarChangesDeliveryOfTheOnlyStreamTheTransmitterAllows(t *testing.T) {
 	transmitter := ssftest.New()
-	existing := transmitter.AddStream(ssf.PollStream([]string{"CaepSessionRevoked"}, "").Claims())
+	existing := transmitter.AddStream(ssf.PollRequest([]string{"CaepSessionRevoked"}, "").Claims())
 	registrar := receiver.NewStreamRegistrarForManagedStream(streamClient(t, transmitter), receiver.NewReceiverStream(), pushStream("CaepSessionRevoked"))
 	registered, err := registrar.Register(ctx)
 	if err != nil || registered.StreamID() != existing["stream_id"] || registered.DeliveryMethodURI() != ssf.PushURI ||
@@ -245,7 +245,7 @@ func TestRegistrarChangesDeliveryOfTheOnlyStreamTheTransmitterAllows(t *testing.
 
 func TestRegistrarLooksUpStreamCreatedAtTheTransmitter(t *testing.T) {
 	transmitter := ssftest.New()
-	existing := transmitter.AddStream(ssf.PollStream([]string{"CaepSessionRevoked"}, "").Claims())
+	existing := transmitter.AddStream(ssf.PollRequest([]string{"CaepSessionRevoked"}, "").Claims())
 	streamID := existing["stream_id"].(string)
 	stream := receiver.NewReceiverStream()
 	registrar := receiver.NewStreamRegistrarForExistingStream(streamClient(t, transmitter), stream, streamID)
@@ -344,6 +344,17 @@ func TestRejectsVerificationEventWithAnotherStateThanTheRequestedOne(t *testing.
 	}
 	if !verification.IsPending() {
 		t.Fatal("the request stays pending")
+	}
+}
+
+func TestRejectsVerificationEventWhoseStateIsNoTextWhileARequestIsOutstanding(t *testing.T) {
+	verification := forStream("s-1")
+	_ = verification.NewState()
+	// a state the receiver did not send is refused whatever it is made of
+	claims := ssf.Claims{"jti": "jti-numeric", "iss": "https://t.example", "iat": float64(1), "sub_id": ssf.Opaque("s-1"),
+		"events": ssf.Claims{eventtypes.SSFStreamVerification: ssf.Claims{"state": float64(42)}}}
+	if code(t, verification.Check(receiver.NewContext(ssf.EventTokenFromClaims(claims), ssf.Push))) != receiver.InvalidState {
+		t.Fatal("invalid_state")
 	}
 }
 
@@ -555,12 +566,12 @@ func TestRegistrarStartsAgainAfterTheContextOfStartWasCancelled(t *testing.T) {
 func TestRefusesExistingStreamsWithAnotherIssuer(t *testing.T) {
 	transmitter := ssftest.New()
 	transmitter.SetStreamIssuer("https://other.example")
-	streamID := transmitter.AddStream(ssf.PollStream([]string{"CaepSessionRevoked"}, "").Claims())["stream_id"].(string)
+	streamID := transmitter.AddStream(ssf.PollRequest([]string{"CaepSessionRevoked"}, "").Claims())["stream_id"].(string)
 	client := streamClient(t, transmitter)
 	_, getErr := client.Stream(ctx, streamID)
 	_, listErr := client.Streams(ctx)
-	_, updateErr := client.UpdateStream(ctx, streamID, ssf.Claims{"description": "x"})
-	_, replaceErr := client.ReplaceStream(ctx, streamID, ssf.PollStream([]string{"CaepSessionRevoked"}, ""))
+	_, updateErr := client.UpdateStream(ctx, streamID, ssf.NewStreamRequestBuilder().Description("x").MustBuild())
+	_, replaceErr := client.ReplaceStream(ctx, streamID, ssf.PollRequest([]string{"CaepSessionRevoked"}, ""))
 	for name, err := range map[string]error{"get": getErr, "list": listErr, "update": updateErr, "replace": replaceErr} {
 		var mismatch *receiver.IssuerMismatchError
 		if !errors.As(err, &mismatch) || mismatch.Stream.StreamID() != streamID {
@@ -572,7 +583,7 @@ func TestRefusesExistingStreamsWithAnotherIssuer(t *testing.T) {
 func TestRegistrarGivesUpOnExistingStreamWithAnotherIssuerWithoutDeletingIt(t *testing.T) {
 	transmitter := ssftest.New()
 	transmitter.SetStreamIssuer("https://other.example")
-	streamID := transmitter.AddStream(ssf.PollStream([]string{"CaepSessionRevoked"}, "").Claims())["stream_id"].(string)
+	streamID := transmitter.AddStream(ssf.PollRequest([]string{"CaepSessionRevoked"}, "").Claims())["stream_id"].(string)
 	stream := receiver.NewReceiverStream()
 	registrar := receiver.NewStreamRegistrarForExistingStream(streamClient(t, transmitter), stream, streamID)
 	registrar.InitialRetryDelay = 50 * time.Millisecond
@@ -606,7 +617,7 @@ func TestRegistrarStartIsIdempotentAndStopEndsTheRegistration(t *testing.T) {
 		return transmitter.Client.Transport.RoundTrip(r)
 	})}
 	stream := receiver.NewReceiverStream()
-	registrar := receiver.NewStreamRegistrarForManagedStream(receiver.NewStreamClient(metadataResolver(t, transmitter), client, receiver.FixedToken(ssftest.AccessToken)), stream, ssf.PollStream([]string{"CaepSessionRevoked"}, ""))
+	registrar := receiver.NewStreamRegistrarForManagedStream(receiver.NewStreamClient(metadataResolver(t, transmitter), client, receiver.FixedToken(ssftest.AccessToken)), stream, ssf.PollRequest([]string{"CaepSessionRevoked"}, ""))
 	registrar.InitialRetryDelay = 20 * time.Millisecond
 	registrar.Start(ctx)
 	registrar.Start(ctx)
@@ -695,7 +706,7 @@ func (d *deaf) RoundTrip(r *http.Request) (*http.Response, error) {
 func deafRegistrar(t *testing.T, transmitter *ssftest.TestTransmitter, stalls ...*stall) (*receiver.StreamRegistrar, *receiver.ReceiverStream, *atomic.Int32) {
 	client := &http.Client{Transport: &deaf{inner: transmitter.Client.Transport, stalls: stalls}}
 	stream := receiver.NewReceiverStream()
-	registrar := receiver.NewStreamRegistrarForManagedStream(receiver.NewStreamClient(metadataResolver(t, transmitter), client, receiver.FixedToken(ssftest.AccessToken)), stream, ssf.PollStream([]string{"CaepSessionRevoked"}, ""))
+	registrar := receiver.NewStreamRegistrarForManagedStream(receiver.NewStreamClient(metadataResolver(t, transmitter), client, receiver.FixedToken(ssftest.AccessToken)), stream, ssf.PollRequest([]string{"CaepSessionRevoked"}, ""))
 	registrar.DeleteOnShutdown = true
 	registrar.StopTimeout = 200 * time.Millisecond
 	registrar.InitialRetryDelay = 50 * time.Millisecond
@@ -744,7 +755,7 @@ func TestRegistrationThatCompletesAfterStopPublishesNothing(t *testing.T) {
 func TestStopWaitsForAPublicationInProgressAndDeletesTheStreamItPublished(t *testing.T) {
 	transmitter := ssftest.New()
 	stream := receiver.NewReceiverStream()
-	registrar := receiver.NewStreamRegistrarForManagedStream(streamClient(t, transmitter), stream, ssf.PollStream([]string{"CaepSessionRevoked"}, ""))
+	registrar := receiver.NewStreamRegistrarForManagedStream(streamClient(t, transmitter), stream, ssf.PollRequest([]string{"CaepSessionRevoked"}, ""))
 	registrar.DeleteOnShutdown = true
 	publishing, release := make(chan struct{}), make(chan struct{})
 	var registered atomic.Value
@@ -992,7 +1003,7 @@ func TestStopDeletesOnlyAStreamPublishedSinceTheLastStop(t *testing.T) {
 		return transmitter.Client.Transport.RoundTrip(r)
 	})}
 	stream := receiver.NewReceiverStream()
-	registrar := receiver.NewStreamRegistrarForManagedStream(receiver.NewStreamClient(metadataResolver(t, transmitter), client, receiver.FixedToken(ssftest.AccessToken)), stream, ssf.PollStream([]string{"CaepSessionRevoked"}, ""))
+	registrar := receiver.NewStreamRegistrarForManagedStream(receiver.NewStreamClient(metadataResolver(t, transmitter), client, receiver.FixedToken(ssftest.AccessToken)), stream, ssf.PollRequest([]string{"CaepSessionRevoked"}, ""))
 	registrar.DeleteOnShutdown = true
 	registrar.Start(ctx)
 	ssftest.Eventually(t, 5*time.Second, "the registration", func() bool { return registrar.State() == receiver.StreamRegistered })
@@ -1055,11 +1066,69 @@ func TestRejectedAccessTokenOfAStreamCallIsNotSentAgainWhenThereIsNoOther(t *tes
 	}
 }
 
+func TestStreamRequestCarriesThePropertiesATransmitterDefinesForItself(t *testing.T) {
+	transmitter := ssftest.New()
+	client := streamClient(t, transmitter)
+	batched, err := ssf.PollDelivery().WithProperty("https://vendor.example/batch", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := ssf.NewStreamRequestBuilder().Delivery(batched).EventsRequested("CaepSessionRevoked").
+		Property("https://vendor.example/priority", "high").MustBuild()
+	extended, err := client.CreateStream(ctx, request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	last := func() ssf.Claims { streams := transmitter.Streams(); return streams[len(streams)-1] }
+	if last()["https://vendor.example/priority"] != "high" || ssf.ObjectMember(last(), "delivery")["https://vendor.example/batch"] == nil {
+		t.Fatalf("%v", last())
+	}
+	if _, err := client.UpdateStream(ctx, extended.StreamID(), ssf.NewStreamRequestBuilder().Property("https://vendor.example/priority", "low").MustBuild()); err != nil {
+		t.Fatal(err)
+	}
+	if last()["https://vendor.example/priority"] != "low" || len(last()["events_requested"].([]any)) != 1 {
+		t.Fatalf("%v", last())
+	}
+}
+
+func TestRegistrarSendsAChangedAdditionalPropertyToTheExistingStream(t *testing.T) {
+	transmitter := ssftest.New()
+	endpoint, _ := url.Parse("https://app.example/ssf/push")
+	desired := func(priority string) *ssf.StreamRequest {
+		request, err := ssf.PushRequest(endpoint, "", []string{"CaepSessionRevoked"}, "").WithProperty("https://vendor.example/priority", priority)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return request
+	}
+	first, err := receiver.NewStreamRegistrarForManagedStream(streamClient(t, transmitter), receiver.NewReceiverStream(), desired("low")).Register(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stream, err := receiver.NewStreamRegistrarForManagedStream(streamClient(t, transmitter), receiver.NewReceiverStream(), desired("high")).Register(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if streams := transmitter.Streams(); stream.StreamID() != first.StreamID() || len(streams) != 1 || streams[0]["https://vendor.example/priority"] != "high" {
+		t.Fatalf("%v", transmitter.Streams())
+	}
+}
+
+func TestRegistrarForAManagedStreamNeedsADelivery(t *testing.T) {
+	transmitter := ssftest.New()
+	defer func() {
+		if recover() == nil {
+			t.Fatal("a request without a delivery does not say which stream is the receiver's")
+		}
+	}()
+	receiver.NewStreamRegistrarForManagedStream(streamClient(t, transmitter), receiver.NewReceiverStream(), ssf.NewStreamRequestBuilder().Description("x").MustBuild())
+}
+
 func TestRegistrarSendsAChangedAuthorizationHeaderToTheExistingStream(t *testing.T) {
 	transmitter := ssftest.New()
 	endpoint, _ := url.Parse("https://app.example/ssf/push")
-	desired := func(header string) *ssf.StreamConfiguration {
-		return ssf.PushStream(endpoint, header, []string{"CaepSessionRevoked"}, "test stream")
+	desired := func(header string) *ssf.StreamRequest {
+		return ssf.PushRequest(endpoint, header, []string{"CaepSessionRevoked"}, "test stream")
 	}
 	register := func(header string) string {
 		t.Helper()

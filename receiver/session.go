@@ -32,6 +32,19 @@ type SessionTerminator interface {
 	TerminateSessions(ctx context.Context, subject *ssf.Subject, issuers []string) (int, error)
 }
 
+// AuthenticationRequirer is a SessionTerminator that can take the login out of a session without
+// ending it. A terminator that does not implement it ends the sessions instead, which is the
+// safe answer of one that cannot: nobody stays logged in who should not.
+type AuthenticationRequirer interface {
+	// RequireAuthentication makes the users of the sessions that belong to the given subject log
+	// in again, without ending their sessions: the session with the subject's session identifier
+	// if it has one, otherwise all sessions of its user, among those of users of the given
+	// issuers. What a session holds besides the login stays, a cart or a form that was begun;
+	// the next request finds nobody logged in. Returns the number of sessions whose user has to
+	// log in again.
+	RequireAuthentication(ctx context.Context, subject *ssf.Subject, issuers []string) (int, error)
+}
+
 // SessionTerminatorFunc is a SessionTerminator written as a function.
 type SessionTerminatorFunc func(ctx context.Context, subject *ssf.Subject, issuers []string) (int, error)
 
@@ -44,25 +57,59 @@ func (f SessionTerminatorFunc) TerminateSessions(ctx context.Context, subject *s
 // their subject's user by default: CaepCredentialChange.
 var DefaultSessionTerminationUserEventTypes = []string{"CaepCredentialChange"}
 
+// SessionTerminationOptions say which event types do what to the local sessions. An event type
+// is an alias or a URI; a type that is named for nothing does nothing.
+type SessionTerminationOptions struct {
+	// SessionEventTypes end the session their subject names, or all sessions of its user if it
+	// names none.
+	SessionEventTypes []string
+	// UserEventTypes end all sessions of the user their subject names, and the session it names
+	// besides.
+	UserEventTypes []string
+	// ReauthenticationEventTypes make the user of the session their subject names log in again,
+	// or of all sessions of its user if it names none, without ending the sessions, see
+	// AuthenticationRequirer.
+	ReauthenticationEventTypes []string
+	// LoggedEventTypes are logged with their subject and change nothing: to see what a
+	// transmitter sends before acting on it.
+	LoggedEventTypes []string
+	// Log is where the handler says what it did; a nil logger discards.
+	Log *slog.Logger
+}
+
+// DefaultSessionTerminationOptions are DefaultSessionEventTypes as session events and
+// DefaultSessionTerminationUserEventTypes as user events.
+func DefaultSessionTerminationOptions() SessionTerminationOptions {
+	return SessionTerminationOptions{SessionEventTypes: DefaultSessionEventTypes, UserEventTypes: DefaultSessionTerminationUserEventTypes}
+}
+
 // SessionTerminationHandler terminates local sessions in reaction to security events.
 //
 // Session events (by default CAEP session-revoked) terminate the session named by the event, or
 // all sessions of its user if it names no session. User events (by default CAEP
-// credential-change) always terminate all sessions of the user.
+// credential-change) terminate all sessions of the user; if the event names a session as well,
+// that session is ended first and by itself, so that it is ended whether or not the receiver
+// finds the user of the event in it, and it is all there is to end for an event that names no
+// user: the SessionTerminator is called twice for such an event. Reauthentication events take the
+// login out of the sessions and keep them (AuthenticationRequirer), and logged events are only
+// logged.
 //
 // Only sessions of users of the issuers the transmitter is responsible for are terminated
 // (Context.SubjectIssuers): an event whose subject names another issuer is ignored, and the
 // SessionTerminator is given the issuers for the subjects that name none.
 type SessionTerminationHandler struct {
-	terminator        SessionTerminator
-	sessionEventTypes []string
-	userEventTypes    []string
-	log               *slog.Logger
+	terminator                 SessionTerminator
+	sessionEventTypes          []string
+	userEventTypes             []string
+	reauthenticationEventTypes []string
+	loggedEventTypes           []string
+	log                        *slog.Logger
 }
 
 // NewSessionTerminationHandler is a handler for the given event types (alias or URI):
 // sessionEventTypes (DefaultSessionEventTypes if nil) and userEventTypes
-// (DefaultSessionTerminationUserEventTypes if nil).
+// (DefaultSessionTerminationUserEventTypes if nil). NewSessionTerminationHandlerWith has the
+// event types that ask for a new login and those that are only logged as well.
 func NewSessionTerminationHandler(terminator SessionTerminator, sessionEventTypes, userEventTypes []string, log *slog.Logger) *SessionTerminationHandler {
 	if sessionEventTypes == nil {
 		sessionEventTypes = DefaultSessionEventTypes
@@ -70,30 +117,64 @@ func NewSessionTerminationHandler(terminator SessionTerminator, sessionEventType
 	if userEventTypes == nil {
 		userEventTypes = DefaultSessionTerminationUserEventTypes
 	}
-	return &SessionTerminationHandler{terminator: terminator, sessionEventTypes: resolveAll(sessionEventTypes),
-		userEventTypes: resolveAll(userEventTypes), log: orDiscard(log)}
+	return NewSessionTerminationHandlerWith(terminator, SessionTerminationOptions{SessionEventTypes: sessionEventTypes, UserEventTypes: userEventTypes, Log: log})
+}
+
+// NewSessionTerminationHandlerWith is a handler that does to the sessions what options say, and
+// nothing for an event type they do not name.
+func NewSessionTerminationHandlerWith(terminator SessionTerminator, options SessionTerminationOptions) *SessionTerminationHandler {
+	return &SessionTerminationHandler{terminator: terminator, sessionEventTypes: resolveAll(options.SessionEventTypes),
+		userEventTypes: resolveAll(options.UserEventTypes), reauthenticationEventTypes: resolveAll(options.ReauthenticationEventTypes),
+		loggedEventTypes: resolveAll(options.LoggedEventTypes), log: orDiscard(options.Log)}
 }
 
 // Handle implements Handler.
 func (h *SessionTerminationHandler) Handle(ctx context.Context, event *Context) error {
 	for _, eventType := range h.sessionEventTypes {
-		if event.HasEvent(eventType) {
-			if err := h.terminate(ctx, event, eventType, event.SubjectFor(eventType)); err != nil {
+		// an event type of both lists ends the session it names and the sessions of the user,
+		// both below
+		if !containsString(h.userEventTypes, eventType) && event.HasEvent(eventType) {
+			if err := h.apply(ctx, event, eventType, event.SubjectFor(eventType), false); err != nil {
 				return err
 			}
 		}
 	}
 	for _, eventType := range h.userEventTypes {
-		if event.HasEvent(eventType) {
-			if err := h.terminate(ctx, event, eventType, event.SubjectFor(eventType).WithoutSession()); err != nil {
+		if !event.HasEvent(eventType) {
+			continue
+		}
+		subject := event.SubjectFor(eventType)
+		// the session the event names first, by itself: it is ended whether or not the receiver
+		// finds the user of the event in it, and it is all there is to end for an event that
+		// names no user
+		if subject.Session() != nil {
+			if err := h.apply(ctx, event, eventType, subject, false); err != nil {
 				return err
 			}
+		}
+		if subject.HasUser() || subject.Session() == nil {
+			if err := h.apply(ctx, event, eventType, subject.WithoutSession(), false); err != nil {
+				return err
+			}
+		}
+	}
+	for _, eventType := range h.reauthenticationEventTypes {
+		if event.HasEvent(eventType) {
+			if err := h.apply(ctx, event, eventType, event.SubjectFor(eventType), true); err != nil {
+				return err
+			}
+		}
+	}
+	for _, eventType := range h.loggedEventTypes {
+		if event.HasEvent(eventType) {
+			h.log.Info("event logged, no session was ended", "event", eventtypes.AliasOf(eventType), "jti", event.EventToken().JTI(),
+				"subject", describeSubject(event.SubjectFor(eventType)))
 		}
 	}
 	return nil
 }
 
-func (h *SessionTerminationHandler) terminate(ctx context.Context, event *Context, eventType string, subject *ssf.Subject) error {
+func (h *SessionTerminationHandler) apply(ctx context.Context, event *Context, eventType string, subject *ssf.Subject, reauthenticate bool) error {
 	alias := eventtypes.AliasOf(eventType)
 	if subject.IsEmpty() {
 		h.log.Warn("event has no subject that identifies a session or user, no sessions were terminated",
@@ -105,6 +186,14 @@ func (h *SessionTerminationHandler) terminate(ctx context.Context, event *Contex
 		// the subject
 		h.log.Warn("event names a subject of an issuer the transmitter is not responsible for, no sessions were terminated",
 			"event", alias, "jti", event.EventToken().JTI(), "issuer", issuer, "transmitter", event.EventToken().Issuer())
+		return nil
+	}
+	if requirer, ok := h.terminator.(AuthenticationRequirer); ok && reauthenticate {
+		sessions, err := requirer.RequireAuthentication(ctx, subject, event.SubjectIssuers())
+		if err != nil {
+			return err
+		}
+		h.log.Info("session(s) have to log in again", "event", alias, "sessions", sessions, "subject", describeSubject(subject))
 		return nil
 	}
 	terminated, err := h.terminator.TerminateSessions(ctx, subject, event.SubjectIssuers())

@@ -4,8 +4,11 @@ package receiver_test
 // integration tests of the .NET port.
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -298,6 +301,137 @@ func TestSessionTerminatorIsCalledForSessionEvents(t *testing.T) {
 	}
 }
 
+func TestEventActionsSayWhatAnEventDoes(t *testing.T) {
+	config := receiver.DefaultConfig()
+	sessionRevoked, credentialChange, accountDisabled := eventtypes.CaepSessionRevoked, eventtypes.CaepCredentialChange, eventtypes.RiscAccountDisabled
+	// the defaults, of session termination
+	if actions := config.ResolvedEventActions(); len(actions) != 2 || actions[sessionRevoked] != receiver.ActionTerminateSession || actions[credentialChange] != receiver.ActionLogoutUser {
+		t.Fatalf("%v", actions)
+	}
+	// entries add to the defaults, by alias or URI, in any case; ignore takes a default away
+	config.EventActions = map[string]string{"CaepCredentialChange": " Require_Authentication ", accountDisabled: "logout-user", "CaepSessionRevoked": "ignore", "CaepRiskLevelChange": "notify"}
+	actions := config.ResolvedEventActions()
+	if len(actions) != 3 || actions[credentialChange] != receiver.ActionRequireAuthentication || actions[accountDisabled] != receiver.ActionLogoutUser ||
+		actions[eventtypes.CaepRiskLevelChange] != "notify" {
+		t.Fatalf("%v", actions)
+	}
+	// the lists that were there before replace the events of their action
+	config = receiver.DefaultConfig()
+	config.EventActions = map[string]string{"CaepRiskLevelChange": "log"}
+	config.SessionTermination.UserEventTypes = []string{"RiscAccountDisabled"} //nolint:staticcheck // the deprecated lists are still read
+	actions = config.ResolvedEventActions()
+	if len(actions) != 3 || actions[accountDisabled] != receiver.ActionLogoutUser || actions[sessionRevoked] != receiver.ActionTerminateSession || actions[eventtypes.CaepRiskLevelChange] != receiver.ActionLog {
+		t.Fatalf("%v", actions)
+	}
+	// an event type of the list of sessions that logs the user out, by its default, keeps doing that
+	config = receiver.DefaultConfig()
+	config.SessionTermination.SessionEventTypes = []string{"CaepSessionRevoked", "CaepCredentialChange"} //nolint:staticcheck // the deprecated lists are still read
+	actions = config.ResolvedEventActions()
+	if len(actions) != 2 || actions[sessionRevoked] != receiver.ActionTerminateSession || actions[credentialChange] != receiver.ActionLogoutUser {
+		t.Fatalf("%v", actions)
+	}
+	// without session termination there are no defaults, and its lists are not read: what is
+	// left is what the entries say
+	config.SessionTermination.Enabled = false
+	config.EventActions = map[string]string{"https://schemas.openid.net/secevent/wise/event-type/workload-compromised": "isolate"}
+	actions = config.ResolvedEventActions()
+	if len(actions) != 1 || actions["https://schemas.openid.net/secevent/wise/event-type/workload-compromised"] != "isolate" {
+		t.Fatalf("%v", actions)
+	}
+}
+
+// loginRequirer is a session terminator that can take the login out of a session.
+type loginRequirer struct {
+	terminated, asked []*ssf.Subject
+}
+
+func (l *loginRequirer) TerminateSessions(_ context.Context, subject *ssf.Subject, _ []string) (int, error) {
+	l.terminated = append(l.terminated, subject)
+	return 1, nil
+}
+
+func (l *loginRequirer) RequireAuthentication(_ context.Context, subject *ssf.Subject, _ []string) (int, error) {
+	l.asked = append(l.asked, subject)
+	return 1, nil
+}
+
+func TestReceiverAppliesTheActionsEventTypesAreMappedTo(t *testing.T) {
+	transmitter := ssftest.New()
+	config := pushConfig(transmitter)
+	config.SubjectIssuers = []string{idp}
+	config.EventActions = map[string]string{"CaepCredentialChange": "require-authentication", "CaepRiskLevelChange": "notify", "RiscAccountDisabled": "logout-user"}
+	sessions := &loginRequirer{}
+	var notified, loggedOut []string
+	notify := receiver.EventActionFunc("notify", func(_ context.Context, event ssf.Event, _ *receiver.Context) error {
+		notified = append(notified, ssf.EventAlias(event))
+		return nil
+	})
+	// an action of the application with the name of one of the receiver takes its place
+	logout := receiver.EventActionFunc(receiver.ActionLogoutUser, func(_ context.Context, event ssf.Event, _ *receiver.Context) error {
+		loggedOut = append(loggedOut, ssf.EventAlias(event))
+		return nil
+	})
+	rcv, err := receiver.New(config, receiver.WithHTTPClient(transmitter.Client), receiver.WithSessionTerminator(sessions), receiver.WithEventAction(notify, logout))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, eventType := range []string{"CaepCredentialChange", "CaepRiskLevelChange", "RiscAccountDisabled", "CaepSessionRevoked"} {
+		if response := rcv.PushHandler().Handle(ctx, secret, []byte(transmitter.Set(eventType, ssf.IssSub(idp, "alice")))); response.Status != 202 {
+			t.Fatalf("%s: %+v", eventType, response)
+		}
+	}
+	if len(sessions.asked) != 1 || len(sessions.terminated) != 1 || len(notified) != 1 || notified[0] != "CaepRiskLevelChange" ||
+		len(loggedOut) != 1 || loggedOut[0] != "RiscAccountDisabled" {
+		t.Fatalf("%d asked, %d terminated, %v notified, %v logged out", len(sessions.asked), len(sessions.terminated), notified, loggedOut)
+	}
+
+	// an action nobody has fails the start, and names the entry
+	_, err = receiver.New(config, receiver.WithHTTPClient(transmitter.Client), receiver.WithSessionTerminator(sessions))
+	if err == nil || !strings.Contains(err.Error(), "easyssf.receiver.event-actions.CaepRiskLevelChange") || !strings.Contains(err.Error(), `"notify"`) ||
+		!strings.Contains(err.Error(), "require-authentication") {
+		t.Fatal(err)
+	}
+}
+
+func TestEventActionsAreAppliedWithoutSessionTermination(t *testing.T) {
+	transmitter := ssftest.New()
+	compromised := "https://schemas.openid.net/secevent/wise/event-type/workload-compromised"
+	var log bytes.Buffer
+	config := pushConfig(transmitter)
+	// a receiver of workload events: no sessions, and a subject that is a URI
+	config.SessionTermination.Enabled = false
+	config.EventActions = map[string]string{compromised: "isolate", "CaepRiskLevelChange": "log", "CaepSessionRevoked": "terminate-session",
+		"RiscAccountDisabled": "logout-user"}
+	var isolated []string
+	isolate := receiver.EventActionFunc("isolate", func(_ context.Context, event ssf.Event, set *receiver.Context) error {
+		isolated = append(isolated, set.SubjectFor(event.EventType()).Identifier().Value())
+		return nil
+	})
+	rcv, err := receiver.New(config, receiver.WithHTTPClient(transmitter.Client), receiver.WithEventAction(isolate),
+		receiver.WithLogger(slog.New(slog.NewTextHandler(&log, nil))))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// an action for the sessions that cannot be applied is worth a word when the receiver starts:
+	// for what the configuration names, not for what a default says
+	if !strings.Contains(log.String(), "so the event does nothing") || !strings.Contains(log.String(), "event=RiscAccountDisabled action=logout-user") ||
+		strings.Contains(log.String(), "event=CaepSessionRevoked") {
+		t.Fatalf("no warning: %s", log.String())
+	}
+	workload := ssf.Claims{"format": "uri", "uri": "spiffe://trust.example/payments"}
+	for _, eventType := range []string{compromised, eventtypes.CaepRiskLevelChange, eventtypes.CaepSessionRevoked} {
+		if response := rcv.PushHandler().Handle(ctx, secret, []byte(transmitter.Set(eventType, workload))); response.Status != 202 {
+			t.Fatalf("%s: %+v", eventType, response)
+		}
+	}
+	if len(isolated) != 1 || isolated[0] != "spiffe://trust.example/payments" {
+		t.Fatalf("%v", isolated)
+	}
+	if !strings.Contains(log.String(), "event logged") || !strings.Contains(log.String(), "CaepRiskLevelChange") {
+		t.Fatalf("not logged: %s", log.String())
+	}
+}
+
 func TestUserAgentIsSentWhenConfigured(t *testing.T) {
 	transmitter := ssftest.New()
 	config := pushConfig(transmitter)
@@ -526,6 +660,243 @@ func TestNewSettingsBindFromJSON(t *testing.T) {
 	}
 	config.OAuth2.ClientAuthenticationMethod = "none"
 	if err := config.Validate(); err == nil || !strings.Contains(err.Error(), "client-authentication-method") {
+		t.Fatal(err)
+	}
+}
+
+// SsfReceiverAutoConfigurationTests of the starter: the age of a SET, the policies of the
+// application, the names of event types in a configuration, and issuers the stores cannot keep
+
+func oldSet(transmitter *ssftest.TestTransmitter, eventType string, age time.Duration) []byte {
+	claims := transmitter.SetClaims(eventType, alice(transmitter))
+	claims["iat"] = time.Now().Add(-age).Unix()
+	return []byte(transmitter.SignSET(claims))
+}
+
+func TestSETIsRefusedThatIsOlderThanTheConfigurationSays(t *testing.T) {
+	transmitter := ssftest.New()
+	config := pushConfig(transmitter)
+	document := `{"set-validation": {"max-age": "6h", "event-max-age": {"caep": "1h", "caepsessionrevoked": "5m"}}}`
+	if err := json.Unmarshal([]byte(document), &config); err != nil {
+		t.Fatal(err)
+	}
+	if config.SetValidation.MaxAge.Std() != 6*time.Hour || config.SetValidation.EventMaxAge["caep"].Std() != time.Hour || !config.SetValidation.RequireTypeHeader {
+		t.Fatalf("%+v", config.SetValidation)
+	}
+	rcv, err := receiver.New(config, receiver.WithHTTPClient(transmitter.Client))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, sent := range []struct {
+		eventType string
+		age       time.Duration
+		status    int
+	}{
+		{"CaepSessionRevoked", time.Minute, 202}, {"CaepSessionRevoked", 10 * time.Minute, 400},
+		{"CaepCredentialChange", 10 * time.Minute, 202}, {"CaepCredentialChange", 2 * time.Hour, 400},
+		{"RiscAccountDisabled", 2 * time.Hour, 202}, {"RiscAccountDisabled", 7 * time.Hour, 400},
+	} {
+		response := rcv.PushHandler().Handle(ctx, secret, oldSet(transmitter, sent.eventType, sent.age))
+		if response.Status != sent.status || (sent.status == 400 && !strings.Contains(string(response.Body), "invalid_request")) {
+			t.Fatalf("%s of %s: %+v %s", sent.eventType, sent.age, response, response.Body)
+		}
+	}
+	// nothing is refused by default: RFC 8417 does not limit the age of a SET
+	rcv, err = receiver.New(pushConfig(transmitter), receiver.WithHTTPClient(transmitter.Client))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if response := rcv.PushHandler().Handle(ctx, secret, oldSet(transmitter, "CaepSessionRevoked", 30*24*time.Hour)); response.Status != 202 {
+		t.Fatalf("%+v", response)
+	}
+}
+
+func TestAgeLimitForNothingFailsTheValidation(t *testing.T) {
+	transmitter := ssftest.New()
+	config := pushConfig(transmitter)
+	config.SetValidation.MaxAge = receiver.D(-time.Minute)
+	config.SetValidation.EventMaxAge = map[string]receiver.Duration{"CaepSessionRevokd": receiver.D(time.Minute), "risc": 0,
+		"VendorThing": receiver.D(time.Minute), "vendorother": receiver.D(time.Minute), "https://events.example/billing/": receiver.D(time.Minute)}
+	// an alias of the configuration is one, though it is registered only once the receiver is built
+	config.EventAliases = map[string]string{"VendorThing": "https://vendor.example/events/max-age-thing", "VendorOther": "https://vendor.example/events/max-age-other"}
+	err := config.Validate()
+	if err == nil {
+		t.Fatal("expected failures")
+	}
+	for _, expected := range []string{"easyssf.receiver.set-validation.max-age: must be positive",
+		"easyssf.receiver.set-validation.event-max-age.CaepSessionRevokd: 'CaepSessionRevokd' is no event type",
+		"easyssf.receiver.set-validation.event-max-age.risc: must be positive"} {
+		if !strings.Contains(err.Error(), expected) {
+			t.Fatalf("missing %q in %v", expected, err)
+		}
+	}
+	if strings.Contains(err.Error(), "VendorThing") || strings.Contains(err.Error(), "vendorother") || strings.Contains(err.Error(), "billing") {
+		t.Fatal(err)
+	}
+	// and of a transmitter with a name, under its own key
+	config = pushConfig(transmitter)
+	other := receiver.DefaultTransmitterConfig()
+	other.TransmitterIssuer, other.ExpectedAudience = "https://other.example", ssftest.Audience
+	other.SetValidation.EventMaxAge = map[string]receiver.Duration{"nothing": receiver.D(time.Minute)}
+	config.Transmitters = map[string]receiver.TransmitterConfig{"other": other}
+	if err := config.Validate(); err == nil || !strings.Contains(err.Error(), "easyssf.receiver.transmitters.other.set-validation.event-max-age.nothing") {
+		t.Fatal(err)
+	}
+}
+
+func TestVerifierATransmitterEndsUpWithIsHeldToThePoliciesOfTheReceiver(t *testing.T) {
+	transmitter := ssftest.New()
+	config := pushConfig(transmitter)
+	config.SetValidation.EventMaxAge = map[string]receiver.Duration{"CaepSessionRevoked": receiver.D(5 * time.Minute)}
+	var asked []string
+	noCredentialChanges := receiver.SETPolicyFunc(func(_ context.Context, token *ssf.EventToken) error {
+		asked = append(asked, token.JTI())
+		if _, ok := token.Events()[eventtypes.CaepCredentialChange]; ok {
+			return receiver.Rejected(receiver.AccessDenied, "No credential changes from this transmitter")
+		}
+		return nil
+	})
+	// a verifier of the application around the one of the receiver, put in by a customizer
+	var made receiver.Verifier
+	wrap := func(transmitter *receiver.Transmitter) {
+		made = transmitter.Verifier
+		transmitter.Verifier = wrapped{made}
+	}
+	for name, options := range map[string][]receiver.Option{
+		"the verifier of the receiver":  {receiver.WithSETPolicy(noCredentialChanges)},
+		"a verifier of the application": {receiver.WithSETPolicy(noCredentialChanges), receiver.WithTransmitterCustomizer(wrap)},
+	} {
+		asked = nil
+		rcv, err := receiver.New(config, append(options, receiver.WithHTTPClient(transmitter.Client))...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if response := rcv.PushHandler().Handle(ctx, secret, oldSet(transmitter, "CaepSessionRevoked", time.Minute)); response.Status != 202 {
+			t.Fatalf("%s: %+v", name, response)
+		}
+		// the age limit of the configuration comes first: the policy is not asked about a SET it refuses
+		if response := rcv.PushHandler().Handle(ctx, secret, oldSet(transmitter, "CaepSessionRevoked", time.Hour)); response.Status != 400 || len(asked) != 1 {
+			t.Fatalf("%s: %+v %v", name, response, asked)
+		}
+		response := rcv.PushHandler().Handle(ctx, secret, oldSet(transmitter, "CaepCredentialChange", time.Hour))
+		if response.Status != 400 || !strings.Contains(string(response.Body), "access_denied") || len(asked) != 2 {
+			t.Fatalf("%s: %+v %s %v", name, response, response.Body, asked)
+		}
+	}
+	// the verifier the receiver made says nothing of the age itself: it is asked once, by
+	// what the transmitter ended up with
+	if jwt, ok := made.(*receiver.JWTVerifier); !ok || len(jwt.Options().Policies) != 0 {
+		t.Fatalf("%T", made)
+	}
+}
+
+// wrapped is a verifier of an application around another one.
+type wrapped struct{ receiver.Verifier }
+
+func (w wrapped) KnowsIssuer(issuer string) bool {
+	return w.Verifier.(receiver.KnowsIssuer).KnowsIssuer(issuer)
+}
+
+func TestEventTypeOfAnEventActionIsFoundWhateverItsCaseIs(t *testing.T) {
+	sessionRevoked, credentialChange := eventtypes.CaepSessionRevoked, eventtypes.CaepCredentialChange
+	config := receiver.DefaultConfig()
+	// as EASYSSF_RECEIVER_EVENTACTIONS_CAEPSESSIONREVOKED=ignore arrives: it takes the default away
+	config.EventActions = map[string]string{"caepsessionrevoked": "ignore"}
+	if actions := config.ResolvedEventActions(); len(actions) != 1 || actions[credentialChange] != receiver.ActionLogoutUser {
+		t.Fatalf("%v", actions)
+	}
+	// and goes before an entry that writes the alias as it is, of a file for instance, and its URI
+	config.EventActions = map[string]string{"CaepSessionRevoked": "log", "CAEPSESSIONREVOKED": "require-authentication",
+		"CaepCredentialChange": "log", credentialChange: "ignore"}
+	if actions := config.ResolvedEventActions(); len(actions) != 1 || actions[sessionRevoked] != receiver.ActionRequireAuthentication {
+		t.Fatalf("%v", actions)
+	}
+	if err := config.Validate(); err == nil || strings.Contains(err.Error(), "event-actions") {
+		// the issuer is missing, nothing else
+		t.Fatal(err)
+	}
+	// an alias of the configuration, which is registered only once the receiver is built
+	config.EventAliases = map[string]string{"VendorDoorOpened": "https://vendor.example/events/door-opened"}
+	config.EventActions = map[string]string{"vendordooropened": "log"}
+	if actions := config.ResolvedEventActions(); actions["https://vendor.example/events/door-opened"] != receiver.ActionLog {
+		t.Fatalf("%v", actions)
+	}
+}
+
+func TestEventActionForNothingFailsTheValidation(t *testing.T) {
+	transmitter := ssftest.New()
+	config := pushConfig(transmitter)
+	config.EventActions = map[string]string{"CaepSessionRevokd": "ignore", "not a uri": "log", "CaepCredentialChange": "log"}
+	err := config.Validate()
+	if err == nil || !strings.Contains(err.Error(), "easyssf.receiver.event-actions.CaepSessionRevokd: 'CaepSessionRevokd' is no event type") ||
+		!strings.Contains(err.Error(), "easyssf.receiver.event-actions.not a uri") || strings.Contains(err.Error(), "event-actions.CaepCredentialChange") {
+		t.Fatal(err)
+	}
+	// and it is left out of what the events do, with the default in place
+	if actions := config.ResolvedEventActions(); len(actions) != 2 || actions[eventtypes.CaepSessionRevoked] != receiver.ActionTerminateSession {
+		t.Fatalf("%v", actions)
+	}
+	if _, err := receiver.New(config, receiver.WithHTTPClient(transmitter.Client)); err == nil {
+		t.Fatal("the receiver does not start")
+	}
+}
+
+// shortStore is a store that keeps short issuers only, as one in a database.
+type shortStore struct {
+	receiver.JTIDedupStore
+	receiver.PollAckStore
+	asked []string
+}
+
+func (s *shortStore) RequireStorableIssuer(issuer string) error {
+	s.asked = append(s.asked, issuer)
+	if len(issuer) > 40 {
+		return errors.New("An issuer of that length cannot be kept")
+	}
+	return nil
+}
+
+func TestIssuerTheStoresCannotKeepFailsTheStart(t *testing.T) {
+	transmitter := ssftest.New()
+	short := func() *shortStore {
+		return &shortStore{JTIDedupStore: receiver.NewInMemoryJTIDedupStore(10, time.Minute, time.Now), PollAckStore: receiver.NewInMemoryPollAckStore()}
+	}
+	store := short()
+	if _, err := receiver.New(pushConfig(transmitter), receiver.WithHTTPClient(transmitter.Client), receiver.WithDedupStore(store)); err != nil ||
+		len(store.asked) != 1 || store.asked[0] != transmitter.Issuer() {
+		t.Fatalf("%v %v", err, store.asked)
+	}
+	long := "https://other.example/" + strings.Repeat("t", 40)
+	// under the setting that names it, the default transmitter under transmitters.default as well
+	for _, name := range []string{"other", "default"} {
+		config := receiver.DefaultConfig()
+		other := receiver.DefaultTransmitterConfig()
+		other.TransmitterIssuer, other.ExpectedAudience = long, ssftest.Audience
+		config.Transmitters = map[string]receiver.TransmitterConfig{name: other}
+		_, err := receiver.New(config, receiver.WithHTTPClient(transmitter.Client), receiver.WithDedupStore(short()))
+		if err == nil || !strings.Contains(err.Error(), "easyssf.receiver.transmitters."+name+".transmitter-issuer: An issuer of that length cannot be kept") {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestIssuerTheStoresCannotKeepIsNotRefusedForAStoreThatIsNotUsed(t *testing.T) {
+	transmitter := ssftest.New()
+	config := receiver.DefaultConfig()
+	config.TransmitterIssuer, config.ExpectedAudience = "https://other.example/"+strings.Repeat("t", 40), ssftest.Audience
+	// the store for acknowledgements is there without a poller as well, and the one for
+	// processed SETs with de-duplication switched off
+	config.Dedup.Enabled = false
+	store := &shortStore{JTIDedupStore: receiver.NewInMemoryJTIDedupStore(10, time.Minute, time.Now), PollAckStore: receiver.NewInMemoryPollAckStore()}
+	rcv, err := receiver.New(config, receiver.WithHTTPClient(transmitter.Client), receiver.WithDedupStore(store), receiver.WithPollAckStore(store))
+	if err != nil || len(store.asked) != 0 || rcv.Transmitters()[0].Poller != nil {
+		t.Fatalf("%v %v", err, store.asked)
+	}
+	// a poller is known by the issuer in the store for acknowledgements
+	config.DeliveryMethod = "poll"
+	config.Poll.EndpointURL = "https://other.example/poll"
+	if _, err := receiver.New(config, receiver.WithHTTPClient(transmitter.Client), receiver.WithPollAckStore(store)); err == nil ||
+		!strings.Contains(err.Error(), "easyssf.receiver.transmitter-issuer") {
 		t.Fatal(err)
 	}
 }

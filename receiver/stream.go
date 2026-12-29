@@ -10,7 +10,6 @@ import (
 	"maps"
 	"net/http"
 	"net/url"
-	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -154,10 +153,11 @@ func (c *StreamClient) Stream(ctx context.Context, streamID string) (*ssf.Stream
 	return c.parseStream(body)
 }
 
-// CreateStream creates a stream (POST configuration_endpoint), see ssf.PushStream and
-// ssf.PollStream. It returns an IssuerMismatchError if the transmitter created the stream with
-// another issuer than its own; the stream must not be used then, delete it.
-func (c *StreamClient) CreateStream(ctx context.Context, stream *ssf.StreamConfiguration) (*ssf.StreamConfiguration, error) {
+// CreateStream creates a stream (POST configuration_endpoint) with what the receiver supplies
+// for it, see ssf.PushRequest and ssf.PollRequest. It returns an IssuerMismatchError if the
+// transmitter created the stream with another issuer than its own; the stream must not be used
+// then, delete it.
+func (c *StreamClient) CreateStream(ctx context.Context, stream *ssf.StreamRequest) (*ssf.StreamConfiguration, error) {
 	endpoint, err := c.configurationEndpoint(ctx)
 	if err != nil {
 		return nil, err
@@ -169,22 +169,23 @@ func (c *StreamClient) CreateStream(ctx context.Context, stream *ssf.StreamConfi
 	return c.parseStream(body)
 }
 
-// UpdateStream updates the given members of a stream (PATCH configuration_endpoint), the
-// others are left as they are.
-func (c *StreamClient) UpdateStream(ctx context.Context, streamID string, changes ssf.Claims) (*ssf.StreamConfiguration, error) {
+// UpdateStream updates the given members of a stream (PATCH configuration_endpoint): what the
+// request does not name stays as it is.
+func (c *StreamClient) UpdateStream(ctx context.Context, streamID string, changes *ssf.StreamRequest) (*ssf.StreamConfiguration, error) {
 	endpoint, err := c.configurationEndpoint(ctx)
 	if err != nil {
 		return nil, err
 	}
-	body, err := c.exchange(WithEndpoint(ctx, EndpointConfiguration), http.MethodPatch, endpoint, withStreamID(changes, streamID))
+	body, err := c.exchange(WithEndpoint(ctx, EndpointConfiguration), http.MethodPatch, endpoint, withStreamID(changes.Claims(), streamID))
 	if err != nil {
 		return nil, err
 	}
 	return c.parseStream(body)
 }
 
-// ReplaceStream replaces the configuration of a stream (PUT configuration_endpoint).
-func (c *StreamClient) ReplaceStream(ctx context.Context, streamID string, stream *ssf.StreamConfiguration) (*ssf.StreamConfiguration, error) {
+// ReplaceStream replaces what the receiver supplied for a stream (PUT configuration_endpoint):
+// what the request does not name is removed.
+func (c *StreamClient) ReplaceStream(ctx context.Context, streamID string, stream *ssf.StreamRequest) (*ssf.StreamConfiguration, error) {
 	endpoint, err := c.configurationEndpoint(ctx)
 	if err != nil {
 		return nil, err
@@ -368,7 +369,7 @@ func parseStatus(body []byte) (*ssf.StreamStatus, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &ssf.StreamStatus{StreamID: ssf.StringMember(claims, "stream_id"), Status: ssf.StringMember(claims, "status"), Reason: ssf.StringMember(claims, "reason")}, nil
+	return ssf.StreamStatusFrom(claims), nil
 }
 
 func parseObject(body []byte) (ssf.Claims, error) {
@@ -440,7 +441,8 @@ func (s *ReceiverStream) Audience() []string {
 // is not known or it is delivered otherwise.
 func (s *ReceiverStream) PollEndpointURL() *url.URL {
 	configuration := s.Configuration()
-	if configuration == nil || configuration.DeliveryMethodURI() != ssf.PollURI {
+	// also a stream whose delivery has the name the drafts before SSF 1.0 had for poll
+	if configuration == nil || !configuration.Delivery().IsPoll() {
 		return nil
 	}
 	return configuration.DeliveryEndpointURL()
@@ -694,7 +696,7 @@ type StreamRegistrar struct {
 	client     *StreamClient
 	stream     *ReceiverStream
 	existingID string
-	desired    *ssf.StreamConfiguration
+	desired    *ssf.StreamRequest
 
 	// lifecycle serializes Start and Stop, so that a Start waits for the deletes of a Stop
 	lifecycle sync.Mutex
@@ -744,8 +746,12 @@ func NewStreamRegistrarForExistingStream(client *StreamClient, stream *ReceiverS
 }
 
 // NewStreamRegistrarForManagedStream discovers, updates or creates the stream the receiver
-// wants (ssf.PushStream, ssf.PollStream) and makes it known through stream.
-func NewStreamRegistrarForManagedStream(client *StreamClient, stream *ReceiverStream, desired *ssf.StreamConfiguration) *StreamRegistrar {
+// wants (ssf.PushRequest, ssf.PollRequest) and makes it known through stream. It panics if
+// desired is nil or names no delivery, by which the stream is found.
+func NewStreamRegistrarForManagedStream(client *StreamClient, stream *ReceiverStream, desired *ssf.StreamRequest) *StreamRegistrar {
+	if desired == nil || desired.Delivery() == nil {
+		panic("receiver: the desired stream must name its delivery")
+	}
 	return &StreamRegistrar{client: client, stream: stream, desired: desired}
 }
 
@@ -1070,7 +1076,11 @@ func (r *StreamRegistrar) deletingStreams() map[string]struct{} {
 	return maps.Clone(r.deleting)
 }
 
-// registerManaged finds, updates or creates the stream and says whether it created it.
+// registerManaged finds, updates or creates the stream and says whether it created it. A stream
+// is the receiver's if its SETs go the same way (StreamDelivery.HasSameTargetAs), and it is
+// updated unless it is what the receiver asks for (StreamConfiguration.Satisfies): the delivery
+// of a push stream with an Authorization header is sent unless the transmitter returns that very
+// header, as are the properties a transmitter defines for itself.
 func (r *StreamRegistrar) registerManaged(ctx context.Context) (*ssf.StreamConfiguration, string, bool, error) {
 	streams, err := r.client.Streams(ctx)
 	if err != nil {
@@ -1078,13 +1088,13 @@ func (r *StreamRegistrar) registerManaged(ctx context.Context) (*ssf.StreamConfi
 	}
 	deleting := r.deletingStreams()
 	for _, existing := range streams {
-		if _, ok := deleting[existing.StreamID()]; ok || !hasDesiredDelivery(existing, r.desired) {
+		if _, ok := deleting[existing.StreamID()]; ok || !r.desired.Delivery().HasSameTargetAs(existing.Delivery()) {
 			continue
 		}
-		if hasDesiredEvents(existing, r.desired) && hasDesiredAuthorizationHeader(existing, r.desired) {
+		if existing.Satisfies(r.desired) {
 			return existing, "Using existing", false, nil
 		}
-		updated, err := r.client.UpdateStream(ctx, existing.StreamID(), changesFor(r.desired))
+		updated, err := r.client.UpdateStream(ctx, existing.StreamID(), r.desired)
 		return updated, "Updated", false, err
 	}
 	created, err := r.client.CreateStream(ctx, r.desired)
@@ -1103,76 +1113,9 @@ func (r *StreamRegistrar) registerManaged(ctx context.Context) (*ssf.StreamConfi
 	// the transmitter allows a single stream per receiver and it is configured differently
 	if StreamStatusOf(err) == http.StatusConflict && len(streams) == 1 {
 		if _, ok := deleting[streams[0].StreamID()]; !ok {
-			updated, err := r.client.UpdateStream(ctx, streams[0].StreamID(), changesFor(r.desired))
+			updated, err := r.client.UpdateStream(ctx, streams[0].StreamID(), r.desired)
 			return updated, "Updated", false, err
 		}
 	}
 	return nil, "", false, err
-}
-
-func hasDesiredEvents(stream, desired *ssf.StreamConfiguration) bool {
-	resolved := func(events []string) []string {
-		set := map[string]struct{}{}
-		for _, event := range events {
-			set[eventtypes.Resolve(event)] = struct{}{}
-		}
-		keys := make([]string, 0, len(set))
-		for key := range set {
-			keys = append(keys, key)
-		}
-		sort.Strings(keys)
-		return keys
-	}
-	have, want := resolved(stream.EventsRequested()), resolved(desired.EventsRequested())
-	if len(have) != len(want) {
-		return false
-	}
-	for i := range have {
-		if have[i] != want[i] {
-			return false
-		}
-	}
-	return true
-}
-
-func hasDesiredDelivery(stream, desired *ssf.StreamConfiguration) bool {
-	if stream.DeliveryMethodURI() != desired.DeliveryMethodURI() {
-		return false
-	}
-	if stream.DeliveryMethodURI() == ssf.PollURI {
-		return true
-	}
-	have, want := stream.DeliveryEndpointURL(), desired.DeliveryEndpointURL()
-	if have == nil || want == nil {
-		return have == want
-	}
-	return have.String() == want.String()
-}
-
-// hasDesiredAuthorizationHeader reports whether the transmitter is known to send the
-// Authorization header the receiver expects with a push (SSF 1.0, section 8.1.1,
-// authorization_header of the delivery). A transmitter that does not return the header, as it is
-// a secret, leaves that open: the delivery is sent again then, a header that was changed since
-// the stream was created would otherwise never reach the transmitter and every push would be
-// answered with 401.
-func hasDesiredAuthorizationHeader(stream, desired *ssf.StreamConfiguration) bool {
-	want := deliveryAuthorizationHeader(desired)
-	return want == "" || want == deliveryAuthorizationHeader(stream)
-}
-
-func deliveryAuthorizationHeader(stream *ssf.StreamConfiguration) string {
-	header, _ := ssf.ObjectMember(stream.Claims(), "delivery")["authorization_header"].(string)
-	return header
-}
-
-func changesFor(desired *ssf.StreamConfiguration) ssf.Claims {
-	requested := make([]any, 0, len(desired.EventsRequested()))
-	for _, event := range desired.EventsRequested() {
-		requested = append(requested, event)
-	}
-	changes := ssf.Claims{"delivery": desired.Claims()["delivery"], "events_requested": requested}
-	if description := desired.Description(); description != "" {
-		changes["description"] = description
-	}
-	return changes
 }
