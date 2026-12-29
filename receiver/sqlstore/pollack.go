@@ -2,16 +2,14 @@ package sqlstore
 
 import (
 	"context"
-	"fmt"
-	"strings"
 	"sync"
 	"time"
 
 	"github.com/easyssf/easyssf-go/receiver"
 )
 
-// MaxDescriptionLength is the length the ERROR_DESCRIPTION column holds; longer descriptions
-// are cut.
+// MaxDescriptionLength is the length the ERROR_DESCRIPTION column holds, in UTF-16 code units
+// as the Java library counts them; longer descriptions are cut.
 const MaxDescriptionLength = 1024
 
 // DefaultDeleteBatchSize is how many entries one DELETE removes by default; databases limit the
@@ -26,6 +24,12 @@ const DefaultDeleteBatchSize = 100
 // Entries a transmitter never accepts are forgotten after the Retention (DefaultRetention by
 // default): the store deletes them when it is written to, at most once a minute, and
 // PurgeExpired does so on demand.
+//
+// The description of an error is text for a person, which may quote what the transmitter sent:
+// it is kept without U+0000, which PostgreSQL takes in no text column, and without bytes that
+// are not UTF-8, each replaced by U+FFFD, and cut to MaxDescriptionLength without half a
+// character. The jti is kept as it is: a jti no column keeps is not for this store, the poller
+// reports it from memory.
 type PollAckStore struct {
 	// Retention is how long an entry the transmitter does not accept is kept; DefaultRetention
 	// if zero.
@@ -41,7 +45,7 @@ type PollAckStore struct {
 	table         string
 	insert        string
 	selectPending string
-	deletePrefix  string
+	deleteAcks    func(jtis int) string
 	count         string
 	deleteExpired string
 	mu            sync.Mutex
@@ -50,15 +54,16 @@ type PollAckStore struct {
 
 // NewPollAckStore is a store on the table with the given prefix.
 func NewPollAckStore(ops *Operations, prefix string) *PollAckStore {
-	table := PollAckTable(prefix)
+	return NewPollAckStoreWithStatements(ops, NewStoreStatements(prefix))
+}
+
+// NewPollAckStoreWithStatements is a store that runs the given statements, for an installation
+// with statements of its own, see StoreStatements.
+func NewPollAckStoreWithStatements(ops *Operations, statements StoreStatements) *PollAckStore {
 	return &PollAckStore{
-		ops: ops, prefix: prefix, table: table,
-		insert: fmt.Sprintf("INSERT INTO %s (ISSUER, JTI, ERROR_CODE, ERROR_DESCRIPTION, RECORDED_AT) VALUES (?, ?, ?, ?, ?)", table),
-		// the limit is applied by reading no further, the SQL for it differs between databases
-		selectPending: fmt.Sprintf("SELECT JTI, ERROR_CODE, ERROR_DESCRIPTION FROM %s WHERE ISSUER = ? ORDER BY RECORDED_AT, JTI", table),
-		deletePrefix:  fmt.Sprintf("DELETE FROM %s WHERE ISSUER = ? AND JTI IN (", table),
-		count:         fmt.Sprintf("SELECT COUNT(*) FROM %s WHERE ISSUER = ?", table),
-		deleteExpired: fmt.Sprintf("DELETE FROM %s WHERE RECORDED_AT < ?", table),
+		ops: ops, prefix: statements.TablePrefix, table: PollAckTable(statements.TablePrefix),
+		insert: statements.PollAckInsert, selectPending: statements.PollAckSelect, deleteAcks: statements.PollAckDelete,
+		count: statements.PollAckCount, deleteExpired: statements.PollAckDeleteExpired,
 	}
 }
 
@@ -75,13 +80,24 @@ func (s *PollAckStore) now() time.Time {
 	return s.Clock()
 }
 
-// PrepareTable makes sure the table exists, see PrepareTable of the package.
+// PrepareTable makes sure the table exists, compares identifiers exactly and keeps Unicode in
+// the description of an error, see PrepareTable of the package.
 func (s *PollAckStore) PrepareTable(ctx context.Context, create bool, hint string) error {
 	return PrepareTable(ctx, s.ops, s.table, CreatePollAckTable(s.prefix), nil, create, hint)
 }
 
+// RequireStorableIssuer implements receiver.StorableIssuerChecker: an issuer, or a poll endpoint
+// a poller is known by, of more than MaxIdentifierLength characters is refused, see
+// RequireStorableIssuer.
+func (s *PollAckStore) RequireStorableIssuer(issuer string) error {
+	return RequireStorableIssuer(s.ops, issuer, s.table)
+}
+
 // Record implements receiver.PollAckStore.
 func (s *PollAckStore) Record(ctx context.Context, issuer string, ack receiver.PendingAck) error {
+	if err := s.RequireStorableIssuer(issuer); err != nil {
+		return err
+	}
 	now := s.now()
 	s.mu.Lock()
 	due := s.nextCleanup.IsZero() || now.After(s.nextCleanup)
@@ -95,11 +111,8 @@ func (s *PollAckStore) Record(ctx context.Context, issuer string, ack receiver.P
 	if ack.IsError() {
 		code = string(ack.Error)
 		if ack.Description != "" {
-			runes := []rune(ack.Description)
-			if len(runes) > MaxDescriptionLength {
-				runes = runes[:MaxDescriptionLength]
-			}
-			description = string(runes)
+			// replaced first: a byte that is not UTF-8 counts as the one character it becomes
+			description = cut(storable(ack.Description), MaxDescriptionLength)
 		}
 	}
 	_, err := s.ops.Update(ctx, s.insert, issuer, ack.JTI, code, description, millis(now))
@@ -113,6 +126,9 @@ func (s *PollAckStore) Record(ctx context.Context, issuer string, ack receiver.P
 
 // Pending implements receiver.PollAckStore.
 func (s *PollAckStore) Pending(ctx context.Context, issuer string, limit int) ([]receiver.PendingAck, error) {
+	if err := s.RequireStorableIssuer(issuer); err != nil {
+		return nil, err
+	}
 	rows, err := s.ops.Query(ctx, s.selectPending, limit, issuer)
 	if err != nil {
 		return nil, err
@@ -126,6 +142,9 @@ func (s *PollAckStore) Pending(ctx context.Context, issuer string, limit int) ([
 
 // Remove implements receiver.PollAckStore.
 func (s *PollAckStore) Remove(ctx context.Context, issuer string, jtis []string) error {
+	if err := s.RequireStorableIssuer(issuer); err != nil {
+		return err
+	}
 	batch := s.DeleteBatchSize
 	if batch <= 0 {
 		batch = DefaultDeleteBatchSize
@@ -137,8 +156,7 @@ func (s *PollAckStore) Remove(ctx context.Context, issuer string, jtis []string)
 		for _, jti := range chunk {
 			args = append(args, jti)
 		}
-		sql := s.deletePrefix + strings.TrimSuffix(strings.Repeat("?, ", len(chunk)), ", ") + ")"
-		if _, err := s.ops.Update(ctx, sql, args...); err != nil {
+		if _, err := s.ops.Update(ctx, s.deleteAcks(len(chunk)), args...); err != nil {
 			return err
 		}
 	}
@@ -147,6 +165,9 @@ func (s *PollAckStore) Remove(ctx context.Context, issuer string, jtis []string)
 
 // Size implements receiver.PollAckStore.
 func (s *PollAckStore) Size(ctx context.Context, issuer string) (int, error) {
+	if err := s.RequireStorableIssuer(issuer); err != nil {
+		return 0, err
+	}
 	rows, err := s.ops.Query(ctx, s.count, 1, issuer)
 	if err != nil || len(rows) == 0 {
 		return 0, err

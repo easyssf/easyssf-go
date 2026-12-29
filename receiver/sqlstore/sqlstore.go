@@ -8,12 +8,19 @@
 // timestamps as milliseconds since the epoch, no vendor syntax; a result limit is applied by
 // reading no further, never with LIMIT. The Dialect rewrites the placeholders for PostgreSQL,
 // which database/sql does not do, and tells a duplicate key from other failures. SQLite
-// (modernc.org/sqlite, no cgo), PostgreSQL (pgx stdlib) and MySQL (go-sql-driver) are known;
-// another database gets a Dialect of its own.
+// (modernc.org/sqlite, no cgo), PostgreSQL (pgx stdlib), MySQL and MariaDB (go-sql-driver) are
+// known; another database gets a Dialect of its own.
+//
+// The tables keep identifiers: the issuer and the jti of a SET, the id of a session, a subject.
+// These are compared exactly, a jti is case-sensitive (RFC 7519, section 4.1.7). The default
+// collations of MySQL and MariaDB compare without regard to case or accents and would take two
+// of them for one, so the stores refuse such a table (RequireExactIdentifiers); Migrate and the
+// scripts schema-mysql.sql and schema-mariadb.sql change it. The schema has versions: Migrate
+// applies the numbered scripts of migration/ and notes them in EASYSSF_SCHEMA_VERSION.
 //
 //	ops := sqlstore.NewOperations(db, sqlstore.PostgreSQL)
 //	stores := sqlstore.NewStores(ops, config)
-//	if err := stores.PrepareTables(ctx); err != nil { ... }   // checks or creates the tables, per easyssf.receiver.data
+//	if err := stores.PrepareTables(ctx); err != nil { ... }   // checks or migrates the tables, per easyssf.receiver.data
 //	cleanup := stores.Cleanup()                               // purges expired rows every data.cleanup-interval
 //	cleanup.Start(ctx)
 //	rcv, err := receiver.New(config, stores.Options()...)
@@ -26,6 +33,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -43,6 +51,15 @@ type DB interface {
 type Dialect struct {
 	// Name is the name of the database, for messages.
 	Name string
+	// ProductName is the name of the database product, as a JDBC driver reports it: SQLite,
+	// PostgreSQL, MySQL, MariaDB. It chooses the statements where they differ between
+	// databases, see Operations.DatabaseProductName.
+	ProductName string
+	// ServerVersion, if set, is a query that returns the version of the server in one row and
+	// one column. MySQL and MariaDB share a driver and differ in their collations: the version
+	// of a MariaDB server names it ("11.8.2-MariaDB-ubu2404"), and the product name follows
+	// what the server says rather than what the application chose.
+	ServerVersion string
 	// Placeholder is the placeholder of the n-th argument (1-based): "?" or "$n".
 	Placeholder func(n int) string
 	// IsDuplicateKey reports whether an error of the driver says that an insert violated a
@@ -105,23 +122,29 @@ func missingByStateOrMessage(err error) bool {
 // The known dialects.
 var (
 	// SQLite is modernc.org/sqlite (and mattn/go-sqlite3): ? placeholders, embedded.
-	SQLite = Dialect{Name: "sqlite", Placeholder: questionMark, IsDuplicateKey: duplicateByStateOrMessage, IsMissingTable: missingByStateOrMessage, Embedded: true}
+	SQLite = Dialect{Name: "sqlite", ProductName: "SQLite", Placeholder: questionMark, IsDuplicateKey: duplicateByStateOrMessage, IsMissingTable: missingByStateOrMessage, Embedded: true}
 	// PostgreSQL is pgx (stdlib) and lib/pq: $1, $2, ... placeholders.
-	PostgreSQL = Dialect{Name: "postgres", Placeholder: dollar, IsDuplicateKey: duplicateByStateOrMessage, IsMissingTable: missingByStateOrMessage}
-	// MySQL is go-sql-driver/mysql, for MySQL and MariaDB: ? placeholders.
-	MySQL = Dialect{Name: "mysql", Placeholder: questionMark, IsDuplicateKey: duplicateByStateOrMessage, IsMissingTable: missingByStateOrMessage}
+	PostgreSQL = Dialect{Name: "postgres", ProductName: "PostgreSQL", Placeholder: dollar, IsDuplicateKey: duplicateByStateOrMessage, IsMissingTable: missingByStateOrMessage}
+	// MySQL is go-sql-driver/mysql on a MySQL server: ? placeholders. On a MariaDB server the
+	// product name is MariaDB all the same, the server is asked.
+	MySQL = Dialect{Name: "mysql", ProductName: "MySQL", ServerVersion: "SELECT VERSION()", Placeholder: questionMark, IsDuplicateKey: duplicateByStateOrMessage, IsMissingTable: missingByStateOrMessage}
+	// MariaDB is go-sql-driver/mysql on a MariaDB server: ? placeholders. The two differ in
+	// the collation that compares identifiers exactly, see ExactIdentifierStatements.
+	MariaDB = Dialect{Name: "mariadb", ProductName: "MariaDB", ServerVersion: "SELECT VERSION()", Placeholder: questionMark, IsDuplicateKey: duplicateByStateOrMessage, IsMissingTable: missingByStateOrMessage}
 )
 
 // DialectFor is the dialect for a driver name as given to sql.Open (sqlite, sqlite3, pgx,
-// postgres, mysql); ok is false for an unknown driver.
+// postgres, mysql, mariadb); ok is false for an unknown driver.
 func DialectFor(driverName string) (dialect Dialect, ok bool) {
 	switch strings.ToLower(driverName) {
 	case "sqlite", "sqlite3":
 		return SQLite, true
 	case "pgx", "postgres", "postgresql":
 		return PostgreSQL, true
-	case "mysql", "mariadb":
+	case "mysql":
 		return MySQL, true
+	case "mariadb":
+		return MariaDB, true
 	}
 	return Dialect{}, false
 }
@@ -212,6 +235,10 @@ func (r Row) IsNull(index int) bool { return index >= len(r) || r[index] == nil 
 type Operations struct {
 	db      DB
 	dialect Dialect
+
+	mu      sync.Mutex
+	product string
+	asked   bool
 }
 
 // NewOperations runs the statements on db with the dialect.
@@ -233,6 +260,39 @@ func (o *Operations) Dialect() Dialect { return o.dialect }
 
 // DB is the database the statements run on.
 func (o *Operations) DB() DB { return o.db }
+
+// DatabaseProductName is the name of the database product: SQLite, PostgreSQL, MySQL or
+// MariaDB for the known dialects, the ProductName of another, "" if it has none. It chooses
+// the statements where the databases differ: the collation that compares identifiers exactly
+// (ExactIdentifierStatements) and the variant of a migration script. Where the dialect has a
+// ServerVersion query the server is asked, once: go-sql-driver/mysql connects to MySQL and
+// MariaDB alike, and MariaDB does not know the collation of MySQL.
+func (o *Operations) DatabaseProductName(ctx context.Context) (string, error) {
+	if o.dialect.ServerVersion == "" {
+		return o.dialect.ProductName, nil
+	}
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.asked {
+		return o.product, nil
+	}
+	rows, err := o.Query(ctx, o.dialect.ServerVersion, 1)
+	if err != nil {
+		return "", err
+	}
+	o.product = o.dialect.ProductName
+	if len(rows) > 0 {
+		switch version := strings.ToLower(rows[0].String(0)); {
+		case strings.Contains(version, "mariadb"):
+			o.product = "MariaDB"
+		case o.product == "MariaDB":
+			// a MySQL server behind the dialect of MariaDB
+			o.product = "MySQL"
+		}
+	}
+	o.asked = true
+	return o.product, nil
+}
 
 // IsEmbeddedDatabase reports whether the database is an embedded one (SQLite).
 func (o *Operations) IsEmbeddedDatabase() bool { return o.dialect.Embedded }

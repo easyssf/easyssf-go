@@ -1,8 +1,9 @@
 package sqlstore_test
 
 // AbstractJdbcSsfStoresTests and DataSourceSsfJdbcOperationsTests of the Java library, on SQLite
-// always, and on PostgreSQL and MySQL when EASYSSF_DATABASE_TESTS=true and EASYSSF_POSTGRES_URL
-// / EASYSSF_MYSQL_URL name the databases.
+// always, and on PostgreSQL, MySQL and MariaDB when EASYSSF_DATABASE_TESTS=true and
+// EASYSSF_POSTGRES_URL / EASYSSF_MYSQL_URL / EASYSSF_MARIADB_URL name the databases. The tests
+// of the schema, its versions and the identifiers are in schema_test.go.
 
 import (
 	"context"
@@ -13,6 +14,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	_ "github.com/go-sql-driver/mysql"
 	_ "github.com/jackc/pgx/v5/stdlib"
@@ -46,18 +48,38 @@ func (c *testClock) Advance(d time.Duration) {
 	c.now = c.now.Add(d)
 }
 
-// sharedDatabases serialises the tests on PostgreSQL and MySQL: go test runs the tests of a
-// package in parallel only when asked, but the databases are shared by all of them, each
+// sharedDatabases serialises the tests on PostgreSQL, MySQL and MariaDB: go test runs the tests
+// of a package in parallel only when asked, but the databases are shared by all of them, each
 // dropping and creating the same tables. SQLite is in memory and private to the test.
 var sharedDatabases sync.Mutex
 
 type database struct {
 	name string
 	ops  *sqlstore.Operations
+	// inexact are column types that take two identifiers for one on this database
+	inexact []string
 }
 
-// databases are every database the tests run on: SQLite in memory always, the others when opted
-// in.
+// product is the name of the database product.
+func (d database) product(t *testing.T) string {
+	t.Helper()
+	product, err := d.ops.DatabaseProductName(ctx)
+	must(t, err)
+	return product
+}
+
+// changeable says whether the library has the statements that make a table of this database
+// compare identifiers exactly.
+func (d database) changeable(t *testing.T) bool {
+	product := d.product(t)
+	return product == "MySQL" || product == "MariaDB"
+}
+
+var testTables = []string{"EASYSSF_PROCESSED_SET", "EASYSSF_REVOCATION", "EASYSSF_POLL_ACK", "EASYSSF_SCHEMA_VERSION",
+	"X_PROCESSED_SET", "MY_PROCESSED_SET", "MY_REVOCATION", "MY_POLL_ACK", "MY_SCHEMA_VERSION"}
+
+// databases are every database the tests run on, each empty: SQLite in memory always, the
+// others when opted in.
 func databases(t *testing.T) []database {
 	t.Helper()
 	sqlite, err := sql.Open("sqlite", ":memory:")
@@ -66,7 +88,8 @@ func databases(t *testing.T) []database {
 	}
 	sqlite.SetMaxOpenConns(1)
 	t.Cleanup(func() { sqlite.Close() })
-	all := []database{{"sqlite", sqlstore.NewOperations(sqlite, sqlstore.SQLite)}}
+	// NOCASE folds the letters of ASCII, RTRIM ignores trailing spaces
+	all := []database{{"sqlite", sqlstore.NewOperations(sqlite, sqlstore.SQLite), []string{"VARCHAR(255) COLLATE NOCASE", "VARCHAR(255) COLLATE RTRIM"}}}
 	if os.Getenv("EASYSSF_DATABASE_TESTS") != "true" {
 		return all
 	}
@@ -75,7 +98,27 @@ func databases(t *testing.T) []database {
 	for _, candidate := range []struct {
 		name, driver, env string
 		dialect           sqlstore.Dialect
-	}{{"postgres", "pgx", "EASYSSF_POSTGRES_URL", sqlstore.PostgreSQL}, {"mysql", "mysql", "EASYSSF_MYSQL_URL", sqlstore.MySQL}} {
+		inexact           []string
+	}{
+		// a collation that ignores case, and one that is sensitive to case and accents but takes
+		// the two ways to write a letter with an accent for the same
+		{"postgres", "pgx", "EASYSSF_POSTGRES_URL", sqlstore.PostgreSQL, []string{"VARCHAR(255) COLLATE EASYSSF_IGNORES_CASE", "VARCHAR(255) COLLATE EASYSSF_UNICODE"}},
+		// the default collation of MySQL 8, named so that the test does not depend on the one of
+		// the server; the binary one of MySQL 5.7, which ignores trailing spaces; one that is
+		// sensitive to case and accents, but takes the two ways to write a letter with an accent
+		// for the same; and the character sets of an old installation, which do not keep every
+		// identifier: latin1 cannot be compared with one outside of it, ascii does not keep the
+		// accent of the probe, utf8mb3 no character outside of the Basic Multilingual Plane
+		{"mysql", "mysql", "EASYSSF_MYSQL_URL", sqlstore.MySQL, []string{
+			"VARCHAR(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci", "VARCHAR(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin",
+			"VARCHAR(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_as_cs", "VARCHAR(255) CHARACTER SET latin1 COLLATE latin1_bin",
+			"VARCHAR(255) CHARACTER SET ascii COLLATE ascii_bin", "VARCHAR(255) CHARACTER SET utf8mb3 COLLATE utf8mb3_bin"}},
+		// the same for MariaDB, whose default collation before 11.5 is utf8mb4_general_ci
+		{"mariadb", "mysql", "EASYSSF_MARIADB_URL", sqlstore.MariaDB, []string{
+			"VARCHAR(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci", "VARCHAR(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin",
+			"VARCHAR(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_uca1400_nopad_as_cs", "VARCHAR(255) CHARACTER SET latin1 COLLATE latin1_bin",
+			"VARCHAR(255) CHARACTER SET ascii COLLATE ascii_bin", "VARCHAR(255) CHARACTER SET utf8mb3 COLLATE utf8mb3_nopad_bin"}},
+	} {
 		url := os.Getenv(candidate.env)
 		if url == "" {
 			continue
@@ -86,14 +129,21 @@ func databases(t *testing.T) []database {
 		}
 		t.Cleanup(func() { db.Close() })
 		ops := sqlstore.NewOperations(db, candidate.dialect)
-		for _, table := range []string{"EASYSSF_PROCESSED_SET", "EASYSSF_REVOCATION", "EASYSSF_POLL_ACK", "X_PROCESSED_SET"} {
-			_ = ops.Execute(ctx, "DROP TABLE "+table)
+		for _, table := range testTables {
+			must(t, ops.Execute(ctx, "DROP TABLE IF EXISTS "+table))
 		}
-		all = append(all, database{candidate.name, ops})
+		if candidate.name == "postgres" {
+			// PostgreSQL compares exactly unless a column is given a collation that does not
+			must(t, ops.Execute(ctx, "CREATE COLLATION IF NOT EXISTS EASYSSF_IGNORES_CASE (provider = icu, locale = 'und-u-ks-level1', deterministic = false)"))
+			must(t, ops.Execute(ctx, "CREATE COLLATION IF NOT EXISTS EASYSSF_UNICODE (provider = icu, locale = 'und', deterministic = false)"))
+		}
+		all = append(all, database{candidate.name, ops, candidate.inexact})
 	}
 	return all
 }
 
+// createTables creates the tables as a fresh installation has them: schema.sql, and what MySQL
+// and MariaDB need on top, schema-mysql.sql and schema-mariadb.sql.
 func createTables(t *testing.T, ops *sqlstore.Operations) {
 	t.Helper()
 	for _, statement := range sqlstore.Statements(sqlstore.SchemaSQL) {
@@ -101,6 +151,40 @@ func createTables(t *testing.T, ops *sqlstore.Operations) {
 			t.Fatal(err)
 		}
 	}
+	for _, table := range []string{"EASYSSF_PROCESSED_SET", "EASYSSF_REVOCATION", "EASYSSF_POLL_ACK"} {
+		migrateIdentifiers(t, ops, table)
+	}
+}
+
+// migrateIdentifiers makes a table compare identifiers exactly, where the database needs
+// statements for that.
+func migrateIdentifiers(t *testing.T, ops *sqlstore.Operations, table string) {
+	t.Helper()
+	product, err := ops.DatabaseProductName(ctx)
+	must(t, err)
+	for _, statement := range sqlstore.ExactIdentifierStatements(table, product) {
+		must(t, ops.Execute(ctx, statement))
+	}
+}
+
+// script is a migration script by its file name.
+func script(t *testing.T, name string) string {
+	t.Helper()
+	for _, candidate := range sqlstore.MigrationScripts {
+		if candidate.Name == name {
+			return candidate.SQL
+		}
+	}
+	t.Fatalf("no migration script %s", name)
+	return ""
+}
+
+func count(t *testing.T, ops *sqlstore.Operations, table string) int64 {
+	t.Helper()
+	rows, err := ops.Query(ctx, "SELECT COUNT(*) FROM "+table, 1)
+	must(t, err)
+	n, _ := rows[0].Int64(0)
+	return n
 }
 
 func token(jti string) *ssf.EventToken {
@@ -134,11 +218,12 @@ func TestSchemaFileMatchesTheStatementsThatCreateTheTables(t *testing.T) {
 	if strings.Join(actual, "\n") != strings.Join(expected, "\n") {
 		t.Fatalf("schema.sql differs from the statements:\n%v\n%v", actual, expected)
 	}
-	if sqlstore.Migrations[0].Name != "V0_1_0__processed_sets_and_revocations.sql" {
-		t.Fatal("oldest first")
+	if sqlstore.MigrationScripts[0].Name != "V0_1_0__processed_sets_and_revocations.sql" || len(sqlstore.MigrationScripts) != 7 {
+		t.Fatalf("oldest first: %v", sqlstore.MigrationScripts)
 	}
-	for _, migration := range sqlstore.Migrations {
-		if len(sqlstore.Statements(migration.SQL)) == 0 {
+	for _, migration := range sqlstore.MigrationScripts {
+		// nothing to run where identifiers are compared exactly by default
+		if len(sqlstore.Statements(migration.SQL)) == 0 && migration.Name != "V2__exact_identifiers.sql" {
 			t.Fatal(migration.Name)
 		}
 	}
@@ -160,6 +245,9 @@ func TestPlaceholdersAreRewrittenForPostgresOnly(t *testing.T) {
 	if dialect, ok := sqlstore.DialectFor("pgx"); !ok || dialect.Name != "postgres" {
 		t.Fatal("pgx")
 	}
+	if dialect, ok := sqlstore.DialectFor("mariadb"); !ok || dialect.Name != "mariadb" || dialect.ProductName != "MariaDB" {
+		t.Fatal("mariadb")
+	}
 	if _, ok := sqlstore.DialectFor("oracle"); ok {
 		t.Fatal("unknown")
 	}
@@ -167,42 +255,43 @@ func TestPlaceholdersAreRewrittenForPostgresOnly(t *testing.T) {
 
 func TestMigrationScriptsLeadToTheCurrentSchema(t *testing.T) {
 	for _, db := range databases(t) {
-		for _, migration := range sqlstore.Migrations {
-			for _, statement := range sqlstore.Statements(migration.SQL) {
+		for _, name := range []string{"V0_1_0__processed_sets_and_revocations.sql", "V0_3_0__dedup_state_and_poll_acks.sql", "V0_4_0__state_changed_at.sql"} {
+			for _, statement := range sqlstore.Statements(script(t, name)) {
 				if err := db.ops.Execute(ctx, statement); err != nil {
 					t.Fatalf("%s: %v", db.name, err)
 				}
 			}
 		}
+		// what MySQL and MariaDB need on top, schema-mysql.sql and schema-mariadb.sql
+		for _, table := range []string{"EASYSSF_PROCESSED_SET", "EASYSSF_REVOCATION", "EASYSSF_POLL_ACK"} {
+			migrateIdentifiers(t, db.ops, table)
+		}
 		if missing := sqlstore.MissingUpgrades(ctx, db.ops, "EASYSSF_PROCESSED_SET", sqlstore.ProcessedSetUpgrades(prefix)); len(missing) != 0 {
 			t.Fatalf("%s: %v", db.name, missing)
 		}
-		for _, table := range []string{"EASYSSF_REVOCATION", "EASYSSF_POLL_ACK"} {
-			if exists, err := db.ops.TableExists(ctx, table); err != nil || !exists {
-				t.Fatalf("%s: %v", db.name, err)
-			}
-		}
-		// the stores work on the migrated tables
-		store := sqlstore.NewJTIDedupStore(db.ops, prefix)
-		must(t, store.PrepareTable(ctx, false, ""))
-		if !claimState(t, store, token("1")).IsGranted() {
-			t.Fatal(db.name)
-		}
+		// every table has every column of this release: nothing to create or upgrade, and the
+		// stores work on the migrated tables
+		assertStoresWork(t, db, prefix, false)
 	}
 }
 
 func TestMissingColumnsAreAddedWhereTablesMayBeCreatedAndReportedOtherwise(t *testing.T) {
 	for _, db := range databases(t) {
 		// the table of 0.1.0
-		for _, statement := range sqlstore.Statements(sqlstore.Migrations[0].SQL) {
+		for _, statement := range sqlstore.Statements(script(t, "V0_1_0__processed_sets_and_revocations.sql")) {
 			must(t, db.ops.Execute(ctx, statement))
 		}
+		migrateIdentifiers(t, db.ops, "EASYSSF_PROCESSED_SET")
 		store := sqlstore.NewJTIDedupStore(db.ops, prefix)
 		err := store.PrepareTable(ctx, false, "do something")
-		if err == nil || !strings.Contains(err.Error(), "predates this release") || !strings.Contains(err.Error(), "STATE") ||
-			!strings.Contains(err.Error(), "RENAME COLUMN") || !strings.Contains(err.Error(), "do something") {
+		if err == nil || !strings.Contains(err.Error(), "predates this release") || !strings.Contains(err.Error(), "[STATE, STATE_CHANGED_AT]") ||
+			!strings.Contains(err.Error(), "ALTER TABLE EASYSSF_PROCESSED_SET ADD STATE") ||
+			!strings.Contains(err.Error(), "RENAME COLUMN PROCESSED_AT TO STATE_CHANGED_AT") || !strings.Contains(err.Error(), "migration/") ||
+			!strings.Contains(err.Error(), "do something") {
 			t.Fatalf("%s: %v", db.name, err)
 		}
+		must(t, store.PrepareTable(ctx, true, ""))
+		// repeatable
 		must(t, store.PrepareTable(ctx, true, ""))
 		if missing := sqlstore.MissingUpgrades(ctx, db.ops, "EASYSSF_PROCESSED_SET", sqlstore.ProcessedSetUpgrades(prefix)); len(missing) != 0 {
 			t.Fatalf("%s: %v", db.name, missing)
@@ -210,20 +299,37 @@ func TestMissingColumnsAreAddedWhereTablesMayBeCreatedAndReportedOtherwise(t *te
 		if !claimState(t, store, token("1")).IsGranted() {
 			t.Fatal(db.name)
 		}
+		// the index moved with the column: the retention purge still uses it
+		if rows, err := db.ops.Query(ctx, "SELECT STATE_CHANGED_AT FROM EASYSSF_PROCESSED_SET", -1); err != nil || len(rows) != 1 {
+			t.Fatalf("%s: %v %v", db.name, rows, err)
+		}
 	}
 }
 
 func TestTableOf030IsUpgradedByRenamingTheColumn(t *testing.T) {
 	for _, db := range databases(t) {
-		for _, migration := range sqlstore.Migrations[:2] {
-			for _, statement := range sqlstore.Statements(migration.SQL) {
+		for _, name := range []string{"V0_1_0__processed_sets_and_revocations.sql", "V0_3_0__dedup_state_and_poll_acks.sql"} {
+			for _, statement := range sqlstore.Statements(script(t, name)) {
 				must(t, db.ops.Execute(ctx, statement))
 			}
 		}
-		_, err := db.ops.Update(ctx, "INSERT INTO EASYSSF_PROCESSED_SET (ISSUER, JTI, PROCESSED_AT, STATE) VALUES (?, ?, ?, ?)", "https://t.example", "old", time.Now().UnixMilli(), "PROCESSED")
+		migrateIdentifiers(t, db.ops, "EASYSSF_PROCESSED_SET")
+		// a row of the old release keeps its timestamp under the new name (and within the
+		// retention)
+		processedAt := time.Now().Add(-time.Minute).UnixMilli()
+		_, err := db.ops.Update(ctx, "INSERT INTO EASYSSF_PROCESSED_SET (ISSUER, JTI, PROCESSED_AT, STATE) VALUES (?, ?, ?, ?)", "https://t.example", "old", processedAt, "PROCESSED")
 		must(t, err)
 		store := sqlstore.NewJTIDedupStore(db.ops, prefix)
+		if err := store.PrepareTable(ctx, false, ""); err == nil || !strings.Contains(err.Error(), "[STATE_CHANGED_AT]") ||
+			!strings.Contains(err.Error(), "RENAME COLUMN PROCESSED_AT TO STATE_CHANGED_AT") {
+			t.Fatalf("%s: %v", db.name, err)
+		}
 		must(t, store.PrepareTable(ctx, true, ""))
+		rows, err := db.ops.Query(ctx, "SELECT STATE_CHANGED_AT FROM EASYSSF_PROCESSED_SET WHERE JTI = ?", -1, "old")
+		must(t, err)
+		if kept, _ := rows[0].Int64(0); len(rows) != 1 || kept != processedAt {
+			t.Fatalf("%s: %v", db.name, rows)
+		}
 		if claimState(t, store, token("old")).State != receiver.Processed {
 			t.Fatalf("%s: the row survived the rename", db.name)
 		}
@@ -724,6 +830,83 @@ func TestStoresFromConfiguration(t *testing.T) {
 		disabled := sqlstore.NewStores(db.ops, config)
 		if disabled.Options() != nil || disabled.Cleanup().IsEnabled() || disabled.PrepareTables(ctx) != nil {
 			t.Fatal("disabled")
+		}
+	}
+}
+
+func refusedIssuer(t *testing.T, db database, err error, table string) {
+	t.Helper()
+	var refused *sqlstore.Error
+	if !errors.As(err, &refused) || !strings.Contains(err.Error(), "255") || !strings.Contains(err.Error(), table) ||
+		strings.Contains(err.Error(), "s3cret") || strings.Contains(err.Error(), "idp.example") {
+		t.Fatalf("%s: %v", db.name, err)
+	}
+}
+
+func TestIssuerThatTheColumnCannotKeepIsRefusedWithAMessageThatSaysSo(t *testing.T) {
+	for _, db := range databases(t) {
+		createTables(t, db.ops)
+		// as a poll endpoint with a secret in its query, which the message is not to show
+		longIssuer := "https://idp.example/poll?token=s3cret&pad=" + strings.Repeat("t", 240)
+		dedup, acks := sqlstore.NewJTIDedupStore(db.ops, prefix), sqlstore.NewPollAckStore(db.ops, prefix)
+		_, err := dedup.Claim(ctx, tokenOf(longIssuer, "jti-1"))
+		refusedIssuer(t, db, err, "EASYSSF_PROCESSED_SET")
+		refusedIssuer(t, db, acks.Record(ctx, longIssuer, receiver.Ack("jti-1")), "EASYSSF_POLL_ACK")
+		_, err = acks.Pending(ctx, longIssuer, 10)
+		refusedIssuer(t, db, err, "EASYSSF_POLL_ACK")
+		_, err = acks.Size(ctx, longIssuer)
+		refusedIssuer(t, db, err, "EASYSSF_POLL_ACK")
+		refusedIssuer(t, db, acks.Remove(ctx, longIssuer, []string{"jti-1"}), "EASYSSF_POLL_ACK")
+		// which the receiver asks when it is built
+		var dedupChecker, ackChecker receiver.StorableIssuerChecker = dedup, acks
+		refusedIssuer(t, db, dedupChecker.RequireStorableIssuer(longIssuer), "EASYSSF_PROCESSED_SET")
+		refusedIssuer(t, db, ackChecker.RequireStorableIssuer(longIssuer), "EASYSSF_POLL_ACK")
+		must(t, ackChecker.RequireStorableIssuer("https://idp.example"))
+		// one of 255 characters is kept
+		longest := "https://idp.example/" + strings.Repeat("t", 235)
+		if claim, err := dedup.Claim(ctx, tokenOf(longest, "jti-1")); err != nil || claim.State != receiver.Granted {
+			t.Fatalf("%s: %v %v", db.name, claim, err)
+		}
+		must(t, acks.Record(ctx, longest, receiver.Ack("jti-1")))
+		if size, err := acks.Size(ctx, longest); err != nil || size != 1 {
+			t.Fatalf("%s: %d %v", db.name, size, err)
+		}
+	}
+}
+
+func TestIssuerOfAsManyCharactersAsTheColumnKeepsIsNotRefusedForACharacterThatIsTwoInJava(t *testing.T) {
+	for _, db := range databases(t) {
+		createTables(t, db.ops)
+		// 255 characters as PostgreSQL, MySQL and MariaDB count them, and 256 for Java: a key
+		// outside of the Basic Multilingual Plane; as a poll endpoint with a secret in its query
+		issuer := "https://idp.example/\U0001F511?token=s3cret&pad=" + strings.Repeat("t", 216)
+		if utf8.RuneCountInString(issuer) != 255 {
+			t.Fatal(utf8.RuneCountInString(issuer))
+		}
+		dedup, acks := sqlstore.NewJTIDedupStore(db.ops, prefix), sqlstore.NewPollAckStore(db.ops, prefix)
+		if product := db.product(t); product == "PostgreSQL" || product == "MySQL" || product == "MariaDB" {
+			if claim, err := dedup.Claim(ctx, tokenOf(issuer, "jti-1")); err != nil || claim.State != receiver.Granted {
+				t.Fatalf("%s: %v %v", db.name, claim, err)
+			}
+			must(t, acks.Record(ctx, issuer, receiver.Ack("jti-1")))
+			if pending, err := acks.Pending(ctx, issuer, 10); err != nil || len(pending) != 1 {
+				t.Fatalf("%s: %v %v", db.name, pending, err)
+			}
+			continue
+		}
+		// a database that is held to the count of Java, as the other libraries hold it
+		_, err := dedup.Claim(ctx, tokenOf(issuer, "jti-1"))
+		refusedIssuer(t, db, err, "EASYSSF_PROCESSED_SET")
+		if !strings.Contains(err.Error(), "256 as Java counts them") {
+			t.Fatal(err)
+		}
+		refusedIssuer(t, db, acks.Record(ctx, issuer, receiver.Ack("jti-1")), "EASYSSF_POLL_ACK")
+		_, err = acks.Pending(ctx, issuer, 10)
+		refusedIssuer(t, db, err, "EASYSSF_POLL_ACK")
+		// one unit less is kept
+		shorter := issuer[:len(issuer)-1]
+		if claim, err := dedup.Claim(ctx, tokenOf(shorter, "jti-1")); err != nil || claim.State != receiver.Granted {
+			t.Fatalf("%s: %v %v", db.name, claim, err)
 		}
 	}
 }

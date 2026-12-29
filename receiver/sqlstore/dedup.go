@@ -2,7 +2,6 @@ package sqlstore
 
 import (
 	"context"
-	"fmt"
 	"sync"
 	"time"
 
@@ -12,8 +11,8 @@ import (
 
 const (
 	cleanupInterval = time.Minute
-	inProgress      = "IN_PROGRESS"
-	processed       = "PROCESSED"
+	inProgress      = StateInProgress
+	processed       = StateProcessed
 	// DefaultRetention is how long a processed SET or a pending acknowledgement is remembered
 	// by default: 7 days.
 	DefaultRetention = 7 * 24 * time.Hour
@@ -37,7 +36,9 @@ const (
 //
 // SETs are forgotten after the Retention: the store deletes them when it is written to, at most
 // once a minute, and PurgeExpired does so on demand. The table is checked or created with
-// PrepareTable; the constructor does not touch the database. Set the exported fields before use.
+// PrepareTable, which also refuses a table that takes two jti for one, as the default
+// collations of MySQL and MariaDB do (RFC 7519, section 4.1.7: a jti is case-sensitive); the
+// constructor does not touch the database. Set the exported fields before use.
 type JTIDedupStore struct {
 	// Retention is how long a processed SET is remembered, DefaultRetention if zero. Has to
 	// cover the time the transmitter keeps trying to deliver a SET.
@@ -64,17 +65,16 @@ type JTIDedupStore struct {
 
 // NewJTIDedupStore is a store on the table with the given prefix, see DefaultTablePrefix.
 func NewJTIDedupStore(ops *Operations, prefix string) *JTIDedupStore {
-	table := ProcessedSetTable(prefix)
+	return NewJTIDedupStoreWithStatements(ops, NewStoreStatements(prefix))
+}
+
+// NewJTIDedupStoreWithStatements is a store that runs the given statements, for an
+// installation with statements of its own, see StoreStatements.
+func NewJTIDedupStoreWithStatements(ops *Operations, statements StoreStatements) *JTIDedupStore {
 	return &JTIDedupStore{
-		ops: ops, prefix: prefix, table: table,
-		insert:      fmt.Sprintf("INSERT INTO %s (ISSUER, JTI, STATE, STATE_CHANGED_AT) VALUES (?, ?, ?, ?)", table),
-		selectState: fmt.Sprintf("SELECT STATE, STATE_CHANGED_AT FROM %s WHERE ISSUER = ? AND JTI = ?", table),
-		// a take-over and a renewal both move the claim's token forward, fenced by the current one
-		moveClaim: fmt.Sprintf("UPDATE %s SET STATE_CHANGED_AT = ? WHERE ISSUER = ? AND JTI = ? AND STATE = '%s' AND STATE_CHANGED_AT = ?", table, inProgress),
-		// processed and forget are fenced by the claim's token, the STATE_CHANGED_AT of the claim
-		markProcessed: fmt.Sprintf("UPDATE %s SET STATE = '%s', STATE_CHANGED_AT = ? WHERE ISSUER = ? AND JTI = ? AND STATE = '%s' AND STATE_CHANGED_AT = ?", table, processed, inProgress),
-		deleteClaim:   fmt.Sprintf("DELETE FROM %s WHERE ISSUER = ? AND JTI = ? AND STATE = '%s' AND STATE_CHANGED_AT = ?", table, inProgress),
-		deleteExpired: fmt.Sprintf("DELETE FROM %s WHERE STATE_CHANGED_AT < ?", table),
+		ops: ops, prefix: statements.TablePrefix, table: ProcessedSetTable(statements.TablePrefix),
+		insert: statements.ProcessedSetInsert, selectState: statements.ProcessedSetSelect, moveClaim: statements.ProcessedSetMoveClaim,
+		markProcessed: statements.ProcessedSetMarkProcessed, deleteClaim: statements.ProcessedSetDelete, deleteExpired: statements.ProcessedSetDeleteExpired,
 	}
 }
 
@@ -105,8 +105,8 @@ func (s *JTIDedupStore) lease() time.Duration {
 	return s.Lease
 }
 
-// PrepareTable makes sure the table exists and has the columns of this release, see
-// PrepareTable of the package. create says whether to create a missing table and to add missing
+// PrepareTable makes sure the table exists, has the columns of this release and compares
+// identifiers exactly, see PrepareTable of the package. create says whether to create a missing table and to add missing
 // columns; hint is what else the application could do, for the message.
 func (s *JTIDedupStore) PrepareTable(ctx context.Context, create bool, hint string) error {
 	return PrepareTable(ctx, s.ops, s.table, CreateProcessedSetTable(s.prefix), ProcessedSetUpgrades(s.prefix), create, hint)
@@ -133,8 +133,18 @@ func (s *JTIDedupStore) removeExpiredIfDue(ctx context.Context, now time.Time) e
 	return err
 }
 
+// RequireStorableIssuer implements receiver.StorableIssuerChecker: an issuer of more than
+// MaxIdentifierLength characters is refused, see RequireStorableIssuer.
+func (s *JTIDedupStore) RequireStorableIssuer(issuer string) error {
+	return RequireStorableIssuer(s.ops, issuer, s.table)
+}
+
 // Claim implements receiver.JTIDedupStore.
 func (s *JTIDedupStore) Claim(ctx context.Context, token *ssf.EventToken) (receiver.JTIClaim, error) {
+	// where every SET begins: said here, and not by the database
+	if err := s.RequireStorableIssuer(token.Issuer()); err != nil {
+		return receiver.JTIClaim{}, err
+	}
 	now := s.now()
 	if err := s.removeExpiredIfDue(ctx, now); err != nil {
 		return receiver.JTIClaim{}, err

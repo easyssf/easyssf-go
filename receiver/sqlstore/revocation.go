@@ -2,10 +2,13 @@ package sqlstore
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/hex"
 	"errors"
-	"fmt"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/easyssf/easyssf-go/receiver"
 )
@@ -13,12 +16,19 @@ import (
 const (
 	kindSession = "SESSION"
 	kindSubject = "SUBJECT"
+
+	// added to the kind of a row whose issuer, id or both are kept as their SHA-256
+	issuerHashed = "/ISS"
+	idHashed     = "/ID"
+	bothHashed   = "/ISS+ID"
 )
 
 // TokenRevocationStore is a receiver.TokenRevocationStore that keeps revocations in a database
 // table (JdbcSsfTokenRevocationStore in Java), so that all instances of a resource server reject
 // the access tokens of a revoked session or subject, whichever instance received the event.
-// Sessions and subjects are keyed by the issuer of their tokens.
+// Sessions and subjects are keyed by the issuer of their tokens. An issuer or an id a column
+// cannot keep, one longer than 255 characters for instance, is kept as its SHA-256, so that it
+// is revoked like any other; the column KIND says which of the two a row holds that way.
 //
 // Checking an access token takes one query on the primary key of the table. Revocations are
 // removed after the time to live: the store deletes them when it is written to, and
@@ -30,16 +40,23 @@ type TokenRevocationStore struct {
 	ops    *Operations
 	prefix string
 	table  string
+	sql    StoreStatements
 	ttl    time.Duration
 }
 
 // NewTokenRevocationStore is a store on the table with the given prefix that remembers a
 // revocation for ttl, at least the maximum access token lifetime; 24 hours if zero.
 func NewTokenRevocationStore(ops *Operations, prefix string, ttl time.Duration) *TokenRevocationStore {
+	return NewTokenRevocationStoreWithStatements(ops, NewStoreStatements(prefix), ttl)
+}
+
+// NewTokenRevocationStoreWithStatements is a store that runs the given statements, for an
+// installation with statements of its own, see StoreStatements.
+func NewTokenRevocationStoreWithStatements(ops *Operations, statements StoreStatements, ttl time.Duration) *TokenRevocationStore {
 	if ttl <= 0 {
 		ttl = 24 * time.Hour
 	}
-	return &TokenRevocationStore{ops: ops, prefix: prefix, table: RevocationTable(prefix), ttl: ttl}
+	return &TokenRevocationStore{ops: ops, prefix: statements.TablePrefix, table: RevocationTable(statements.TablePrefix), sql: statements, ttl: ttl}
 }
 
 // Table is the name of the table.
@@ -55,15 +72,66 @@ func (s *TokenRevocationStore) now() time.Time {
 	return s.Clock()
 }
 
-// PrepareTable makes sure the table exists, see PrepareTable of the package.
+// PrepareTable makes sure the table exists and tells an identifier from one that differs in
+// case or accents, see PrepareTable of the package.
 func (s *TokenRevocationStore) PrepareTable(ctx context.Context, create bool, hint string) error {
 	return PrepareTable(ctx, s.ops, s.table, CreateRevocationTable(s.prefix), nil, create, hint)
+}
+
+// kept is what the table keeps for an issuer or an id: the text itself, or its SHA-256 where a
+// column cannot keep the text, as it is longer than 255 characters, holds U+0000, which
+// PostgreSQL takes in no text column, or is not Unicode, bytes that are not UTF-8. A
+// revocation that could not be written would not take effect, and its SET would be delivered
+// again for good. Neither the id of a session nor a subject has a length limit (OpenID Connect
+// Core 1.0, section 2, limits a sub to 255 ASCII characters, other identifiers of a subject
+// are not limited).
+//
+// The Java library measures and hashes the text as UTF-16, and so does this: the applications
+// of both find each other's rows.
+type kept struct {
+	// text is the text, or the SHA-256 in hexadecimal digits.
+	text string
+	// hashed says whether it is the SHA-256.
+	hashed bool
+}
+
+func keep(value string) kept {
+	if utf8.ValidString(value) && !strings.ContainsRune(value, 0) && utf16Length(value) <= MaxIdentifierLength {
+		return kept{text: value}
+	}
+	// the UTF-16 code units, two bytes each, the high one first
+	units := utf16Units(value)
+	characters := make([]byte, 0, 2*len(units))
+	for _, unit := range units {
+		characters = binary.BigEndian.AppendUint16(characters, unit)
+	}
+	sum := sha256.Sum256(characters)
+	return kept{text: hex.EncodeToString(sum[:]), hashed: true}
+}
+
+// kindOf is the kind of a row, which also says what the row keeps as a SHA-256, see kept:
+// SESSION, SESSION/ID, SESSION/ISS or SESSION/ISS+ID. A row with text as it is and one with a
+// SHA-256 are of different kinds that way, so that no text is taken for the SHA-256 of another
+// one, whatever it looks like, and the rows of earlier releases, which kept all text as it is,
+// are found as before.
+func kindOf(kind string, issuer, id kept) string {
+	switch {
+	case issuer.hashed && id.hashed:
+		return kind + bothHashed
+	case issuer.hashed:
+		return kind + issuerHashed
+	case id.hashed:
+		return kind + idHashed
+	}
+	return kind
 }
 
 func (s *TokenRevocationStore) revoke(ctx context.Context, kind, issuer, id string, revokedAt time.Time) error {
 	if strings.TrimSpace(issuer) == "" || strings.TrimSpace(id) == "" {
 		return errors.New("issuer and id must not be empty")
 	}
+	keptIssuer, keptID := keep(issuer), keep(id)
+	kind, issuer, id = kindOf(kind, keptIssuer, keptID), keptIssuer.text, keptID.text
 	now := s.now()
 	if _, err := s.PurgeExpired(ctx); err != nil {
 		return err
@@ -73,8 +141,7 @@ func (s *TokenRevocationStore) revoke(ctx context.Context, kind, issuer, id stri
 	if err != nil || updated {
 		return err
 	}
-	insert := fmt.Sprintf("INSERT INTO %s (KIND, ISSUER, ID, REVOKED_AT, EXPIRES_AT) VALUES (?, ?, ?, ?, ?)", s.table)
-	_, err = s.ops.Update(ctx, insert, kind, issuer, id, millis(revokedAt), expiresAt)
+	_, err = s.ops.Update(ctx, s.sql.RevocationInsert, kind, issuer, id, millis(revokedAt), expiresAt)
 	if err == nil {
 		return nil
 	}
@@ -86,15 +153,13 @@ func (s *TokenRevocationStore) revoke(ctx context.Context, kind, issuer, id stri
 }
 
 func (s *TokenRevocationStore) update(ctx context.Context, kind, issuer, id string, revokedAt, expiresAt int64) (bool, error) {
-	update := fmt.Sprintf("UPDATE %s SET REVOKED_AT = ?, EXPIRES_AT = ? WHERE KIND = ? AND ISSUER = ? AND ID = ? AND REVOKED_AT <= ?", s.table)
-	updated, err := s.ops.Update(ctx, update, revokedAt, expiresAt, kind, issuer, id, revokedAt)
+	updated, err := s.ops.Update(ctx, s.sql.RevocationUpdate, revokedAt, expiresAt, kind, issuer, id, revokedAt)
 	if err != nil {
 		return false, err
 	}
 	if updated == 0 {
 		// an event delivered late must not shorten a more recent revocation
-		extend := fmt.Sprintf("UPDATE %s SET EXPIRES_AT = ? WHERE KIND = ? AND ISSUER = ? AND ID = ?", s.table)
-		if updated, err = s.ops.Update(ctx, extend, expiresAt, kind, issuer, id); err != nil {
+		if updated, err = s.ops.Update(ctx, s.sql.RevocationExtend, expiresAt, kind, issuer, id); err != nil {
 			return false, err
 		}
 	}
@@ -113,15 +178,15 @@ func (s *TokenRevocationStore) RevokeSubject(ctx context.Context, issuer, subjec
 
 // IsSessionRevoked implements receiver.TokenRevocationStore.
 func (s *TokenRevocationStore) IsSessionRevoked(ctx context.Context, issuer, sessionID string) (bool, error) {
-	query := fmt.Sprintf("SELECT KIND FROM %s WHERE KIND = ? AND ISSUER = ? AND ID = ? AND EXPIRES_AT > ?", s.table)
-	rows, err := s.ops.Query(ctx, query, 1, kindSession, issuer, sessionID, millis(s.now()))
+	keptIssuer, keptID := keep(issuer), keep(sessionID)
+	rows, err := s.ops.Query(ctx, s.sql.RevocationSelectSession, 1, kindOf(kindSession, keptIssuer, keptID), keptIssuer.text, keptID.text, millis(s.now()))
 	return len(rows) > 0, err
 }
 
 // SubjectRevokedAt implements receiver.TokenRevocationStore.
 func (s *TokenRevocationStore) SubjectRevokedAt(ctx context.Context, issuer, subject string) (time.Time, error) {
-	query := fmt.Sprintf("SELECT REVOKED_AT FROM %s WHERE KIND = ? AND ISSUER = ? AND ID = ? AND EXPIRES_AT > ?", s.table)
-	rows, err := s.ops.Query(ctx, query, 1, kindSubject, issuer, subject, millis(s.now()))
+	keptIssuer, keptID := keep(issuer), keep(subject)
+	rows, err := s.ops.Query(ctx, s.sql.RevocationSelectRevokedAt, 1, kindOf(kindSubject, keptIssuer, keptID), keptIssuer.text, keptID.text, millis(s.now()))
 	if err != nil || len(rows) == 0 {
 		return time.Time{}, err
 	}
@@ -134,5 +199,5 @@ func (s *TokenRevocationStore) SubjectRevokedAt(ctx context.Context, issuer, sub
 
 // PurgeExpired implements ExpiringStore.
 func (s *TokenRevocationStore) PurgeExpired(ctx context.Context) (int64, error) {
-	return s.ops.Update(ctx, fmt.Sprintf("DELETE FROM %s WHERE EXPIRES_AT <= ?", s.table), millis(s.now()))
+	return s.ops.Update(ctx, s.sql.RevocationDeleteExpired, millis(s.now()))
 }
