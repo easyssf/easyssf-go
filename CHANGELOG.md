@@ -5,14 +5,287 @@ All notable changes to this project will be documented in this file. The format 
 
 ## [Unreleased]
 
+A release that follows easyssf 0.10.0 for Java in what it changed for receivers; the transmitter
+the Java library gained is not here yet. The stores on MySQL and MariaDB compare identifiers
+exactly from now on, **which needs a migration of existing tables**, and the schema of the
+stores has versions. What a receiver asks of a stream is a type of its own, events have a common
+type and builders, an event type is mapped to what it does, a receiver can say how old a SET
+may be and what else it demands of one, and a client assertion can name its certificate, for
+Microsoft Entra ID. SETs with text that is not Unicode,
+with U+0000 in their `jti` or with an event without a type are rejected, and a poller reports
+the SETs whose `jti` no store keeps instead of fetching them for good.
+
+### Security
+
+- **MySQL and MariaDB can treat distinct event IDs as duplicates.** Their default collations
+  match `order-A` and `order-a`, so the receiver acknowledged the second SET without running its
+  handlers, and a revocation could apply to another session. The stores of `receiver/sqlstore`
+  now check how identifiers are compared and that Unicode is kept when the tables are prepared
+  (`RequireExactIdentifiers`), on any database, and refuse a table that takes two for one with
+  the statements that change it (`*IdentifierError`). The stores are now tested on MariaDB as
+  well.
+
+### Breaking changes
+
+- **Existing MySQL and MariaDB installations** need a migration that rebuilds the tables of the
+  receiver, so that identifiers are compared exactly. With `data.initialize-schema: always`
+  `Stores.PrepareTables` applies it on startup, as migration 2 of the schema, which takes as long
+  as the tables are large and fails on rows that are the same once compared exactly. Otherwise,
+  and to choose the moment, run `schema-mysql.sql` or `schema-mariadb.sql` of `receiver/sqlstore`
+  (`sqlstore.MySQLSchemaSQL`, `MariaDBSchemaSQL`) with your table prefix before startup; the
+  error of a refused table names the statements. For a manual installation run the same script
+  after `schema.sql`.
+- **The schema of the database stores has versions.** Where the receiver may change the tables
+  (`initialize-schema` `embedded` on SQLite, or `always`) `Stores.PrepareTables` creates a table
+  `EASYSSF_SCHEMA_VERSION` (with your table prefix), creates all three tables of the stores, also
+  the one of a store the application does not use, and applies numbered migrations:
+  `V1__baseline.sql` is the schema of 0.9.0 and `V2__exact_identifiers` the change above. Tables
+  of an earlier release are brought to the baseline first. With `never` nothing changes, unless
+  the version table says the tables are behind: then `PrepareTables` fails. An installation with
+  its own migration tool runs the numbered scripts from `V2` on; `V1` creates what it has. The
+  table and the scripts are the ones of the Java library.
+- **Revocations from 0.9.0 and earlier** may no longer match if the issuer or the id is longer
+  than 255 UTF-16 code units or holds U+0000: such text is kept as its SHA-256 now, see Fixed.
+  Reapply affected revocations before accepting traffic.
+- In `receiver/sqlstore`: `Migrations` and `Migration`, the scripts as files, are
+  `MigrationScripts` and `MigrationScript`, and `Migrations(prefix, product)` returns the
+  numbered migrations. `PrepareTable` of the package and of the stores fails on a table that
+  compares identifiers inexactly. `DialectFor("mariadb")` returns the new `MariaDB` dialect.
+  `Operations` must not be copied. `MaxDescriptionLength` counts UTF-16 code units, as the Java
+  library does, where it counted characters.
+- **What a receiver asks of a stream is a type of its own, `ssf.StreamRequest`.** Until now
+  `ssf.StreamConfiguration` was both the request of a receiver and the answer of a transmitter.
+  For code that manages streams itself, a receiver built from a `Config` is not affected:
+  - `StreamClient.CreateStream` and `ReplaceStream` take a `*ssf.StreamRequest`, as does
+    `NewStreamRegistrarForManagedStream`: `ssf.PushRequest(...)` and `ssf.PollRequest(...)` in
+    place of `ssf.PushStream(...)` and `ssf.PollStream(...)`, with the same arguments. The
+    registrar panics on a request without a delivery, by which it finds the stream.
+  - `StreamClient.UpdateStream` takes a `*ssf.StreamRequest` as well:
+    `ssf.NewStreamRequestBuilder().Description("...").MustBuild()` in place of
+    `ssf.Claims{"description": "..."}`.
+  - A member a transmitter defines for itself, which went into the claims of a
+    `StreamConfiguration` until now, is said with `StreamRequestBuilder.Property(name, value)` or
+    `request.WithProperty(name, value)`, and an option of the delivery with
+    `StreamDelivery.WithProperty(name, value)`. They are sent as they are with a create, an
+    update and a replace. `StreamConfiguration.Satisfies` compares them, so the registrar updates
+    a stream whose transmitter has another value, or returns none, for one that is asked for.
+
+  Go has no overloads to keep the signatures of 0.9.0 next to the new ones, as the Java library
+  does for a release. `ssf.PushStream` and `ssf.PollStream` still build a `StreamConfiguration`;
+  they are deprecated and go in a release after this one, as does `ssf.SpecVersion1_0` in favour
+  of `ssf.Version1_0`.
+- A user event (`CaepCredentialChange` by default) that names a session ends that session by
+  itself, and then the sessions of the user if it names one: a `SessionTerminator` is called
+  twice for such an event, where it was called once, with the subject without its session. Until
+  now the session stayed open where the event named no user, or where the receiver did not find
+  the user in it.
+- `caep.Payload` is `caep.Builder`, and its `InitiatingEntity` takes an `ssf.InitiatingEntity`: a
+  string literal compiles as before, a string variable needs a conversion.
+- The SETs of a poll response are processed in the order of the response, where they were
+  processed in the order of their `jti`.
+
+### Added
+
+- `sqlstore.Migrator` applies numbered schema migrations and notes them in a version table, by
+  component (`receiver`, `transmitter`, `common`): each once, in order, with one of several
+  nodes that start together doing the work. `sqlstore.Migrate(ctx, ops, prefix)` applies the
+  ones of the receiver, `Mismatch` says whether the tables are behind, `Migrations` lists them.
+  `MigrationsFromScripts`, `ScriptVariant` and `PrefixStatement` read such migrations from
+  scripts named as Flyway names them (`V2__what_it_does.sql`, `V2__what_it_does.mysql.sql` for
+  one database), and `sqlstore.Key` makes the key of a row as a SHA-256 in hex, the same as
+  `SsfJdbcKeys` of the Java library.
+- `sqlstore.ComparesIdentifiersExactly`, `RequireExactIdentifiers` and
+  `ExactIdentifierStatements`, the `MariaDB` dialect, and `Operations.DatabaseProductName`,
+  which asks the server: go-sql-driver/mysql connects to both, and MariaDB does not know the
+  collation of MySQL.
+- `sqlstore.StoreStatements` has a field for every SQL statement of the stores, 17 of them, with
+  the statement the stores ran as its default; `NewStoresWithStatements` and the
+  `New...StoreWithStatements` constructors take it, for an installation that needs one changed.
+- `ssf.StreamRequest`, `ssf.StreamDelivery` and `ssf.NewStreamConfigurationBuilder`, for both
+  sides of the stream management API (SSF 1.0, section 8.1.1): a receiver builds a request, a
+  transmitter reads one strictly with `ssf.ParseStreamRequest`, whose `*StreamRequestError`
+  names the member it refuses, and completes it to a configuration with the builder.
+  `StreamConfiguration` gained `Delivery`, `Request`, `MinVerificationInterval`,
+  `InactivityTimeout` and `Satisfies`. The `Authorization` header of a push delivery is left out
+  of `String()`.
+- `ssf.Event` is what the events of all families have in common, type and payload, with
+  `ssf.EventAlias` and `ssf.InitiatorOf`. `caep.Event`, `risc.Event` and `scim.Event` implement
+  it, and there are two new ones: `ssf.StreamEvent` for the verification and the stream updated
+  event, and `ssf.GenericEvent` for event types easyssf has no model of. `Initiator()` gives the
+  `initiating_entity` of an event as `ssf.InitiatingEntity`.
+- `Context.Events()` gives the events of a SET as the types of their families, and
+  `receiver.EventsOf[*caep.Event](event)` those of one; `receiver.ForEvents(func(ctx, event
+  *caep.Event, set *receiver.Context) error)` makes a handler that is called for each event of a
+  type.
+- **Builders for events**, for code that publishes them: `caep.NewEvent(eventType)`,
+  `risc.NewEvent(eventType)` and `scim.NewEvent(eventType, subject)` have a method for each
+  claim the event reads and `Claim(name, value)` for any other. `Event()` refuses an event type
+  of another family, where `Of` answers nil. `ssf.NewSET(...).AddEvent(event)` takes what they
+  build, and `ssf.ToEventTimestamp` writes an `event_timestamp`.
+- `easyssf.receiver.event-actions` maps an event type to what the receiver does on it: the name
+  of an action of the application, an `EventAction` given with `WithEventAction`, or `log` or
+  `ignore`, and for the local sessions `terminate-session`, `logout-user` or
+  `require-authentication`. The key is at the top level of the configuration and not under
+  `session-termination`, as in the Java starter: an action is not about sessions, and a
+  receiver of events about workloads or devices has none, and `log` and `ignore` work in every
+  receiver. The actions on
+  sessions and their two defaults need session termination to be on; an event the
+  configuration maps to one of them where there are no sessions does nothing, which a warning
+  says when the receiver starts, unless the entry is one of the two defaults. `require-authentication`
+  takes the login out of a session and keeps the session, with a `SessionTerminator` that is an
+  `AuthenticationRequirer`; one that is not ends the session. It replaces the two lists
+  `session-event-types` and `user-event-types` of `session-termination`, which are deprecated,
+  still work and are removed in 0.11.0: a list that is set replaces the events mapped to its
+  action. An event type of
+  `session-event-types` that logs the user out, by `user-event-types` or by its default, keeps
+  doing that; `event-actions` is what makes it end one session. An event type mapped to an
+  action nobody has fails `receiver.New`. In code: `NewSessionTerminationHandlerWith` and
+  `SessionTerminationOptions`, with the event types that ask for a new login and those that are
+  only logged, `EventActionHandler` and `EventActionFunc`.
+- `receiver.SETPolicy` is what a receiver demands of a SET beyond what makes it a valid SET of
+  its transmitter, by event type, event family or transmitter: `VerifierOptions.Policies` are
+  asked about every SET a `JWTVerifier` has verified, and a SET one of them refuses, with
+  `Rejected` and one of the error codes of RFC 8935, section 2.4, is answered like one that is
+  not valid. `ErrorCode` has `AccessDenied` and `AuthenticationFailed` for that as well.
+  `SETMaxAgePolicy` is the one for the age of a SET (`iat`): for all events, by family, by what
+  the URIs of the event types of an application start with, and by event type, built with
+  `NewSETMaxAgePolicyBuilder`, whose `MaxAgeOf(name, maxAge)` reads the names a configuration
+  has for them. In the configuration: `easyssf.receiver.set-validation.max-age` and
+  `set-validation.event-max-age.<event, family or namespace>`, per transmitter; a name that is
+  none of these fails the validation, so that a limit is never one for nothing. `receiver.New`
+  gives the age limits of the configuration and the policies of `WithSETPolicy` to the verifier
+  each transmitter has in the end, also one a customizer puts in: a `JWTVerifier` gets them in
+  its options, any other verifier around it (`ApplySETPolicies`). Nothing is refused by default:
+  RFC 8417 does not limit the age of a SET, and a transmitter delivers one again with the `iat`
+  it had. Where the Java verifier is given a policy it lacks and two age limits are compared for
+  that, the Go one is given the policies once, after the customizers.
+- `eventtypes.WISE` is the family of the event types of the Workload Identity Shared Events
+  profile, `https://schemas.openid.net/secevent/wise/event-type/`, so that they can be told from
+  others and named together (`set-validation.event-max-age.wise`). The profile is a draft: there
+  are no constants and no aliases for its event types yet, an application registers the ones it
+  uses with `eventtypes.RegisterAlias`. `eventtypes.Families` has one more, and
+  `eventtypes.FamilyNamed` finds a family by its name.
+- `eventtypes.ResolveName` finds the event type a configuration names: a URI, an alias, or an
+  alias in another case, as an environment variable or a loader that lowers keys has it, and
+  says when a name is no event type. The keys of `easyssf.receiver.event-actions` and of
+  `set-validation.event-max-age` are read with it: `caepsessionrevoked: ignore` takes the
+  default away and goes before an entry that writes the alias as it is, and a key of
+  `event-actions` that is no event type fails `Config.Validate`. The aliases of `event-aliases`
+  count, though they are registered only once the receiver is built.
+- `receiver.StorableIssuerChecker`, which a `JTIDedupStore` or a `PollAckStore` implements that
+  cannot keep every issuer: `receiver.New` asks it for the issuer of every transmitter and fails
+  with the setting of the one it refuses, see Fixed. Only a store that is used is asked: the one
+  for acknowledgements for a transmitter that is polled, the one for processed SETs unless
+  de-duplication is off.
+- `private_key_jwt` for an authorization server that finds the key of the client by its
+  certificate, Microsoft Entra ID for instance: with
+  `ClientCredentialsOptions.ClientAssertionCertificate` the client assertion names the
+  certificate in its `x5t#S256` header, the SHA-256 thumbprint of its DER encoding (RFC 7515,
+  section 4.1.8), next to the `kid` if one is set. A certificate that is not the one of the
+  private key is refused. In the configuration: `oauth2.private-key-jwt.certificate`, the
+  certificate in PEM format as a location or as content (`LoadCertificate`,
+  `ParseCertificatePEM`); with `algorithm: PS256` that is what Entra documents for its
+  certificate credentials. Not yet tried against an Entra tenant.
+- `eventtypes.Family` (SSF, CAEP, RISC, SCIM, and WISE, see above) with `FamilyOf`, `OfFamily`
+  and `Deliverable`, the event types a stream can deliver, in the order of their specifications.
+- `ssf.NewTransmitterMetadataBuilder` writes the metadata of a transmitter, with a method for
+  each member of SSF 1.0, section 7.1; `ssf.ParseTransmitterMetadata` and the lenient
+  `ssf.TransmitterMetadataFrom` read it. `ssf.Version` names the versions of the specification,
+  `Version1_0` and the implementer's drafts, and `TransmitterMetadata.Version()` reads the
+  `spec_version` as one of them. `ssf.Profile` names the version of the protocol two sides
+  speak, `ProfileSSF1_0` and `ProfileSSECAEP` for the drafts before it.
+- `ssf.ParseEventToken` reads a SET from its claims and refuses claims without `iss`, `jti`,
+  `iat` or an event; it verifies nothing.
+- `ssf.StreamState`, the three values of a stream status in SSF 1.0, section 8.1.2,
+  `ssf.StreamStatusFrom`, and `State()`, `IsEnabled()`, `IsPaused()`, `IsDisabled()` and
+  `Claims()` on `ssf.StreamStatus`.
+- The names of the delivery methods as constants in `ssf`: `SETMediaType`, `SETJWTType`, the
+  members of a poll request and response (`PollAck`, `PollSets`, ...) and the error codes of RFC
+  8935 (`ErrorCodeInvalidRequest`, ...); the constants of `receiver` have the same values.
+  `DeliveryMethod.LegacyURI()` and `ssf.DeliveryMethodFromURI` know the names the drafts had for
+  push and poll, and `StreamDelivery.IsPush()` and `IsPoll()` recognise them: the poll endpoint
+  of a stream with a legacy name was not found before.
+- `ssf.IsUnicodeJSON` tells whether a JSON document escapes a surrogate without its pair, which
+  `encoding/json` reads as U+FFFD without a word; `ssf.Storable` makes text fit for a database.
+  `ssf.IsLoopback` is the loopback check of the receiver's `URIPolicy`, for a transmitter as
+  well.
+- In `ssftest`: `TestTransmitter.RequirePrivateKeyJWTCertificates` authenticates a client like a
+  server that finds its key by the certificate named in `x5t#S256`; `SignSETJSON` signs the
+  claims of a SET given as JSON text as they are, for a SET no JSON writer produces; `JTIOf`
+  reads the `jti` of a SET as it stands in its payload. The transmitter keeps a `jti` with a
+  surrogate that has no pair as it was queued and returns it that way.
+
 ### Changed
 
 - The examples moved from `examples/` to `receiver-examples/`, to leave room for the examples of
   a transmitter: `go run ./receiver-examples/resource-server`, and the Keycloak setup is in
-  `receiver-examples/keycloak`. The applications themselves did not change.
+  `receiver-examples/keycloak`. `receiver-examples/oidc-client` maps its events with
+  `event-actions` and its session store can take the login out of a session.
+- The client assertion of `private_key_jwt` has the claim `nbf`, the time it was issued at; the
+  `typ` header `JWT` was there before. Both are optional in RFC 7523 and listed by Microsoft
+  Entra ID. An authorization server that validates `nbf` and whose clock is behind the
+  receiver's by more than it tolerates refuses the assertion as not yet valid, where it took it
+  before.
+- A SET that holds text that is not Unicode, an escaped surrogate without its pair such as
+  `"\uD800"` (RFC 8259, section 8.2), in its header or anywhere in its claims, is rejected as
+  `invalid_request` by `JWTVerifier`, see Fixed. It was accepted before, with U+FFFD in place of
+  the surrogate.
+- A SET whose `jti` holds the character U+0000 is rejected as `invalid_request` by
+  `JWTVerifier`, see Fixed. It is Unicode and JSON writes it as `\u0000` (RFC 8259, section 7),
+  so this is a limit of the receiver like the 255 characters of a `jti`, not a rule of a
+  specification.
+- A SET with an event whose name in `events` is empty or blank is rejected as `invalid_request`
+  by `JWTVerifier` (RFC 8417, section 2.2: the name of an event is a URI). It was accepted
+  before, and the event without a type was handed to the handlers next to the real ones.
+- The Keycloak of the examples is 26.8.4 (was 26.8.2-3).
 
 ### Fixed
 
+- A polled SET whose `jti` is longer than 255 characters was delivered again for good with the
+  database stores: the SET is rejected, but the report of the rejection could not be kept in the
+  acknowledgement table, whose column for the `jti` has that length, so the transmitter was never
+  told. The same held for a SET listed under another key than its `jti`, which is reported under
+  that key, as long as the transmitter likes. The poller now keeps such a report in memory until
+  a request carried it, whatever the acknowledgement store, for at most 100 SETs and a `jti` of
+  up to 8192 characters; these reports count for `MaxAckBatch` like the others, go first, and
+  are sent by the flush on stop. A SET beyond those bounds is not reported and not settled: it
+  is logged with a warning, and a long poll waits the interval before it asks for it again. Log
+  messages and error descriptions show the first 64 characters of such a `jti`.
+- A polled SET whose `jti` is not Unicode, an escaped surrogate without its pair, could never be
+  acknowledged: `encoding/json` read the `jti` as U+FFFD, the acknowledgement went back under
+  that, which is another `jti` for the transmitter, and the SET came again with every poll. Such
+  a SET is rejected now, see Changed, and the poller reads the `jti` of a poll response as it
+  stands, reports the SET under it, escaped in the request as it came, and keeps the report in
+  memory like the one of a `jti` that is too long.
+- A SET whose `jti` holds U+0000 was delivered again for good with the stores on PostgreSQL,
+  which keeps that character in no text column: the SET could not be recorded as processed, so
+  it was never acknowledged. It is rejected now, see Changed, and the poller keeps the report in
+  memory like the one of a `jti` that is too long.
+- `sqlstore.TokenRevocationStore` failed on the id of a session or a subject longer than 255
+  characters, the length of its column, and on PostgreSQL on one with U+0000: the revocation did
+  not take effect, the handler failed and the SET was delivered again for good. Such an id, and
+  such an issuer, is now kept as its SHA-256, as the Java library keeps it, and revoked like any
+  other. The column `KIND` says what a row keeps that way (`SESSION/ID`, `SESSION/ISS`,
+  `SESSION/ISS+ID`, the same for `SUBJECT`), so a literal id can never match the hash of
+  another. See Breaking changes above.
+- A polled SET listed under another key than its `jti` was delivered again for good with the
+  stores on PostgreSQL if that `jti` holds U+0000: the report of the rejection quotes the `jti`
+  in its description, which the acknowledgement table could not keep. The poller now replaces
+  U+0000 and what is not Unicode by U+FFFD in the description of every report, and so does
+  `sqlstore.PollAckStore`, which also cuts a description at 1024 UTF-16 code units without half
+  a character and checks that its column can hold Unicode when the table is prepared.
+- The reports the poller keeps in memory, see above, are kept under the key the acknowledgement
+  store uses, the transmitter or the endpoint, and wait for it: a poller without
+  `PollerOptions.Transmitter` whose endpoint changes, as a stream that was created anew at
+  another transmitter does it, does not report the SETs of the first endpoint to the second. The
+  bound of 100 holds for all keys together: when it is reached, a report for the endpoint polled
+  now takes the place of the oldest one that waits for another.
+- `InMemoryJTIDedupStore` kept a SET under `EventToken.IdempotencyKey()`, the issuer and the
+  `jti` joined with `::`, which is the same text for the issuer `https://a` with the `jti`
+  `b::c` and the issuer `https://a::b` with the `jti` `c`: with both as transmitters of one
+  receiver the second SET was skipped as a duplicate. The store keeps the two apart now, as the
+  database store does. The key itself is unchanged; a handler that takes SETs of several
+  transmitters whose issuers it does not choose keys by `Issuer()` and `JTI()`.
 - A poller no longer fetches a backlog again and again while no SET of it can be handled. After a
   response with `moreAvailable` the next request was sent although none of the SETs had been
   acknowledged or reported, so the transmitter returned the same ones (RFC 8936, section 2.4)
@@ -21,6 +294,16 @@ All notable changes to this project will be documented in this file. The format 
   comes with the next poll.
 - `Poller.Stop` does not send the pending acknowledgements while the transmitter asked to wait
   with `Retry-After`. They stay in the `PollAckStore` and are sent with the next poll.
+- `sqlstore.JTIDedupStore` and `sqlstore.PollAckStore` refuse an issuer, or a poll endpoint a
+  poller is known by, of more than 255 characters with a message that says so and does not quote
+  it, as a poll endpoint may hold a secret in its query. The column keeps 255: PostgreSQL
+  refused the row with an error of its own, MySQL and MariaDB kept the start of it only where
+  they are not strict about that, which is the issuer of another row, and SQLite kept all of it,
+  in a row the other libraries that share the table cannot write. Such a transmitter cannot use
+  these stores, and `receiver.New` says so for its issuer. A character outside of the Basic
+  Multilingual Plane counts as one on PostgreSQL, MySQL and MariaDB, as they count it, and as
+  two on any other database, as the Java library counts it. `sqlstore.RequireStorableIssuer` is
+  the check itself, `MaxIdentifierLength` the limit.
 
 ## [0.9.0] - 2026-12-20
 

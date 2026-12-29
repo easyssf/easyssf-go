@@ -10,7 +10,9 @@ Go building blocks for the OpenID Shared Signals Framework (SSF 1.0) with CAEP, 
 Events (RFC 9967): a **receiver** library on `net/http`, database stores on `database/sql`, and
 an in-process test transmitter. The code sits in the authentication path of its users, so
 correctness of verification beats convenience everywhere. Receiver only, no transmitter.
-Apache-2.0. Status: released as 0.9.0, at parity with easyssf 0.9.0 for Java; the version
+Apache-2.0. Status: released as 0.9.0; `Unreleased` follows what easyssf 0.10.0 for Java changed
+in `easyssf-core`, `easyssf-receiver` and `easyssf-receiver-jdbc`, and the transmitter the Java
+library gained comes with 0.11.0 (branch `poc/transmitter`). The version
 follows the Java library, pre-1.0, breaking changes are acceptable when the CHANGELOG says so.
 A release is a signed-off "Release X.Y.Z" commit that moves the `Unreleased` section of the
 CHANGELOG under the version, and an annotated tag `vX.Y.Z` on it; the `conformance` module is
@@ -28,13 +30,13 @@ One Go module, `github.com/easyssf/easyssf-go`. Packages, in dependency order:
 
 | Package | Holds | Port of | Depends on |
 |---|---|---|---|
-| `ssf` | The vocabulary: SETs (`EventToken`, the builder `NewSET`), subjects (`Subject`, `SubjectIdentifier`, the builders `IssSub`, `Email`, `Complex`, ...), `DeliveryMethod`, `StreamConfiguration`, `TransmitterMetadata`, over `map[string]any` | `easyssf-core` | stdlib |
-| `ssf/eventtypes` | The event type URIs of SSF, CAEP, RISC and SCIM Events and the alias registry | `easyssf-core::event_types` | stdlib |
-| `ssf/caep`, `ssf/risc`, `ssf/scim` | The typed events per family: kinds / operations, common and event-specific claims, the `scim` subject; `caep.NewPayload` | `easyssf-core::{caep,risc,scim}` | `ssf` |
+| `ssf` | The vocabulary: SETs (`EventToken`, the builder `NewSET`), subjects (`Subject`, `SubjectIdentifier`, the builders `IssSub`, `Email`, `Complex`, ...), `DeliveryMethod`, `StreamRequest`, `StreamDelivery`, `StreamConfiguration`, `StreamStatus`, `TransmitterMetadata`, the events of all families (`Event`, `StreamEvent`, `GenericEvent`), the names of the protocol (`protocol.go`, `Profile`, `Version`), over `map[string]any`; the vocabulary of both sides, a transmitter reads strictly with the `Parse...` functions | `easyssf-core` | stdlib |
+| `ssf/eventtypes` | The event type URIs of SSF, CAEP, RISC and SCIM Events, their families (`Family`, with `WISE` for the draft profile of workload events, which has no constants yet), the alias registry and `ResolveName` for the names of a configuration | `easyssf-core::event_types` | stdlib |
+| `ssf/caep`, `ssf/risc`, `ssf/scim` | The typed events per family: kinds / operations, common and event-specific claims, the `scim` subject; the builders `caep.NewEvent`, `risc.NewEvent`, `scim.NewEvent` (`caep.NewPayload` for the payload alone) | `easyssf-core::{caep,risc,scim}` | `ssf` |
 | `ssf/signing` | `Signer`: signs the claims of `ssf.NewSET` as a SET with an RSA, ECDSA or Ed25519 key, for tests and small senders; keeps go-jose out of `ssf` | none, Go only | `ssf`, `go-jose/v4` |
-| `receiver` | The receiver: verification, de-duplication, push, poll, stream management, typed handlers, revocation, session termination, metrics, `Config`, `Transmitter` and `Receiver` | `easyssf-receiver` incl. `config` and `receiver` | `ssf`, `go-jose/v4` |
+| `receiver` | The receiver: verification, what a receiver demands of a SET (`SETPolicy`, `SETMaxAgePolicy`), de-duplication, push, poll, stream management, typed handlers, revocation, session termination, metrics, `Config`, `Transmitter` and `Receiver` | `easyssf-receiver` incl. `config` and `receiver` | `ssf`, `go-jose/v4` |
 | `ssftest` | `TestTransmitter`: signs SETs, serves metadata and JWK Set, issues tokens, emulates stream management and the poll endpoint, in-process over an `http.RoundTripper` | `easyssf-test` | `ssf`, `go-jose/v4` |
-| `receiver/sqlstore` | The three tables shared with Java, .NET and Rust, on `database/sql`, with the `SQLite`, `PostgreSQL` and `MySQL` dialects | `easyssf-receiver-sqlx` | `receiver` |
+| `receiver/sqlstore` | The three tables shared with Java, .NET and Rust, on `database/sql`, with the `SQLite`, `PostgreSQL`, `MySQL` and `MariaDB` dialects, the version table and the migrator shared with Java (`migrator.go`), every statement in `StoreStatements` | `easyssf-receiver-sqlx`, `easyssf-receiver-jdbc`, `easyssf-core::jdbc` | `receiver` |
 | `conformance` (module `github.com/easyssf/easyssf-go/conformance`, `replace`d to `../`) | The OpenID conformance suite started with testcontainers-go, the receiver under test that plays the scenarios, the four plan tests (`EASYSSF_CONFORMANCE_TESTS=true`) and `cmd/cts` for manual runs | `easyssf-test-conformance`, `easyssf-receiver-spring-boot-conformance-tests` | `receiver`, `ssftest`, testcontainers-go |
 | `receiver-examples/*` | The ports of the Spring Boot examples (`resource-server`, `oidc-client`, `scim-provisioning`) and the Keycloak compose setup (`keycloak/`, the same files as in the Java and Rust repositories), in the main module, not published | `receiver-examples/` | `receiver`, `ssftest` |
 
@@ -58,7 +60,7 @@ go test ./receiver -run TestRejects      # the negative verifier tests
 go vet ./... && gofmt -l .               # CI fails on either
 make lint                                # golangci-lint (.golangci.yml, includes staticcheck) and govulncheck; CI runs both
 go run ./receiver-examples/resource-server        # against the Keycloak of receiver-examples/keycloak, see receiver-examples/README.md
-EASYSSF_DATABASE_TESTS=true EASYSSF_POSTGRES_URL=postgres://... EASYSSF_MYSQL_URL=user:pw@tcp(host:3306)/db go test ./receiver/sqlstore
+EASYSSF_DATABASE_TESTS=true EASYSSF_POSTGRES_URL=postgres://... EASYSSF_MYSQL_URL=user:pw@tcp(host:3306)/db EASYSSF_MARIADB_URL=user:pw@tcp(host:3307)/db go test ./receiver/sqlstore
 cd conformance && go test ./...            # the scenarios against the test transmitter, no Docker
 cd conformance && EASYSSF_CONFORMANCE_TESTS=true go test -run Plan -timeout 60m -v .   # the suite in Docker, minutes per plan
 ```
@@ -68,7 +70,8 @@ cd conformance && EASYSSF_CONFORMANCE_TESTS=true go test -run Plan -timeout 60m 
   transmitter's host to its handler and refuses every other host; `ssftest.ClientFor(a, b)`
   routes to several. The sqlstore tests run on SQLite (`modernc.org/sqlite`, no cgo, one
   connection per in-memory database) and, opted in with `EASYSSF_DATABASE_TESTS=true`, on
-  PostgreSQL (pgx) and MySQL (go-sql-driver); those three drivers are test dependencies only.
+  PostgreSQL (pgx), MySQL and MariaDB (go-sql-driver); those three drivers are test dependencies
+  only.
 - Time-dependent tests use `ssftest.Eventually` and `ssftest.During` with short intervals, and a
   `Clock` moved by hand where a store measures time.
 - The conformance module is a nested Go module: `go test ./...` from the root does not include
@@ -96,8 +99,9 @@ cd conformance && EASYSSF_CONFORMANCE_TESTS=true go test -run Plan -timeout 60m 
   `receiver.PushHandler`. `ssf.SsfSubject` would stutter, which Go style forbids, and
   `receiver.Verifier` greps as well as `SsfSetVerifier` once you know the rule. Type names
   otherwise follow Java: `JTIDedupStore`, `TokenRevocationStore`, `MetadataResolver`.
-- `schema.sql` and `migration/*.sql` of `receiver/sqlstore` are copies of the Java files, byte
-  for byte; CI compares them. Change them in the Java repository first.
+- `schema.sql`, `schema-mysql.sql`, `schema-mariadb.sql` and `migration/*.sql` of
+  `receiver/sqlstore` are copies of the Java files, byte for byte; CI compares them. Change them
+  in the Java repository first.
 
 ## Code conventions
 
@@ -108,11 +112,28 @@ cd conformance && EASYSSF_CONFORMANCE_TESTS=true go test -run Plan -timeout 60m 
   `Subject.Members` and `Context.EventTypes` iterate in alphabetical order, which is at least
   deterministic.
 - **Lenient factories return nil** (`EventTokenFromClaims`, `SubjectIdentifierFrom`), no panics
-  in library code for input that does not fit. Errors are typed: `*RejectedError` carries the RFC
+  in library code for input that does not fit; their strict counterparts are named `Parse...` and
+  return an error (`ParseEventToken`, `ParseStreamRequest`, whose `*StreamRequestError` names the
+  member). **Builders are chained** like `NewSET` and end in `Build() (X, error)` with
+  `MustBuild()`: an argument a builder refuses is an error of `Build`, not a panic. Open
+  enumerations that are strings use the zero value for "none of them" (`Version("")`,
+  `StreamState("")`). Errors are typed: `*RejectedError` carries the RFC
   8935 code, `*TransmitterUnavailableError` is temporary, `ErrInProgress`, `*HandlingError`,
   `*StoreError`; callers use `errors.As`/`errors.Is`, never string matching. Enumerations the
   specification may extend (`ErrorCode`, `caep.Kind`) are open: do not switch over them
   exhaustively, implement the typed handler interfaces instead.
+- **`encoding/json` replaces an escaped surrogate without its pair by U+FFFD**, where Java keeps
+  it in the `String`. Whatever must tell runs `ssf.IsUnicodeJSON` on the bytes before decoding
+  (the verifier does, on header and payload). The poller has to send such a `jti` back as it
+  came: `internal/wtf8` reads and writes JSON strings without the loss, the surrogate kept in the
+  Go string as invalid UTF-8, and the poll request body is written by hand for that reason. The
+  jti of `PendingAck`, of the test transmitter's queue and of `ssftest.JTIOf` is such a string.
+  An acknowledgement whose `jti` a database does not keep (longer than `MaxJTILength`, not
+  UTF-8, U+0000) never reaches a `PollAckStore`: `Poller.record` keeps it in memory.
+- **Identifiers are compared exactly in the database.** `sqlstore.PrepareTable` probes each table
+  and refuses one that takes two identifiers for one; it never rebuilds a table, `Migrate` does.
+  Text shared with the rows of the Java library is measured and hashed as UTF-16
+  (`sqlstore/keys.go`), so that both write the same `KIND` and SHA-256 for a revocation.
 - **Interfaces are small and take a `context.Context` first**: `Verifier`, `JWKSetSource`,
   `JTIDedupStore`, `TokenRevocationStore`, `PollAckStore`, `SessionTerminator`, `TokenProvider`,
   `Handler`. Every interface has an in-memory implementation and, where it holds state that must
@@ -192,13 +213,39 @@ The Java test classes and their Go files, so that the four suites can be compare
 | `SsfEventContextTests`, `SsfTokenRevocationTests` | `receiver/processor_test.go` |
 | `PerTransmitterPushEndpointIntegrationTests` of the Spring Boot starter | `receiver/receiver_test.go` |
 | `SsfSessionTerminationEventHandlerTests`, `SsfSubjectClaimsMatcherTests` | `receiver/session_test.go` |
+| The policy tests of `NimbusSsfSetVerifierTests`, `SsfSetPoliciesTests`, `SsfSetMaxAgeEnvironmentTests` and `SsfSetPolicyCompositionTests` of the starter | `receiver/policy_test.go`, `receiver/receiver_test.go` |
 | `SsfCaepEventHandlerTests`, `SsfRiscEventHandlerTests`, `SsfScimEventHandlerTests` | `receiver/typed_handlers_test.go`, `ssf/{caep,risc,scim}/*_test.go` |
 | `AbstractJdbcSsfStoresTests`, `AbstractJdbcSharedReceiversTests` | `receiver/sqlstore/stores_test.go`, `receiver/sqlstore/shared_receivers_test.go` |
+| `SsfJdbcScriptsTests`, `SsfJdbcKeysTests`, `JdbcSsfSchemaProbeTests`, the schema, version and identifier tests of `AbstractJdbcSsfStoresTests` | `receiver/sqlstore/schema_test.go`, `receiver/sqlstore/keys_internal_test.go` |
+| `SsfStreamRequestTests`, `SsfStreamStatusTests`, `SsfEventTests`, `SsfEventTokenTests`, `SsfTransmitterMetadataTests`, `SsfUnicodeTests` | `ssf/stream_test.go`, `ssf/event_test.go`, `ssf/metadata_test.go`, `ssf/unicode_test.go`, `internal/wtf8/wtf8_test.go` |
+| `SsfEventTypesTests` (families), the builder tests of the families | `ssf/eventtypes/family_test.go`, `ssf/{caep,risc,scim}/builder_test.go` |
 | `ConformanceSuiteModulesTests`, `ConformanceRunLocalTransmitterTests`, the four plan tests | `conformance/modules_test.go`, `conformance/run_test.go`, `conformance/plans_test.go` |
 
 Go only, no counterpart in the other ports: `receiver.Authorizer` (every transmitter call goes
 through one; `TokenProvider`s are Authorizers), `RetryOptions` for management, metadata and JWK
-Set calls (the poller does not retry, it has its interval), `ssf.NewSET` and `ssf/signing`.
+Set calls (the poller does not retry, it has its interval), `ssf.NewSET` and `ssf/signing`,
+`scim.NewSubject`, `internal/wtf8`. Where Java has a default method, Go has an optional interface:
+`AuthenticationRequirer` next to `SessionTerminator`, as `KnowsIssuer` next to `Verifier`, and
+`StorableIssuerChecker` next to `JTIDedupStore` and `PollAckStore`. Where the Java verifier has
+`addPolicy`, `removePolicy` and `getPolicies` and `SsfSetPolicies.apply` adds each policy a
+verifier lacks, by `equals`, the Go verifier has its policies in its options, which do not change:
+`buildTransmitter` gives the verifier none, and `receiver.New` applies the age limits of the
+configuration and the policies of `WithSETPolicy` once, after the customizers
+(`ApplySETPolicies`, which copies a `JWTVerifier` and wraps any other verifier). A `SETPolicy`
+may be a function, and functions cannot be compared. Where
+Java kept the signatures of 0.9.0 as deprecated overloads (`createStream(SsfStreamConfiguration)`),
+Go changed them and says so in the CHANGELOG; `ssf.PushStream` and `ssf.PollStream` are
+deprecated and go after 0.10.0, the lists `session-event-types` and `user-event-types` with
+0.11.0, as in Java. `easyssf.receiver.event-actions` is at the top level, as in Java, and not under
+`session-termination`: an action is not about sessions, and the events of workloads (the WISE
+profile) have none; `log` and `ignore` work for every receiver, the three session actions and the two
+defaults only with session termination on. A key
+of the configuration that names an event type is read with `Config.eventTypeNamed`, which knows
+the aliases of `event-aliases` before they are registered and finds an alias whatever its case
+is: viper lowers every key, and so does an environment variable. The `SsfEventAction` beans are
+`WithEventAction`, the `SsfSetPolicy` beans `WithSETPolicy`. Not ported, as there is nothing to port them to:
+`SsfReceiverThreads` (goroutines have no factory), the HTTP types (`*http.Client`),
+`oauth2.client-registration` (a Spring Security registration), SQL Server and Oracle.
 Client authentication without a secret is in `receiver/clientauth.go`
 (`NewPrivateKeyJWTTokenProvider`, `NewClientAssertionTokenProvider`,
 `NewTLSClientAuthTokenProvider` for the Java `with...` factories). Where the Java starter has

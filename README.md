@@ -36,9 +36,9 @@ CHANGELOG says so. Go 1.26 or later, no cgo, Apache-2.0.
 
 | Package | Holds |
 |---|---|
-| `ssf` | The vocabulary: SETs, subjects, delivery methods, stream configuration, transmitter metadata, the SET builder; `ssf/eventtypes` the event type URIs with aliases; `ssf/caep`, `ssf/risc`, `ssf/scim` the typed events; `ssf/signing` signs SETs |
+| `ssf` | The vocabulary: SETs, subjects, delivery methods, stream requests and configurations, transmitter metadata, the events of all families (`ssf.Event`), the SET builder; `ssf/eventtypes` the event type URIs with aliases and families; `ssf/caep`, `ssf/risc`, `ssf/scim` the typed events and their builders; `ssf/signing` signs SETs |
 | `receiver` | The receiver: verification, de-duplication with a lease, push and poll, stream management, typed handlers, token revocation, session termination, metrics; `Config` and `Receiver`, which assembles a receiver from it; `PushHandler` (an `http.Handler`) and `RevocationMiddleware` |
-| `receiver/sqlstore` | The three tables shared with Java, .NET and Rust, on `database/sql`: SQLite, PostgreSQL and MySQL |
+| `receiver/sqlstore` | The three tables shared with Java, .NET and Rust, on `database/sql`: SQLite, PostgreSQL, MySQL and MariaDB, with the versions of their schema |
 | `ssftest` | `TestTransmitter`: signs SETs, serves metadata and the JWK Set, issues tokens, emulates stream management and the poll endpoint, in-process through an `*http.Client` it hands out, no socket involved |
 | `conformance` (own module) | Runs the OpenID conformance suite's SSF receiver test plans against the receiver, with the suite started by testcontainers-go, see [Conformance](#conformance) |
 
@@ -60,11 +60,18 @@ sends the status and body it returns (see [Any framework](#any-framework)).
   `PS384`, `PS512`, `ES384` and `ES512`, and RSA keys of at least 2048 bits. The algorithms on
   256-bit elliptic curves (`ES256`, `EdDSA`), which are being deprecated for JOSE, are accepted
   when `set-validation.accepted-algorithms` lists them, with a warning. A `jti` of more than 255
-  characters, which the stores could not keep, is rejected.
+  characters or with U+0000, which the stores could not keep, is rejected, as is a SET with text
+  that is not Unicode (an escaped surrogate without its pair, RFC 8259, section 8.2) and one
+  with an event that has no type.
+- Holds a SET to **what the receiver demands of it** beyond that: an age limit by event type,
+  family or namespace from the configuration, and the `SETPolicy`s of the application, see
+  [What a receiver demands of a SET](#what-a-receiver-demands-of-a-set).
 - Resolves **subjects** (RFC 9493): every simple format, complex subjects, aliases, the `scim`
   format, and the conventions of early SSF drafts and of Keycloak behind explicit modes.
 - Knows the **event types** of SSF, CAEP, RISC and SCIM Events (RFC 9967) by URI and by alias
-  (`CaepSessionRevoked`), and lets you register aliases for vendor specific types. The **typed
+  (`CaepSessionRevoked`), and lets you register aliases for vendor specific types. The event
+  types of the Workload Identity Shared Events profile (WISE), a draft, are a family of their
+  own (`eventtypes.WISE`) without constants or aliases yet. The **typed
   handlers** `CaepHandler`, `RiscHandler` and `ScimHandler` dispatch by kind with typed access
   to the payload (`event.CredentialType()`, `event.Reason()`, `event.Data()`).
 - **Receives pushed SETs** (RFC 8935): checks the transmitter's `Authorization` header in constant
@@ -78,14 +85,18 @@ sends the status and body it returns (see [Any framework](#any-framework)).
 - **Polls for SETs** (RFC 8936): short or long polling, acknowledgements and error reports ride on
   the next request and wait in a `PollAckStore` until it succeeded, invalid SETs are reported with
   their error code, as is a SET listed under another `jti` than its own, `Retry-After` and `429`
-  are honoured, the acknowledgements owed are flushed on shutdown, batch after batch. An answer
+  are honoured, the acknowledgements owed are flushed on shutdown, batch after batch. A poll goes
+  on fetching a backlog only after a response of which a SET was settled, and the report of a
+  SET whose `jti` no store keeps (too long, not Unicode) is kept in memory until a request
+  carried it, so that such a SET does not come again for good. An answer
   that is not a poll response (no `sets` object, RFC 8936, section 2.3) fails the poll instead of
   passing for "no SETs", unless `poll.allow-empty-response` says otherwise.
 - **Discovers the transmitter** from its `.well-known/ssf-configuration`, at the SSF location and
   at the one OpenID providers tend to use, and holds its issuer and endpoints to `https` unless a
   loopback address or `allow-insecure-http` says otherwise.
 - **Manages its stream** (SSF 1.0, section 8.1): looks a stream up by id, or reuses, updates or
-  creates the stream it wants, in the background with retries, learns the audience of the SETs
+  creates the stream it wants (`ssf.StreamRequest`, with the properties a transmitter defines for
+  itself), in the background with retries, learns the audience of the SETs
   and the poll endpoint from it, refuses a stream the transmitter created with another issuer,
   validates **verification events** by stream and state, and deletes the stream on shutdown when
   asked. The management and poll endpoints are called with a fixed token or one obtained with the
@@ -95,7 +106,9 @@ sends the status and body it returns (see [Any framework](#any-framework)).
   8705), see [Authenticating without a secret](#authenticating-without-a-secret).
 - **Revokes access tokens and sessions**: `session-revoked` events fill a `TokenRevocationStore`;
   `RevocationMiddleware` rejects tokens with that `sid` or that `sub` issued up to the event. A
-  `SessionTerminator` ends server-side sessions as the event arrives; `SubjectMatchesWithin` tells
+  `SessionTerminator` ends server-side sessions as the event arrives, or takes the login out of
+  them, by what `event-actions` maps the event type to;
+  `SubjectMatchesWithin` tells
   which sessions belong to the subject of an event, `scim` subjects included. Both act **only
   within the issuers the transmitter of the event is responsible for**, see
   [The issuers of a transmitter](#the-issuers-of-a-transmitter).
@@ -252,13 +265,19 @@ oauth2:
     key-id: receiver-key                           # optional kid
     # algorithm: PS256                             # default RS256, or ES256/ES384/ES512 by the curve
     # audience: https://idp.example/realms/demo    # default the token endpoint
+    # certificate: file:/etc/ssf/receiver.crt      # names the certificate in x5t#S256, for Entra ID
 ```
 
 - **`private-key-jwt`** (`private_key_jwt`, OpenID Connect Core 1.0, section 9; RFC 7523): every
   token request carries a new JWT signed with the key of the receiver, valid for a minute.
   Encrypted keys are not supported, Go's standard library does not decrypt PKCS #8. A key of the
-  curve P-256 is used with a warning, as `ES256` is being deprecated. In code:
-  `receiver.NewPrivateKeyJWTTokenProvider`.
+  curve P-256 is used with a warning, as `ES256` is being deprecated. For an authorization server
+  that finds the key of the client by its certificate and not by a `kid`, Microsoft Entra ID for
+  instance, `private-key-jwt.certificate` is the certificate of the key in PEM format, a path or
+  the content: the JWT names it in its `x5t#S256` header (RFC 7515, section 4.1.8); with
+  `algorithm: PS256` that is what Entra documents for its certificate credentials. Not yet tried
+  against an Entra tenant. In code: `receiver.NewPrivateKeyJWTTokenProvider` with
+  `ClientCredentialsOptions.ClientAssertionCertificate`.
 - **`client-assertion`**: a JWT the platform issues for the workload, such as the projected
   service account token of a Kubernetes pod, read from `oauth2.client-assertion.file` with every
   token request, or provided by a `receiver.ClientAssertionProvider` given with
@@ -354,6 +373,19 @@ rcv, err := receiver.New(config, receiver.WithHandler(receiver.Caep(stepUp{})))
 implements `OnCaepEvent` (`OnRiscEvent`, `OnScimEvent`) sees every event of its family first and
 dispatches with `receiver.DispatchCaepEvent` when it wants to.
 
+A handler for the events of one type without the methods per kind is a function:
+`Context.Events()` gives the events of a SET as the types of their families (`*caep.Event`,
+`*risc.Event`, `*scim.Event`, `*ssf.StreamEvent`, and `*ssf.GenericEvent` for an event type that
+has no model), `receiver.EventsOf[*caep.Event](event)` those of one, and `receiver.ForEvents`
+calls a function for each:
+
+```go
+audit := receiver.ForEvents(func(ctx context.Context, event *caep.Event, set *receiver.Context) error {
+    log.Info("CAEP event", "event", event.Alias(), "by", event.Initiator(), "jti", set.EventToken().JTI())
+    return nil
+})
+```
+
 ### Ending sessions
 
 An application whose sessions are not access tokens (an OIDC client with a session cookie) gives
@@ -376,9 +408,51 @@ func (s *sessions) TerminateSessions(ctx context.Context, subject *ssf.Subject, 
 rcv, err := receiver.New(config, receiver.WithSessionTerminator(sessions))
 ```
 
-`easyssf.receiver.session-termination` says which events end which sessions (`CaepSessionRevoked`
-ends the session named, `CaepCredentialChange` all sessions of the user) and how a `scim` subject
-is matched (`externalId` and `id` with `sub`, `userName` with `preferred_username` by default).
+`easyssf.receiver.event-actions` says what an event does, by event type (alias or URI), and
+`session-termination` how a `scim` subject is matched (`externalId` and `id` with `sub`,
+`userName` with `preferred_username` by default):
+
+```yaml
+event-actions:                               # the first two are the defaults, entries add to them
+  CaepSessionRevoked: terminate-session      # the session the event names, or all of the user if it names none
+  CaepCredentialChange: logout-user          # all sessions of the user, and the session it names
+  CaepAssuranceLevelChange: require-authentication   # the login is taken out, the session stays
+  RiscAccountDisabled: log                   # logged with its subject, nothing changes
+  CaepRiskLevelChange: notify-security       # an action of the application
+```
+
+`ignore` takes a default away. `require-authentication` needs a terminator that also implements
+`receiver.AuthenticationRequirer` (`RequireAuthentication(ctx, subject, issuers)`); one that
+cannot take the login out of a session ends it, so that nobody stays logged in who should not.
+The lists `session-termination.session-event-types` and `user-event-types` of earlier releases
+are deprecated, still work and are removed in 0.11.0: a list that is set replaces the events
+mapped to its action.
+
+The event is named by its alias or URI. An alias is found whatever its case is, as an
+environment variable or a loader that lowers keys has it (`caepsessionrevoked`); such an entry
+goes before one that writes the alias as it is, so the environment wins over a file. A key that
+is no event type, a misspelt alias for instance, fails `Config.Validate` and with it
+`receiver.New`.
+
+The key is not about sessions alone. Any other name is that of a `receiver.EventAction` given
+with `receiver.WithEventAction`, which is applied to every event of the types mapped to it,
+whatever the event is about, a user, a device or a workload; `log` and `ignore` are there for any
+event type as well. The three actions on sessions and the two defaults need session termination
+to be on (`session-termination.enabled`, which it is by default, and a `SessionTerminator`):
+where there are no sessions, an event the configuration maps to one of them does nothing, and a
+warning says so when the receiver starts. A receiver without sessions maps its event types to
+its own actions:
+
+```go
+isolate := receiver.EventActionFunc("isolate-workload", func(ctx context.Context, event ssf.Event, set *receiver.Context) error {
+    return mesh.Isolate(ctx, set.SubjectFor(event.EventType()).Identifier().Value())   // idempotent
+})
+rcv, err := receiver.New(config, receiver.WithEventAction(isolate))   // event-actions: {<event type URI>: isolate-workload}
+```
+
+An action with the name of one of the receiver takes its place, and a name nobody has fails
+`receiver.New`. An event type has one action; what depends on more than the type, the reason of
+an event for instance, is decided in the action or in a handler.
 
 The `issuers` are those of [the transmitter of the event](#the-issuers-of-a-transmitter). An event
 whose subject names another issuer does not reach the terminator; for the subjects that name none
@@ -386,6 +460,47 @@ whose subject names another issuer does not reach the terminator; for the subjec
 matches claims whose `iss` is one of them, so a session of a login that does not tell its issuer
 is not ended. Pass them on: with `receiver.SubjectMatches`, which matches whatever the issuer, a
 transmitter ends the sessions of the users of another identity provider.
+
+### What a receiver demands of a SET
+
+RFC 8417 does not limit the age of a SET, and nothing is refused for its age by default. A
+receiver for which an event is worth nothing, or does harm, when it comes late says how old a SET
+may be (`iat`); an older one is refused with `invalid_request`:
+
+```yaml
+set-validation:
+  max-age: 24h                               # every SET nothing else is said of
+  event-max-age:
+    caep: 1h                                 # a family: caep, risc, scim, wise or ssf
+    CaepSessionRevoked: 5m                   # an event type, by alias or URI
+    "https://events.example/billing/": 10m   # what the URIs of some event types start with, ending in / or :
+```
+
+The event type comes before such a start, the longest start first, that before the family, and
+that before `max-age`; a SET with several events is held to the shortest. A name that is none of
+these fails `Config.Validate`, and an alias is found whatever its case is. A transmitter delivers
+a SET again that could not be delivered, with the `iat` it had: the limit has to be longer than
+the transmitter keeps trying, or SETs are lost that way. The age is taken without a clock skew.
+
+What else an application demands, by event type, family or transmitter, is a `receiver.SETPolicy`.
+It is asked about every SET that is verified and refuses one with `receiver.Rejected` and an error
+code of RFC 8935, section 2.4; a refused SET is not handled, not recorded as processed, and its
+transmitter is told the error:
+
+```go
+onlySessions := receiver.SETPolicyFunc(func(ctx context.Context, token *ssf.EventToken) error {
+    if _, ok := token.Events()[eventtypes.CaepSessionRevoked]; !ok {
+        return receiver.Rejected(receiver.AccessDenied, "Only session-revoked events are taken from this transmitter")
+    }
+    return nil
+})
+rcv, err := receiver.New(config, receiver.WithSETPolicy(onlySessions))
+```
+
+`receiver.New` gives the age limits of the configuration and then these policies to the verifier
+each transmitter ends up with, also one a `WithTransmitterCustomizer` put in. Without a
+`Receiver`: `VerifierOptions.Policies`, `receiver.ApplySETPolicies(verifier, policies...)` for a
+verifier of another kind, and `receiver.NewSETMaxAgePolicyBuilder()` for the age limit.
 
 ### Sharing state between instances
 
@@ -396,17 +511,40 @@ tables of the Java library (`EASYSSF_PROCESSED_SET`, `EASYSSF_REVOCATION`, `EASY
 ```go
 db, err := sql.Open("pgx", databaseURL)
 stores := sqlstore.NewStores(sqlstore.NewOperations(db, sqlstore.PostgreSQL), config)
-if err := stores.PrepareTables(ctx); err != nil { ... }   // checks or creates the tables, per easyssf.receiver.data
+if err := stores.PrepareTables(ctx); err != nil { ... }   // migrates or checks the tables, per easyssf.receiver.data
 cleanup := stores.Cleanup()                               // purges expired rows every data.cleanup-interval
 cleanup.Start(ctx)
 rcv, err := receiver.New(config, append(stores.Options(), receiver.WithHandler(...))...)
 ```
 
-`sqlstore.SQLite` (modernc.org/sqlite, no cgo), `sqlstore.PostgreSQL` (pgx) and `sqlstore.MySQL`
-(go-sql-driver) are the known dialects, `sqlstore.DialectFor(driverName)` picks one; the statements
-are plain SQL with `?` placeholders, rewritten to `$n` for PostgreSQL. `schema.sql` and
-`migration/*.sql` of the package are the files of the Java library byte for byte, for Flyway or
-Liquibase; `initialize-schema: always` lets the stores create and upgrade the tables themselves.
+`sqlstore.SQLite` (modernc.org/sqlite, no cgo), `sqlstore.PostgreSQL` (pgx), `sqlstore.MySQL` and
+`sqlstore.MariaDB` (go-sql-driver) are the known dialects, `sqlstore.DialectFor(driverName)` picks
+one; the statements are plain SQL with `?` placeholders, rewritten to `$n` for PostgreSQL, and
+`sqlstore.StoreStatements` with `NewStoresWithStatements` changes one for an installation that
+needs it.
+
+The schema has versions. With `initialize-schema: always` (or `embedded` on SQLite)
+`PrepareTables` creates the table `EASYSSF_SCHEMA_VERSION` and all three tables and applies the
+numbered migrations (`sqlstore.Migrate`), each once, also where several instances start together;
+with `never` it changes nothing and fails if the version table says the tables are behind. Either
+way it then checks every table: **identifiers have to be compared exactly**, a table whose
+collation takes `order-A` and `order-a` for one is refused with the statements that change it.
+`schema.sql`, `schema-mysql.sql`, `schema-mariadb.sql` and `migration/*.sql` of the package are
+the files of the Java library byte for byte, for Flyway or Liquibase: an installation with its own
+migration tool runs the numbered scripts from `V2` on, `V1__baseline.sql` is the schema of 0.9.0.
+
+**Upgrading from 0.9.0 on MySQL or MariaDB:** the tables have to be rebuilt so that identifiers
+are compared exactly. `initialize-schema: always` does it on startup, as migration 2, which takes
+as long as the tables are large; otherwise, and to choose the moment, run `schema-mysql.sql` or
+`schema-mariadb.sql` with your table prefix before startup. See the CHANGELOG for the revocations
+that have to be reapplied.
+
+**Issuers of up to 255 characters**: that is what the tables keep. `receiver.New` fails for a
+transmitter with a longer issuer when it is given these stores and uses them for it (the one
+for acknowledgements only for a transmitter that is polled), and names the setting. The stores
+refuse such an issuer themselves as well, and a longer poll endpoint of a poller that is known by
+it, without quoting it. Ids of sessions and subjects may be longer, they are kept as their SHA-256
+then.
 On another store, implement `JTIDedupStore`, `TokenRevocationStore` and `PollAckStore` and give
 them to `receiver.New` with `WithDedupStore`, `WithTokenRevocationStore` and `WithPollAckStore`.
 
@@ -466,6 +604,10 @@ signer, err := signing.NewSigner(privateKey, jose.RS256, "key-1") // RSA, ECDSA 
 set, err := signer.Sign(claims)                                   // typ secevent+jwt, kid key-1
 ```
 
+`caep.NewEvent`, `risc.NewEvent` and `scim.NewEvent` build an event with a method for each claim
+its family reads, and refuse an event type of another family:
+`ssf.NewSET(issuer).AddEvent(caep.NewEvent("CaepCredentialChange").CredentialType("password").MustEvent())`.
+
 ## Examples
 
 [`receiver-examples/`](receiver-examples) holds the ports of the Spring Boot examples: a resource server that rejects
@@ -494,8 +636,11 @@ manual runs against a suite of your own.
 
 ## Not included (yet)
 
-- A transmitter: this is a receiver library. `ssf.NewSET` and `ssf/signing` make and sign SETs
-  for tests and small senders; the stream management and delivery of a transmitter are not here.
+- A transmitter: this is a receiver library. `ssf.NewSET`, the event builders and `ssf/signing`
+  make and sign SETs for tests and small senders, and `ssf` has the vocabulary of both sides
+  (`ssf.ParseStreamRequest`, `ssf.NewStreamConfigurationBuilder`,
+  `ssf.NewTransmitterMetadataBuilder`); the stream management and delivery of a transmitter are
+  not here yet.
 - An OpenTelemetry or Prometheus implementation of `Metrics`; it is a small interface, implement
   it over your meter.
 - Session integrations for gorilla/sessions or scs; `SessionTerminator` and `SubjectMatchesWithin` are
@@ -505,7 +650,7 @@ manual runs against a suite of your own.
 
 ```sh
 go test -race ./...                                   # everything, in-process, no network, no Docker
-EASYSSF_DATABASE_TESTS=true EASYSSF_POSTGRES_URL=... EASYSSF_MYSQL_URL=... go test ./receiver/sqlstore
+EASYSSF_DATABASE_TESTS=true EASYSSF_POSTGRES_URL=... EASYSSF_MYSQL_URL=... EASYSSF_MARIADB_URL=... go test ./receiver/sqlstore
 go vet ./... && gofmt -l . && make lint    # golangci-lint and govulncheck
 go run ./receiver-examples/resource-server              # against the Keycloak of receiver-examples/keycloak
 ```
