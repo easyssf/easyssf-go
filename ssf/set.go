@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"reflect"
 	"time"
 
 	"github.com/easyssf/easyssf-go/ssf/eventtypes"
@@ -96,8 +97,29 @@ func (b *SETBuilder) Event(eventType string, payload Claims) *SETBuilder {
 	return b
 }
 
+// AddEvent adds an event that was built or read as one: a caep.Event, risc.Event or scim.Event
+// of the builders of their packages, a StreamEvent or a GenericEvent. Its type and payload go
+// into the events claim as with Event; a nil event is an error of Claims.
+func (b *SETBuilder) AddEvent(event Event) *SETBuilder {
+	if isNilEvent(event) {
+		b.err = errors.Join(b.err, errors.New("event must not be nil"))
+		return b
+	}
+	return b.Event(event.EventType(), event.Payload())
+}
+
+// isNilEvent tells a nil interface from a nil pointer in one, which the factories of the event
+// packages return for an event type that is not theirs.
+func isNilEvent(event Event) bool {
+	if event == nil {
+		return true
+	}
+	value := reflect.ValueOf(event)
+	return value.Kind() == reflect.Pointer && value.IsNil()
+}
+
 // Claim sets any other claim, for example the ones of a profile; nil removes it. The events
-// are set with Event.
+// are set with Event and AddEvent.
 func (b *SETBuilder) Claim(name string, value any) *SETBuilder {
 	if value == nil {
 		delete(b.claims, name)

@@ -15,6 +15,11 @@ const (
 	PushURI = "urn:ietf:rfc:8935"
 	// PollURI identifies poll delivery in a stream configuration.
 	PollURI = "urn:ietf:rfc:8936"
+	// LegacyPushURI is the name of push delivery in the drafts before SSF 1.0 (the SSE
+	// framework, ProfileSSECAEP), which took it from RISC.
+	LegacyPushURI = "https://schemas.openid.net/secevent/risc/delivery-method/push"
+	// LegacyPollURI is the name of poll delivery in the drafts before SSF 1.0.
+	LegacyPollURI = "https://schemas.openid.net/secevent/risc/delivery-method/poll"
 )
 
 // URI is the identifier of the delivery method in a stream configuration.
@@ -24,6 +29,18 @@ func (m DeliveryMethod) URI() string {
 		return PushURI
 	case Poll:
 		return PollURI
+	}
+	return ""
+}
+
+// LegacyURI is the name of the delivery method in the drafts before SSF 1.0 (the SSE framework,
+// ProfileSSECAEP), which took it from RISC.
+func (m DeliveryMethod) LegacyURI() string {
+	switch m {
+	case Push:
+		return LegacyPushURI
+	case Poll:
+		return LegacyPollURI
 	}
 	return ""
 }
@@ -39,13 +56,14 @@ func (m DeliveryMethod) String() string {
 	return "unknown"
 }
 
-// DeliveryMethodFromURI returns the delivery method with the given identifier; ok is false for
-// any other string.
+// DeliveryMethodFromURI returns the delivery method with the given identifier, the method of a
+// delivery, of SSF 1.0 or of the drafts before it (LegacyURI); ok is false for any other
+// string.
 func DeliveryMethodFromURI(uri string) (m DeliveryMethod, ok bool) {
 	switch uri {
-	case PushURI:
+	case PushURI, LegacyPushURI:
 		return Push, true
-	case PollURI:
+	case PollURI, LegacyPollURI:
 		return Poll, true
 	}
 	return 0, false

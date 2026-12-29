@@ -21,7 +21,7 @@ import (
 // The typ headers a Signer sets.
 const (
 	// SecEventJWTType is the typ of a SET (RFC 8417, section 2.3): "secevent+jwt".
-	SecEventJWTType = "secevent+jwt"
+	SecEventJWTType = ssf.SETJWTType
 	// JWTType is the typ of a plain JWT (RFC 7519, section 5.1).
 	JWTType = "JWT"
 )

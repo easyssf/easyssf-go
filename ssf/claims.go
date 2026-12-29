@@ -65,7 +65,11 @@ func Int64(value any) (n int64, ok bool) {
 }
 
 // Strings reads a JSON array of strings; other values give nil, non-string elements are skipped.
+// A []string, which claims that were built rather than decoded may hold, is read as it is.
 func Strings(value any) []string {
+	if list, ok := value.([]string); ok {
+		return append([]string(nil), list...)
+	}
 	array, ok := value.([]any)
 	if !ok {
 		return nil
@@ -85,7 +89,7 @@ func Audiences(aud any) []string {
 	switch v := aud.(type) {
 	case string:
 		return []string{v}
-	case []any:
+	case []any, []string:
 		return Strings(v)
 	}
 	return nil

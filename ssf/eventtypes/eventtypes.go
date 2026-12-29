@@ -1,6 +1,8 @@
 // Package eventtypes holds the event type URIs defined by OpenID SSF, CAEP and RISC, and by
 // SCIM Events (RFC 9967), together with short aliases (for example CaepSessionRevoked) that can
-// be used wherever an event type is expected.
+// be used wherever an event type is expected. The event types of OpenID WISE, which is a draft,
+// have their family (WISE) and no constants or aliases here yet: an application registers the
+// ones it uses with RegisterAlias.
 //
 // Event types are identified by their URIs; the aliases are a convenience of easyssf, the family
 // and the event name in PascalCase. Both forms are accepted wherever an event type is named;
@@ -10,6 +12,7 @@ package eventtypes
 
 import (
 	"fmt"
+	"net/url"
 	"sort"
 	"strings"
 	"sync"
@@ -20,7 +23,126 @@ const (
 	caepNamespace = "https://schemas.openid.net/secevent/caep/event-type/"
 	riscNamespace = "https://schemas.openid.net/secevent/risc/event-type/"
 	scimNamespace = "urn:ietf:params:scim:event:"
+	wiseNamespace = "https://schemas.openid.net/secevent/wise/event-type/"
 )
+
+// Family is the specification an event type comes from. A family is known by the namespace of
+// its event types, so a later event type of a specification is of its family before easyssf has
+// a constant for it. The zero value is no family: an event type in none of the namespaces, a
+// vendor specific one for example.
+type Family int
+
+const (
+	// SSF: the events about a stream itself (SSF 1.0, sections 8.1.4 and 8.1.5), verification
+	// and stream updated. A receiver does not ask for them and a transmitter does not list them
+	// as supported.
+	SSF Family = iota + 1
+	// CAEP: the events of the Continuous Access Evaluation Profile (CAEP 1.0).
+	CAEP
+	// RISC: the events of the Risk Incident Sharing and Coordination Profile (RISC 1.0).
+	RISC
+	// SCIM: SCIM Events (RFC 9967).
+	SCIM
+	// WISE: the events of the Workload Identity Shared Events profile (OpenID WISE 1.0, section
+	// "Event Types"), which is a draft: workload credentials, workloads, trust anchors and
+	// federations, policies and posture. easyssf has no constants and no aliases for them yet,
+	// as their names may change; an application registers the ones it uses with RegisterAlias.
+	WISE
+)
+
+// Families are the families, in the order SSF, CAEP, RISC, SCIM, WISE.
+var Families = []Family{SSF, CAEP, RISC, SCIM, WISE}
+
+// Namespace is what the event type URIs of the family begin with, "" for no family.
+func (f Family) Namespace() string {
+	switch f {
+	case SSF:
+		return ssfNamespace
+	case CAEP:
+		return caepNamespace
+	case RISC:
+		return riscNamespace
+	case SCIM:
+		return scimNamespace
+	case WISE:
+		return wiseNamespace
+	}
+	return ""
+}
+
+// String is the name of the family: SSF, CAEP, RISC, SCIM or WISE, "" for no family.
+func (f Family) String() string {
+	switch f {
+	case SSF:
+		return "SSF"
+	case CAEP:
+		return "CAEP"
+	case RISC:
+		return "RISC"
+	case SCIM:
+		return "SCIM"
+	case WISE:
+		return "WISE"
+	}
+	return ""
+}
+
+// FamilyOf is the specification an event type, alias or URI, is of, by its namespace; the zero
+// value for an event type of none of them, a vendor specific one for example.
+func FamilyOf(aliasOrURI string) Family {
+	if aliasOrURI == "" {
+		return 0
+	}
+	uri := Resolve(aliasOrURI)
+	for _, family := range Families {
+		if strings.HasPrefix(uri, family.Namespace()) {
+			return family
+		}
+	}
+	return 0
+}
+
+// FamilyNamed is the family a configuration names: ssf, caep, risc, scim or wise, in upper or
+// lower case; the zero value for any other name.
+func FamilyNamed(name string) Family {
+	for _, family := range Families {
+		if strings.EqualFold(family.String(), name) {
+			return family
+		}
+	}
+	return 0
+}
+
+// OfFamily are the event types of a specification that easyssf has a constant for, as URIs in
+// the order of the specification; nil for no family.
+func OfFamily(family Family) []string {
+	namespace := family.Namespace()
+	if namespace == "" {
+		return nil
+	}
+	var uris []string
+	for _, pair := range builtIn {
+		if strings.HasPrefix(pair[1], namespace) {
+			uris = append(uris, pair[1])
+		}
+	}
+	return uris
+}
+
+// Deliverable are the event types a stream can deliver: those of CAEP, RISC and SCIM Events
+// that easyssf has a constant for, as URIs, family by family in the order of their
+// specifications. The events about a stream itself (the SSF family) are not among them, as
+// nobody asks for them, and neither is what RegisterAlias added: an application that offers
+// event types of its own names them.
+func Deliverable() []string {
+	uris := make([]string, 0, len(builtIn))
+	for _, pair := range builtIn {
+		if !strings.HasPrefix(pair[1], ssfNamespace) {
+			uris = append(uris, pair[1])
+		}
+	}
+	return uris
+}
 
 // The event types of SSF 1.0 (section 8.1.4), CAEP 1.0 (section 3), RISC 1.0 (section 2) and
 // SCIM Events (RFC 9967).
@@ -196,21 +318,21 @@ func IsAlias(name string) bool {
 // IsCaepEvent reports whether the event type is in the CAEP namespace, one of the events of CAEP
 // 1.0 or a later one.
 func IsCaepEvent(aliasOrURI string) bool {
-	return strings.HasPrefix(Resolve(aliasOrURI), caepNamespace)
+	return FamilyOf(aliasOrURI) == CAEP
 }
 
 // IsRiscEvent reports whether the event type is in the RISC namespace, one of the events of RISC
 // 1.0 or a later one.
 func IsRiscEvent(aliasOrURI string) bool {
-	return strings.HasPrefix(Resolve(aliasOrURI), riscNamespace)
+	return FamilyOf(aliasOrURI) == RISC
 }
 
 // IsSSFEvent reports whether the event type is in the SSF namespace, a stream management event.
-func IsSSFEvent(aliasOrURI string) bool { return strings.HasPrefix(Resolve(aliasOrURI), ssfNamespace) }
+func IsSSFEvent(aliasOrURI string) bool { return FamilyOf(aliasOrURI) == SSF }
 
 // IsScimEvent reports whether the event type is one of SCIM Events (RFC 9967).
 func IsScimEvent(aliasOrURI string) bool {
-	return strings.HasPrefix(Resolve(aliasOrURI), scimNamespace)
+	return FamilyOf(aliasOrURI) == SCIM
 }
 
 // Resolve resolves an alias to its event type URI. Anything that is not a known alias is returned
@@ -222,6 +344,43 @@ func Resolve(aliasOrURI string) string {
 		return uri
 	}
 	return aliasOrURI
+}
+
+// ResolveName is the event type a configuration names: its URI, its alias, or its alias in
+// another case than it is written in, if only one alias is written that way. A configuration
+// does not always keep the case of a name: the environment variable ..._CAEPSESSIONREVOKED is
+// the key caepsessionrevoked, and viper lowers every key. Unlike Resolve this tells when a name
+// is no event type, so that a setting for nothing is noticed: ok is false for a name that is
+// neither an absolute URI (RFC 8417, section 2.2 has event types as URIs) nor an alias.
+func ResolveName(name string) (uri string, ok bool) {
+	registry.RLock()
+	defer registry.RUnlock()
+	if uri, ok := registry.uriByAlias[name]; ok {
+		return uri, true
+	}
+	if isAbsoluteURI(name) {
+		return name, true
+	}
+	found := ""
+	for alias, uri := range registry.uriByAlias {
+		if strings.EqualFold(alias, name) {
+			if found != "" && found != uri {
+				return "", false
+			}
+			found = uri
+		}
+	}
+	return found, found != ""
+}
+
+// isAbsoluteURI reports whether the text is a URI with a scheme (RFC 3986, section 4.3) and
+// without whitespace.
+func isAbsoluteURI(text string) bool {
+	if strings.ContainsAny(text, " \t\r\n") {
+		return false
+	}
+	parsed, err := url.Parse(text)
+	return err == nil && parsed.IsAbs()
 }
 
 // AliasOf returns the alias of the given event type URI, or the URI itself if it has none.
