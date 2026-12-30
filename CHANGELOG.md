@@ -86,6 +86,14 @@ the SETs whose `jti` no store keeps instead of fetching them for good.
 
 ### Added
 
+- The `conformance` module has the transmitter plans of the OpenID conformance suite next to the
+  receiver plans: `TransmitterUnderTest`, package `transmitter` with what the suite needs
+  (a state without streams for every module, pushes that trust the certificate of the suite,
+  and the CAEP events the suite waits for, published when a verification is requested),
+  `RunTransmitterPlan` and four plan tests, `openid-ssf-transmitter-test-plan` and
+  `openid-ssf-transmitter-caep-test-plan`, each polled and pushed. The nightly workflow runs
+  them.
+
 - `transmitter/sqlstore` has the stores of a transmitter for a database, in the tables of
   `easyssf-transmitter-jdbc` of the Java library, on SQLite, PostgreSQL, MySQL and MariaDB:
   `StreamStore`, `StreamSubjectStore`, `OutboxStore` and `Lock`, or all four with `NewStores`,
@@ -111,12 +119,16 @@ the SETs whose `jti` no store keeps instead of fetching them for good.
   tenant over shared stores. Events are published once under an idempotency key
   (`PublishWith`), a paused stream keeps its events and a disabled one drops them, a stream
   whose receiver went quiet expires (`Settings.InactivityTimeout`), and a receiver may have a
-  pushed and a polled stream (`Settings.StreamPerDeliveryMethod`). Everything is kept in memory
+  pushed and a polled stream (`Settings.StreamPerDeliveryMethod`). The endpoints to add and to
+  remove a subject are `/subjects/add` and `/subjects/remove`, without the colon the examples
+  of the specification have, which some clients and proxies send percent-encoded; with
+  `Settings.SubjectManagementEnabled = false` a transmitter does without them: its metadata
+  names neither and they answer 404. `Options.VerificationListener` is told of a verification a
+  receiver asked for. Everything is kept in memory
   unless the options name other stores: `StreamStore`, `StreamSubjectStore`, `OutboxStore`,
   `SecretStore` and `Lock` are the interfaces of the Java library. Not there yet: OAuth 2.0
   access tokens, introspection and DPoP for receivers, receiver
-  registrations, the profile of the drafts, mappers, metrics, the transmitter plans of the
-  conformance suite and examples. The API may still change.
+  registrations, the profile of the drafts, mappers, metrics and examples. The API may still change.
 
 - `sqlstore.Migrator` applies numbered schema migrations and notes them in a version table, by
   component (`receiver`, `transmitter`, `common`): each once, in order, with one of several
@@ -161,9 +173,10 @@ the SETs whose `jti` no store keeps instead of fetching them for good.
   `session-termination`, as in the Java starter: an action is not about sessions, and a
   receiver of events about workloads or devices has none, and `log` and `ignore` work in every
   receiver. The actions on
-  sessions and their two defaults need session termination to be on; an event the
-  configuration maps to one of them where there are no sessions does nothing, which a warning
-  says when the receiver starts, unless the entry is one of the two defaults. `require-authentication`
+  sessions and their two defaults need session termination to be on; an action for
+  sessions is not applied where there are none, which a warning says when the receiver starts,
+  unless the entry is one of the two defaults. Other handlers see the event whatever it is
+  mapped to. `require-authentication`
   takes the login out of a session and keeps the session, with a `SessionTerminator` that is an
   `AuthenticationRequirer`; one that is not ends the session. It replaces the two lists
   `session-event-types` and `user-event-types` of `session-termination`, which are deprecated,

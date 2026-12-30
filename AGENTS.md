@@ -41,7 +41,7 @@ One Go module, `github.com/easyssf/easyssf-go`. Packages, in dependency order:
 | `transmitter/sqlstore` | The tables of the transmitter shared with Java: `StreamStore`, `StreamSubjectStore`, `OutboxStore`, `Lock`, `Stores`, the schema and its migrations (`schema.go`), the statements (`statements.go`) | `easyssf-transmitter-jdbc` | `transmitter`, `sqlcore` |
 | `ssftest` | `TestTransmitter`: signs SETs, serves metadata and JWK Set, issues tokens, emulates stream management and the poll endpoint, in-process over an `http.RoundTripper` | `easyssf-test` | `ssf`, `go-jose/v4` |
 | `receiver/sqlstore` | The three tables shared with Java, .NET and Rust, on `database/sql`, with the `SQLite`, `PostgreSQL`, `MySQL` and `MariaDB` dialects, the version table and the migrator shared with Java (`migrator.go`), every statement in `StoreStatements` | `easyssf-receiver-sqlx`, `easyssf-receiver-jdbc`, `easyssf-core::jdbc` | `receiver` |
-| `conformance` (module `github.com/easyssf/easyssf-go/conformance`, `replace`d to `../`) | The OpenID conformance suite started with testcontainers-go, the receiver under test that plays the scenarios, the four plan tests (`EASYSSF_CONFORMANCE_TESTS=true`) and `cmd/cts` for manual runs | `easyssf-test-conformance`, `easyssf-receiver-spring-boot-conformance-tests` | `receiver`, `ssftest`, testcontainers-go |
+| `conformance` (module `github.com/easyssf/easyssf-go/conformance`, `replace`d to `../`) | The OpenID conformance suite started with testcontainers-go, the receiver under test that plays the scenarios and the transmitter under test (`transmitter.go`), four plan tests for each (`EASYSSF_CONFORMANCE_TESTS=true`) and `cmd/cts` for manual runs of the receiver | `easyssf-test-conformance`, `easyssf-receiver-spring-boot-conformance-tests`, `easyssf-test-conformance-transmitter`, `easyssf-transmitter-spring-boot-conformance-tests` | `receiver`, `transmitter`, `ssftest`, testcontainers-go |
 | `receiver-examples/*` | The ports of the Spring Boot examples (`resource-server`, `oidc-client`, `scim-provisioning`) and the Keycloak compose setup (`keycloak/`, the same files as in the Java and Rust repositories), in the main module, not published | `receiver-examples/` | `receiver`, `ssftest` |
 
 **No package per web framework.** `net/http` is the standard library, so `receiver.PushHandler`
@@ -87,7 +87,8 @@ cd conformance && EASYSSF_CONFORMANCE_TESTS=true go test -run Plan -timeout 60m 
 - The conformance module is a nested Go module: `go test ./...` from the root does not include
   it, CI runs its Docker-free tests separately and the `Conformance` workflow runs the plans
   nightly and on demand. Run the plans only when a change touches stream management, polling,
-  verification or the harness, and say so; the suite images are pinned by digest in
+  verification or the harness, and say so; the transmitter plans (`-run 'TestTransmitter.*Plan'`)
+  when a change touches package `transmitter`; the suite images are pinned by digest in
   `conformance/settings.go`, the same as in the other repositories.
 - `ssftest.SharedKey()` is one 2048 bit RSA key per process: generating one takes long enough that
   the tests would crawl otherwise. `ssftest.GenerateKey` always makes a fresh key, for SETs the
@@ -235,6 +236,7 @@ The Java test classes and their Go files, so that the four suites can be compare
 | `SsfTransmittersTests`, `SsfTransmitterSettingsTests`, `SsfSetSignerRotationTests`, `SsfSetRoundTripTests`, `SsfReceiverAuthenticatorTests`, `SsfReceiverAccessTests` | `transmitter/transmitters_test.go` |
 | `JdbcSsfOutboxStoreTests`, `JdbcSsfStreamStoresTests`, `JdbcSsfTransmitterTests`, `SsfTransmitterJdbcStatementsTests` | `transmitter/sqlstore/stores_test.go`, `schema_test.go`, `transmitter_test.go` |
 | `ConformanceSuiteModulesTests`, `ConformanceRunLocalTransmitterTests`, the four plan tests | `conformance/modules_test.go`, `conformance/run_test.go`, `conformance/plans_test.go` |
+| `AbstractTransmitterConformanceTest`, `SpringTransmitterConformanceTest`, the four transmitter plan tests | `conformance/transmitter.go`, `conformance/transmitter_test.go`, `conformance/transmitter_plans_test.go` |
 
 Go only, no counterpart in the other ports: `receiver.Authorizer` (every transmitter call goes
 through one; `TokenProvider`s are Authorizers), `RetryOptions` for management, metadata and JWK
@@ -299,8 +301,8 @@ Not ported yet: `JdbcSsfReceiverRegistrationStore`, the `auth.oauth2` package (a
 `SsfReceiverRegistration` and with it per-receiver limits and the verification event whatever
 the status, the SSE profile of the drafts, `SsfSubjectMapper`, `SsfEventMapper`,
 `SsfSubjectMatcher`, `SsfPushAuthorizer` beyond `HTTPSETPusher.Authorize`,
-`SsfTransmitterAuthorizer`, metrics, observations, long polling, the transmitter plans of the
-conformance suite and the examples. A SET is queued in a transaction of the caller with an
+`SsfTransmitterAuthorizer`, metrics, observations, long polling, the transmitter plans on
+PostgreSQL and the examples. A SET is queued in a transaction of the caller with an
 `OutboxStore` over that `*sql.Tx`; the dispatcher does not wait for the commit before it wakes
 the drainer (`afterCommit` in Java), the next tick finds the entry.
 

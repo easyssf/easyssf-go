@@ -442,8 +442,9 @@ with `receiver.WithEventAction`, which is applied to every event of the types ma
 whatever the event is about, a user, a device or a workload; `log` and `ignore` are there for any
 event type as well. The three actions on sessions and the two defaults need session termination
 to be on (`session-termination.enabled`, which it is by default, and a `SessionTerminator`):
-where there are no sessions, an event the configuration maps to one of them does nothing, and a
-warning says so when the receiver starts. A receiver without sessions maps its event types to
+where there are no sessions, an action for them is not applied, and a warning says so when the
+receiver starts. Other handlers see the event whatever it is mapped to: token revocation acts on
+a session revoked event also when it is mapped to `log`. A receiver without sessions maps its event types to
 its own actions:
 
 ```go
@@ -654,7 +655,7 @@ What it does:
 | `/jwks` | JWK Set |
 | `/streams` | stream configuration: `POST`, `GET`, `PATCH`, `PUT`, `DELETE` |
 | `/status` | stream status: `GET`, `POST` |
-| `/subjects:add`, `/subjects:remove` | subjects of a stream |
+| `/subjects/add`, `/subjects/remove` | subjects of a stream; not there with `Settings.SubjectManagementEnabled = false` |
 | `/verify` | verification request |
 | `/poll/{stream_id}` | poll delivery |
 
@@ -692,8 +693,8 @@ Limits, on purpose for now: one stream per receiver, or one per delivery method
 of the application; pushes go to https URLs only unless `Settings.InsecurePushEndpointPatterns`
 names others, for development; a failed push is tried again by the clock, so SETs may arrive out
 of order after a failure. Not there yet, where the Java library has them: OAuth 2.0 access tokens, introspection and DPoP for receivers, receiver registrations, the
-profile of the drafts before SSF 1.0, subject and event mappers, metrics and tracing, the
-transmitter plans of the conformance suite, and examples.
+profile of the drafts before SSF 1.0, subject and event mappers, metrics and tracing, and
+examples.
 
 ## Examples
 

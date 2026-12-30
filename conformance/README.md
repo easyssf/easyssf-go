@@ -18,6 +18,50 @@ library next to it), so that the Docker client it needs stays out of the library
   module as a subtest and asserts the result the suite reports.
 - the **scenarios against the test transmitter** (`run_test.go`), which run with `go test` like
   any other test and need no Docker.
+- the **transmitter under test** (`TransmitterUnderTest`, `transmitter.go`) and its four plan
+  tests (`transmitter_plans_test.go`), the port of `easyssf-test-conformance-transmitter` and
+  `easyssf-transmitter-spring-boot-conformance-tests`: package `transmitter` served over https
+  where the suite reaches it, see [The transmitter plans](#the-transmitter-plans).
+
+## The transmitter plans
+
+The suite plays the receiver for `openid-ssf-transmitter-test-plan` and
+`openid-ssf-transmitter-caep-test-plan`, each with poll and push delivery, a fixed access token
+(`ssf_auth_mode=static`) and the metadata found from the issuer
+(`ssf_server_metadata=discovery`). `RunTransmitterPlan` creates the plan and runs every module as
+a subtest.
+
+```sh
+cd conformance
+EASYSSF_CONFORMANCE_TESTS=true go test -run 'TestTransmitter.*Plan' -timeout 60m -v .
+```
+
+| Test | Plan | Variant |
+|---|---|---|
+| `TestTransmitterSSF10PollPlan` | `openid-ssf-transmitter-test-plan` | `ssf_delivery_mode=poll`, `ssf_profile=default` |
+| `TestTransmitterSSF10PushPlan` | `openid-ssf-transmitter-test-plan` | `ssf_delivery_mode=push`, `ssf_profile=default` |
+| `TestTransmitterCaepInterop10PollPlan` | `openid-ssf-transmitter-caep-test-plan` | `ssf_delivery_mode=poll` |
+| `TestTransmitterCaepInterop10PushPlan` | `openid-ssf-transmitter-caep-test-plan` | `ssf_delivery_mode=push` |
+
+`TransmitterUnderTest` is package `transmitter` with what the suite needs and an application
+would not have:
+
+- It listens on the port of the system under test (`CTS_RECEIVER_PORT`, 9444) with the TLS
+  identity of the receiver under test; the suite accepts any certificate. Its issuer is
+  `https://host.testcontainers.internal:9444`.
+- Every module gets a transmitter without streams, with the same issuer and the same signing
+  key (`Reset`), so that what one module leaves behind does not reach the next.
+- It pushes with a client that trusts the certificate of the suite.
+- The module `openid-ssf-transmitter-stream-caep-interop` asks for a verification event and then
+  waits for somebody to trigger CAEP events at the transmitter; the suite calls nothing for
+  that. The transmitter under test publishes one of each when a verification is requested
+  (`transmitter.Options.VerificationListener`).
+- A receiver has one stream, so the module
+  `openid-ssf-transmitter-poll-endpoint-url-unique-per-stream`, which asks for a second, may
+  end as skipped.
+
+It keeps its streams and its outbox in memory; the Java tests can run the plans on PostgreSQL as
+well, which is not ported.
 
 ## Automated tests
 
