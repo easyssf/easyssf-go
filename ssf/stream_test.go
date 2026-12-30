@@ -519,3 +519,16 @@ func TestPropertyThatIsNullIsOneThatIsNotAskedFor(t *testing.T) {
 		t.Fatal("null is another value than the one that was asked for")
 	}
 }
+
+func TestPushDeliveryNeedsAnEndpointAlsoUnderTheNameTheDraftsHadForIt(t *testing.T) {
+	for _, method := range []string{ssf.PushURI, ssf.LegacyPushURI} {
+		var refused *ssf.StreamRequestError
+		if _, err := ssf.ParseStreamDelivery(map[string]any{"method": method}); !errors.As(err, &refused) || refused.Member != "delivery.endpoint_url" {
+			t.Fatalf("%s: %v", method, err)
+		}
+	}
+	// which a receiver that polls does not name
+	if polled, err := ssf.ParseStreamDelivery(map[string]any{"method": ssf.LegacyPollURI}); err != nil || polled.IsPush() {
+		t.Fatalf("%v %v", polled, err)
+	}
+}

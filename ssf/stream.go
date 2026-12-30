@@ -679,7 +679,8 @@ func ParseStreamDelivery(delivery any) (*StreamDelivery, error) {
 			return nil, &StreamRequestError{Member: "delivery.endpoint_url", Message: "must be an absolute URL"}
 		}
 		endpointURL = parsed
-	} else if method == PushURI {
+	} else if named, _ := DeliveryMethodFromURI(method); named == Push {
+		// by either name of the method: the one of SSF 1.0 and the one the drafts had
 		return nil, &StreamRequestError{Member: "delivery.endpoint_url", Message: "is required for push delivery"}
 	}
 	header := ""
