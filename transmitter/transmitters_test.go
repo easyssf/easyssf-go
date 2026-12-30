@@ -6,6 +6,7 @@ import (
 	"crypto/elliptic"
 	"crypto/rand"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/url"
 	"strings"
@@ -393,40 +394,104 @@ func TestRefusesEncryptionKeysWhenLoadingTheSigningKey(t *testing.T) {
 	}
 }
 
-// A receiver that goes by key_ops, Web Crypto for instance, does not verify with a key that
-// says sign.
-func TestPublishedKeysDoNotSaySignWhereTheKeyThatSignsSaysSign(t *testing.T) {
+// publishedKeys are the keys of a JWK Set by key id, as JSON objects.
+func publishedKeys(t *testing.T, keys *transmitter.KeySigner) map[string]map[string]any {
+	t.Helper()
+	encoded, err := keys.JWKSet(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var set struct {
+		Keys []map[string]any `json:"keys"`
+	}
+	if err := json.Unmarshal(encoded, &set); err != nil {
+		t.Fatal(err)
+	}
+	published := map[string]map[string]any{}
+	for _, key := range set.Keys {
+		for _, private := range []string{"d", "p", "q"} {
+			if _, there := key[private]; there {
+				t.Fatalf("a private key is published: %s", encoded)
+			}
+		}
+		published[key["kid"].(string)] = key
+	}
+	return published
+}
+
+func operations(key map[string]any) string {
+	listed, said := key["key_ops"].([]any)
+	if !said {
+		return "not said"
+	}
+	return fmt.Sprint(listed)
+}
+
+// RFC 7517, section 4.3: key_ops says what a key is for, and a receiver that goes by it, Web
+// Crypto for instance, does not verify with a key that says sign.
+func TestPublishedKeysSayVerifyWhereTheKeyThatSignsSaysSign(t *testing.T) {
 	signs := jwkSaying(t, "signs", map[string]any{"use": "sig", "key_ops": []string{"sign"}})
-	both := jwkSaying(t, "both", map[string]any{"key_ops": []string{"sign", "verify"}})
-	for _, keys := range []func() (*transmitter.KeySigner, error){
-		func() (*transmitter.KeySigner, error) { return transmitter.NewKeySignerFromJWK(signs) },
-		func() (*transmitter.KeySigner, error) {
-			return transmitter.NewKeySignerFromJWKSet(rawJWKSetOf(t, signs, both, jwkSaying(t, "plain", nil)))
-		},
-	} {
-		loaded, err := keys()
-		if err != nil || loaded.KeyID() != "signs" {
-			t.Fatalf("%v", err)
-		}
-		published, err := loaded.JWKSet(ctx)
-		if err != nil || strings.Contains(string(published), `"sign"`) || strings.Contains(string(published), `"d"`) {
-			t.Fatalf("%s %v", published, err)
-		}
-		set, err := loaded.Sign(ctx, ssf.Claims{"iss": issuer})
-		if err != nil {
-			t.Fatal(err)
-		}
-		var verifying jose.JSONWebKeySet
-		if err := json.Unmarshal(published, &verifying); err != nil || verifying.Keys[0].Use != "sig" {
-			t.Fatalf("%s %v", published, err)
-		}
-		parsed, err := jose.ParseSignedCompact(set, []jose.SignatureAlgorithm{jose.ES256})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if _, err := parsed.Verify(verifying.Keys[0]); err != nil {
-			t.Fatal(err)
-		}
+	alone, err := transmitter.NewKeySignerFromJWK(signs)
+	if err != nil || operations(publishedKeys(t, alone)["signs"]) != "[verify]" {
+		t.Fatalf("%v %v", publishedKeys(t, alone), err)
+	}
+	second := jwkSaying(t, "second", map[string]any{"key_ops": []string{"sign", "verify"}})
+	_, publicOnly := privateJWK(t, "public")
+	var public jose.JSONWebKey
+	must(t, json.Unmarshal(publicOnly, &public))
+	publicOnly, err = public.Public().MarshalJSON()
+	must(t, err)
+	var members map[string]any
+	must(t, json.Unmarshal(publicOnly, &members))
+	members["key_ops"] = []string{"verify"}
+	publicOnly, err = json.Marshal(members)
+	must(t, err)
+	keys, err := transmitter.NewKeySignerFromJWKSet(rawJWKSetOf(t, publicOnly, signs, second, jwkSaying(t, "plain", nil)))
+	if err != nil || keys.KeyID() != "signs" {
+		t.Fatalf("%v", err)
+	}
+	published := publishedKeys(t, keys)
+	// the key that signs, and another private key
+	if operations(published["signs"]) != "[verify]" || operations(published["second"]) != "[verify]" || published["signs"]["use"] != "sig" {
+		t.Fatalf("%v", published)
+	}
+	// what was given as a public key is published as it is, and a key that says nothing still
+	// says nothing
+	if operations(published["public"]) != "[verify]" || operations(published["plain"]) != "not said" {
+		t.Fatalf("%v", published)
+	}
+	// the key that signed before still verifies, and one that is retired is forgotten
+	set, err := keys.Sign(ctx, ssf.Claims{"iss": issuer})
+	must(t, err)
+	must(t, keys.Rotate(ecSigner(t, "next")))
+	published = publishedKeys(t, keys)
+	if operations(published["signs"]) != "[verify]" || operations(published["next"]) != "not said" {
+		t.Fatalf("%v", published)
+	}
+	encoded, _ := keys.JWKSet(ctx)
+	var verifying jose.JSONWebKeySet
+	must(t, json.Unmarshal(encoded, &verifying))
+	parsed, err := jose.ParseSignedCompact(set, []jose.SignatureAlgorithm{jose.ES256})
+	must(t, err)
+	if _, err := parsed.Verify(verifying.Key("signs")[0]); err != nil {
+		t.Fatal(err)
+	}
+	if !keys.Retire("signs") || keys.Publish(ecSigner(t, "signs")) != nil || operations(publishedKeys(t, keys)["signs"]) != "not said" {
+		t.Fatalf("%v", publishedKeys(t, keys))
+	}
+}
+
+// A key without key_ops is one for anything: a receiver would verify with a key that is there
+// to derive keys with.
+func TestPublicKeysWithNoAllowedOperationsKeepAnEmptyList(t *testing.T) {
+	keys, err := transmitter.NewKeySignerFromJWKSet(rawJWKSetOf(t, jwkSaying(t, "signing", nil),
+		jwkSaying(t, "derive", map[string]any{"key_ops": []string{"deriveKey", "deriveBits"}}), jwkSaying(t, "empty", map[string]any{"key_ops": []string{}})))
+	if err != nil {
+		t.Fatal(err)
+	}
+	published := publishedKeys(t, keys)
+	if operations(published["derive"]) != "[]" || operations(published["empty"]) != "[]" || operations(published["signing"]) != "not said" {
+		t.Fatalf("%v", published)
 	}
 }
 

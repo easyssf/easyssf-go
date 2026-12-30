@@ -23,6 +23,9 @@ type KeySigner struct {
 	signing *signing.Signer
 	// the public keys that are published besides the one that signs
 	others []jose.JSONWebKey
+	// the key_ops of the published keys that say what they are for, by key id: go-jose does
+	// not keep them. A list that is empty is one as well: a key for nothing
+	operations map[string][]string
 }
 
 // NewKeySigner signs with the signer, see signing.NewSigner; it needs a key id, as a receiver
@@ -66,7 +69,81 @@ func (s *KeySigner) JWKSet(context.Context) ([]byte, error) {
 	defer s.mu.RUnlock()
 	keys := signing.JWKSet(s.signing)
 	keys.Keys = append(keys.Keys, s.others...)
-	return json.Marshal(keys)
+	if len(s.operations) == 0 {
+		return json.Marshal(keys)
+	}
+	published := make([]json.RawMessage, 0, len(keys.Keys))
+	for _, key := range keys.Keys {
+		encoded, err := key.MarshalJSON()
+		if err != nil {
+			return nil, err
+		}
+		if operations, said := s.operations[key.KeyID]; said {
+			var members map[string]any
+			if err := json.Unmarshal(encoded, &members); err != nil {
+				return nil, err
+			}
+			members["key_ops"] = operations
+			if encoded, err = json.Marshal(members); err != nil {
+				return nil, err
+			}
+		}
+		published = append(published, encoded)
+	}
+	return json.Marshal(map[string]any{"keys": published})
+}
+
+// publishedOperations are the key_ops of the public part of a key as it is published (RFC
+// 7517, section 4.3): what a private key is for, its public part is not. A key that signs is
+// published as one that verifies, and likewise one that decrypts or unwraps as one that
+// encrypts or wraps; what is derived with both parts of a key is nothing its public part
+// does. A key none of whose operations are left is published with an empty list, and not
+// without one, which would say that it is for anything: a receiver would verify with a key
+// that is there to derive keys with. A key that was given as a public key keeps what it says.
+func publishedOperations(operations []string, private bool) []string {
+	published := make([]string, 0, len(operations))
+	for _, operation := range operations {
+		if private {
+			switch operation {
+			case "sign", "verify":
+				operation = "verify"
+			case "decrypt", "encrypt":
+				operation = "encrypt"
+			case "unwrapKey", "wrapKey":
+				operation = "wrapKey"
+			default:
+				continue
+			}
+		}
+		if !oneOf(published, operation) {
+			published = append(published, operation)
+		}
+	}
+	return published
+}
+
+// operationsOf are the key_ops a JWK in JSON has, nil if it has none.
+func operationsOf(jwk []byte) (*[]string, error) {
+	var said struct {
+		Operations *[]string `json:"key_ops"`
+	}
+	if err := json.Unmarshal(jwk, &said); err != nil {
+		return nil, fmt.Errorf("not a JWK: %w", err)
+	}
+	return said.Operations, nil
+}
+
+// publishing notes what the key of a JWK says it is for, for when it is published.
+func (s *KeySigner) publishing(keyID string, jwk []byte, private bool) error {
+	operations, err := operationsOf(jwk)
+	if err != nil || operations == nil {
+		return err
+	}
+	if s.operations == nil {
+		s.operations = map[string][]string{}
+	}
+	s.operations[keyID] = publishedOperations(*operations, private)
+	return nil
 }
 
 // KeyID is the key id of the key that signs.
@@ -133,6 +210,8 @@ func (s *KeySigner) Rotate(next *signing.Signer) error {
 			return errors.New("a published key has that key id")
 		}
 	}
+	// the key as it is given now says nothing of what it is for
+	delete(s.operations, next.KeyID())
 	s.signing, s.others = next, others
 	return nil
 }
@@ -153,6 +232,7 @@ func (s *KeySigner) Retire(keyID string) bool {
 	for index, other := range s.others {
 		if other.KeyID == keyID {
 			s.others = append(append([]jose.JSONWebKey(nil), s.others[:index]...), s.others[index+1:]...)
+			delete(s.operations, keyID)
 			return true
 		}
 	}
@@ -175,7 +255,11 @@ func NewKeySignerFromJWK(jwk []byte) (*KeySigner, error) {
 	if err != nil {
 		return nil, err
 	}
-	return NewKeySigner(signer)
+	built := &KeySigner{signing: signer}
+	if err := built.publishing(signer.KeyID(), jwk, true); err != nil {
+		return nil, err
+	}
+	return built, nil
 }
 
 // NewKeySignerFromJWKSet signs with the first private key of a JWK Set (RFC 7517, section 5)
@@ -185,10 +269,10 @@ func NewKeySignerFromJWK(jwk []byte) (*KeySigner, error) {
 // in it, until the SETs signed with it are delivered; NimbusSsfSetSigner.ofJwkSet in Java.
 //
 // The first private key is the one that signs, whatever it says it is for: one that is for
-// encryption is refused as NewKeySignerFromJWK refuses it, and not passed over. A published
-// key says nothing of its key_ops, which go-jose does not keep: where the key that signs says
-// sign, its public part does not, as a receiver that goes by them (Web Crypto) would not
-// verify with it.
+// encryption is refused as NewKeySignerFromJWK refuses it, and not passed over. A key that
+// says what it is for with key_ops is published with those of its public part: one that signs
+// as one that verifies, as a receiver that goes by them (Web Crypto) would not verify with a
+// key that says sign, and one that derives keys as a key for nothing.
 func NewKeySignerFromJWKSet(jwkSet []byte) (*KeySigner, error) {
 	var keys jose.JSONWebKeySet
 	if err := json.Unmarshal(jwkSet, &keys); err != nil {
@@ -215,6 +299,9 @@ func NewKeySignerFromJWKSet(jwkSet []byte) (*KeySigner, error) {
 		return nil, err
 	}
 	built := &KeySigner{signing: signer}
+	if err := built.publishing(signer.KeyID(), raw.Keys[signs], true); err != nil {
+		return nil, err
+	}
 	seen := map[string]bool{signer.KeyID(): true}
 	for index, key := range keys.Keys {
 		if index == signs {
@@ -230,6 +317,9 @@ func NewKeySignerFromJWKSet(jwkSet []byte) (*KeySigner, error) {
 		published := key.Public()
 		if !published.Valid() {
 			return nil, fmt.Errorf("the key %s of the JWK Set cannot be published", key.KeyID)
+		}
+		if err := built.publishing(key.KeyID, raw.Keys[index], !key.IsPublic()); err != nil {
+			return nil, err
 		}
 		built.others = append(built.others, published)
 	}
@@ -251,14 +341,12 @@ func signerOf(key jose.JSONWebKey, jwk []byte) (*signing.Signer, error) {
 	}
 	// RFC 7517, section 4.3: what key_ops lists is all the key is for, also where it has no
 	// use
-	var said struct {
-		Operations *[]string `json:"key_ops"`
+	operations, err := operationsOf(jwk)
+	if err != nil {
+		return nil, err
 	}
-	if err := json.Unmarshal(jwk, &said); err != nil {
-		return nil, fmt.Errorf("not a JWK: %w", err)
-	}
-	if said.Operations != nil && !oneOf(*said.Operations, "sign") {
-		return nil, fmt.Errorf("a SET is signed with a key whose key_ops have sign or are not said, not %v", *said.Operations)
+	if operations != nil && !oneOf(*operations, "sign") {
+		return nil, fmt.Errorf("a SET is signed with a key whose key_ops have sign or are not said, not %v", *operations)
 	}
 	return signing.NewSigner(key.Key, jose.SignatureAlgorithm(key.Algorithm), key.KeyID)
 }

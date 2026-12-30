@@ -165,10 +165,12 @@ the SETs whose `jti` no store keeps instead of fetching them for good.
 - `NewKeySignerFromJWK` and `NewKeySignerFromJWKSet` refuse to sign with a key that says it is
   for something else: one whose `use` is not `sig` (RFC 7517, section 4.2), and one whose
   `key_ops` do not have `sign` (section 4.3). The first private key of a JWK Set is the one
-  that signs, and is refused and not passed over. A published key says nothing of its
-  `key_ops`: the Java library published a key that signs as one that signs, which a receiver
-  that goes by them, Web Crypto for instance, does not verify with, and publishes `verify`
-  now.
+  that signs, and is refused and not passed over. A key that says what it is for is published
+  with the `key_ops` of its public part: one that signs as one that verifies, as a receiver
+  that goes by them, Web Crypto for instance, does not verify with a key that says `sign`, and
+  one none of whose operations are left, a key to derive keys with, with an empty list, as a
+  key without `key_ops` is one for anything. Until now a published key had no `key_ops` at
+  all.
 - `transmitter.DefaultOutboxBackoff` has nine attempts where it had eight: one more than it
   has delays, so that the last delay, a day, is waited as well before a SET is given up.
 - A push endpoint whose path ends with a dot segment (`/ssf/.`) or has a backslash that is

@@ -406,10 +406,12 @@ a request is sent again with `request.GetBody`.
 where Java has a setter and `setDefaultCorsEnabled` for the starter, which Go does not need, as
 `NewFromConfig` makes the endpoints itself. `PermitsCrossOrigin` takes a context, as it asks
 the `Resolver`, and is false where that fails. go-jose does not keep the `key_ops` of a JWK:
-`signerOf` reads them from the JSON to refuse a key that does not sign, and a published key
-has none, where Java turns `sign` into `verify`. `KeySigner.Rotate` and `Publish` take a
-`signing.Signer`, a key without a JWK around it, so what Java refuses of a key it rotates to
-is refused here where a key is read. An Ed25519 key signs, which the Java library refuses
+`signerOf` reads them from the JSON to refuse a key that does not sign, and `KeySigner` keeps
+what a published key says by key id (`publishedOperations`, the `published` of
+`NimbusSsfSetSigner`) and writes it into the JWK Set itself. `KeySigner.Rotate` and `Publish`
+take a `signing.Signer`, a key without a JWK around it, so what Java refuses of a key it
+rotates to is refused here where a key is read, and such a key says nothing of what it is
+for. An Ed25519 key signs, which the Java library refuses
 since it makes its signers by the type of the key (Nimbus needs Google Tink for one).
 What Java does for SQL Server, queries that pass over locked rows
 (`SsfJdbcDialect.passingOverLockedRows`, `outboxRead`), has no counterpart: the databases
