@@ -825,8 +825,8 @@ An `AccessTokenAuthenticator` with `Registrations` gives a receiver the less of 
 and its registration allow; with `ConfiguredClientsOnly` a client that is not registered is
 known and may do nothing. `Profile` says which version of the protocol the receiver speaks, see
 [Receivers of the drafts before SSF 1.0](#receivers-of-the-drafts-before-ssf-10);
-`TracePropagation` is kept for the registrations that are shared with the Java library and
-changes nothing here.
+`TracePropagation` lets the pushes to the receiver carry the trace context of the transmitter,
+see [Tracing a transmitter](#tracing-a-transmitter).
 
 ### Receivers of the drafts before SSF 1.0
 
@@ -943,7 +943,7 @@ mux.Handle("/", built.Endpoints)
 | `receivers.<name>.access-token` | | a fixed token; without it the receiver is a client |
 | `receivers.<name>.client-id`, `issuer-uri`, `jwk-set-uri` | | the client it is, and the authorization server whose client it is |
 | `receivers.<name>.introspection.uri`, `client-id`, `client-secret`, `client-authentication-method`, `client-assertion-audience` | | asks that authorization server about every token (RFC 7662) |
-| `receivers.<name>.access`, `events`, `delivery-methods`, `audience`, `push-endpoint-urls`, `min-verification-interval`, `inactivity-timeout`, `default-stream-status`, `verify-stream-after-creation`, `verification-regardless-of-status` | | its registration, see [What a receiver may have](#what-a-receiver-may-have) |
+| `receivers.<name>.access`, `events`, `delivery-methods`, `audience`, `push-endpoint-urls`, `min-verification-interval`, `inactivity-timeout`, `default-stream-status`, `verify-stream-after-creation`, `verification-regardless-of-status`, `trace-propagation` | | its registration, see [What a receiver may have](#what-a-receiver-may-have) |
 | `signing.jwk-location`, `signing.jwk-set-location` | | a private JWK, or a JWK Set; without either a key is generated for the run, with a warning |
 | `oauth2.manage-scope`, `read-scope`, `client-credentials-only`, `audiences`, `client-id-claims`, `client-token-claims`, `introspection-cache-duration`, `insecure-urls` | as `DefaultOAuth2Settings` | what an access token has to be like |
 | `outbox.interval`, `batch-size`, `max-attempts`, `backoff`, `claim-lease`, `per-stream-batch-size`, `delivery-concurrency`, `pending-max-age`, `delivered-retention`, `dead-letter-retention`, `parallel` | as `DefaultOutboxSettings` | how pushed SETs are drained |
@@ -1011,6 +1011,41 @@ asked, nor what the transmitter does by itself; what the application does itself
 tidies up, runs with `transmitter.AsSystem(ctx)`. A caller that may not look does not learn
 whether a stream or an entry is there.
 
+### How a push is authorized
+
+A push carries the `Authorization` header its receiver named for its stream (SSF 1.0, section
+6.1.1). RFC 8935 leaves anything else to the two sides, and `HTTPSETPusher.Authorizer` is where
+an application does it: it is handed the request without any authorization, the stream it is
+for (`PushContext`, with the registration of the receiver) and the client, and sends the push
+itself.
+
+```go
+pusher := transmitter.NewHTTPSETPusher(nil)
+pusher.Authorizer = func(ctx context.Context, request *http.Request, of transmitter.PushContext, client *http.Client) (*http.Response, error) {
+    token, err := tokens.For(ctx, of.Receiver)              // an access token of the transmitter's own
+    if err != nil {
+        return nil, err                                     // the push has failed and is tried again
+    }
+    request.Header.Set("Authorization", "Bearer "+token)
+    return client.Do(request)                               // or another client, or a second request with a nonce
+}
+```
+
+### Tracing a transmitter
+
+`Options.Observations` lets a tracer follow an event from where the application publishes it
+(`Publish`), over the SET that is queued for each stream (`Queued`), to the push that delivers
+it (`Push`), which may happen later and on another node. The interface knows no tracing
+library: an implementation for OpenTelemetry starts a span in each method and runs the
+function it is handed with a context that carries it. What links a push to its publication is
+a small map the tracer hands over when the SET is queued, `traceparent` for most, which the
+transmitter keeps with the SET in its outbox, in the same place the Java library does.
+
+A receiver is told nothing of a trace unless its registration says so
+(`TracePropagation`, `receivers.<name>.trace-propagation`): then the request of a push carries
+the headers `Send` hands out. `NoopObservations` is the default and what an implementation
+embeds.
+
 ### Metrics of a transmitter
 
 `Options.Metrics` is told what the transmitter does, to count and time it; `NoopMetrics`, the
@@ -1035,7 +1070,7 @@ Limits, on purpose for now: one stream per receiver, or one per delivery method
 (`Settings.StreamPerDeliveryMethod`); poll requests are answered at once, also with
 `returnImmediately: false`; pushes go to https URLs only unless `Settings.InsecurePushEndpointPatterns`
 names others, for development; a failed push is tried again by the clock, so SETs may arrive out
-of order after a failure. Not there yet, where the Java library has it: tracing.
+of order after a failure.
 
 ## Examples
 

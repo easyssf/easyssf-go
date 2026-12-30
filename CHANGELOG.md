@@ -101,6 +101,25 @@ the SETs whose `jti` no store keeps instead of fetching them for good.
   token, and with `ConfiguredClientsOnly` lets only registered clients do anything.
   `Transmitter.ReceiverRegistration` reads the one of a receiver. A receiver that is not
   registered gets what every receiver gets, as before.
+- **Tracing a transmitter**: `Options.Observations` lets a tracer follow an event from its
+  publication over the SETs that are queued for it to their pushes (`Publish`, `Queued`,
+  `Push`, `Send`); `SsfTransmitterObservations` of the Java library, without an implementation
+  for a tracing library. What links a push to its publication is kept with the SET in the
+  outbox, in the `trace` member of its metadata as the Java library writes it. The pushes to a
+  receiver carry the trace context where its registration says so
+  (`ReceiverRegistration.TracePropagation`, `receivers.<name>.trace-propagation`), and nowhere
+  else.
+- **How a push is authorized**: `HTTPSETPusher.Authorizer` is a `PushAuthorizer`, which is
+  handed the whole exchange of a push, the request without authorization, a `PushContext` with
+  the stream and the registration of its receiver, and the client, and returns the answer the
+  push is judged by: for an access token of the transmitter's own, a proof with a nonce, or a
+  client certificate per receiver. `HeaderPushAuthorizer` is the default. It replaces
+  `HTTPSETPusher.Authorize`, which could set headers only. `SsfPushAuthorizer` of the Java
+  library.
+- A SET is no longer given up when the registration of its receiver cannot be read right before
+  its push, as the store is away for a moment: the push is tried again.
+  `OutboxSETDeliveryOptions.PushEndpointRefusal` and `PushDeliveryHandler.PushEndpointRefusal`
+  return an error for that next to the refusal.
 - **Who operates a transmitter**: `Options.Authorizer` is asked before the operations of
   whoever operates a transmitter, the methods of `StreamService` that name no receiver and
   `OutboxAdministration`, with the `Operation` (`stream:read`, `stream:status`,
@@ -238,7 +257,7 @@ the SETs whose `jti` no store keeps instead of fetching them for good.
   names neither and they answer 404, whatever is sent. `Options.VerificationListener` is told of a verification a
   receiver asked for. Everything is kept in memory
   unless the options name other stores: `StreamStore`, `StreamSubjectStore`, `OutboxStore`,
-  `SecretStore` and `Lock` are the interfaces of the Java library. Not there yet: tracing. The API may still change.
+  `SecretStore` and `Lock` are the interfaces of the Java library. The API may still change.
 
 - `sqlstore.Migrator` applies numbered schema migrations and notes them in a version table, by
   component (`receiver`, `transmitter`, `common`): each once, in order, with one of several

@@ -243,6 +243,7 @@ The Java test classes and their Go files, so that the four suites can be compare
 | `SsfTransmitterMetricsTests`, with a recording `Metrics` where Java has Micrometer | `transmitter/metrics_test.go` |
 | `SsfLegacyProfileTests` | `transmitter/legacy_test.go` |
 | `SsfTransmitterAuthorizerTests` | `transmitter/authorizer_test.go` |
+| `SsfPushAuthorizerTests`, `SsfTransmitterObservationsTests` with a tracer of the test where Java has Micrometer | `transmitter/pushauthorizer_test.go`, `transmitter/observations_test.go` |
 | `SsfSubjectMapperTests`, the subject matcher tests of `SsfTransmitterEndpointsTests` | `transmitter/mapping_test.go` |
 | `JdbcSsfOutboxStoreTests`, `JdbcSsfStreamStoresTests`, `JdbcSsfTransmitterTests`, `SsfTransmitterJdbcStatementsTests` | `transmitter/sqlstore/stores_test.go`, `schema_test.go`, `transmitter_test.go` |
 | `ConformanceSuiteModulesTests`, `ConformanceRunLocalTransmitterTests`, the four plan tests | `conformance/modules_test.go`, `conformance/run_test.go`, `conformance/plans_test.go` |
@@ -319,8 +320,8 @@ A `ReceiverRegistration` is a struct with exported fields where Java has a build
 `NewReceiverRegistration`, as the zero value of `Access` is no access; what is optional in
 Java is a pointer (`MinVerificationInterval`, `InactivityTimeout`, `VerifyStreamAfterCreation`)
 or the zero value (`DefaultStreamStatus`, `VerificationRegardlessOfStatus`). A store keeps and
-hands out copies (`Normalized`). `TracePropagation` is kept and not acted on:
-the row of `EASYSSF_RECEIVER` is the JSON of the Java library, with the names of its
+hands out copies (`Normalized`).
+The row of `EASYSSF_RECEIVER` is the JSON of the Java library, with the names of its
 enumerations, and Java refuses a row without a profile. `PushEndpointPolicy` takes a
 `PushEndpointContext` with the registration, and the event types a stream gets whatever its
 status are a `StatusIndependentEventTypes` function, asked for a stream that is not enabled
@@ -380,8 +381,19 @@ is handed to another goroutine with that context is the application's as well. A
 calls another of them after it was allowed goes on with `AsSystem`, so that an operation is
 asked once.
 
-Not ported yet: trace propagation, `SsfPushAuthorizer` beyond `HTTPSETPusher.Authorize`,
-observations (tracing) and the transmitter plans on PostgreSQL. A poll request is answered at
+`Observations` (`observations.go`) is `SsfTransmitterObservations`. Where the Java methods are
+generic over what the observed action returns, the Go ones take a function that is run once
+with a context, which is how a Go tracer hands on its span, and the caller keeps the result in
+a variable of its own; `Push` is told the outcome as a word. `setMetadata` and `carriedOf` in
+`outbox.go` are `SsfOutboxSetMetadata`, with the same members, so that a push by either
+library is linked to a publication by the other. The registration of a receiver is read for a
+push only where something is traced or a `PushAuthorizer` asks for it
+(`PushRequest.Registration`, `PushContext.ReceiverRegistration`). `PushAuthorizer` is a function
+over `*http.Request`, `*http.Client` and `*http.Response` where Java has its own HTTP types;
+a request is sent again with `request.GetBody`.
+
+Not ported yet: the transmitter plans on PostgreSQL, and an implementation of `Metrics` and
+`Observations` for a library. A poll request is answered at
 once, as in Java: long polling is optional (RFC 8936, section 2.2). A SET is queued in a transaction of the caller with an
 `OutboxStore` over that `*sql.Tx`; the dispatcher does not wait for the commit before it wakes
 the drainer (`afterCommit` in Java), the next tick finds the entry.
