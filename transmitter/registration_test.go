@@ -96,7 +96,9 @@ func TestPushEndpointThatFitsNoPatternIsNotAllowed(t *testing.T) {
 
 func TestPatternIsAURLWithAtMostOneStarAtItsEnd(t *testing.T) {
 	for _, pattern := range []string{"*", "https://*.example/push", "https://receiver.example*", "https://receiver.example/*/push",
-		"receiver.example/push", "/push", "https://receiver.example", "https://user@receiver.example/push", "https://receiver.example/push#here", ""} {
+		"receiver.example/push", "/push", "https://receiver.example", "https://user@receiver.example/push", "https://receiver.example/push#here",
+		// a prefix is the path an endpoint begins with, which has no query
+		"https://receiver.example/push?tenant=*", "https://receiver.example/push?*", ""} {
 		registration := registered("acme", func(registration *transmitter.ReceiverRegistration) {
 			registration.PushEndpointPatterns = []string{pattern}
 		})
@@ -106,6 +108,24 @@ func TestPatternIsAURLWithAtMostOneStarAtItsEnd(t *testing.T) {
 		if transmitter.NewInMemoryReceiverRegistrationStore().Save(ctx, tenantOne, registration) == nil {
 			t.Errorf("a registration with the pattern %q is kept", pattern)
 		}
+	}
+}
+
+func TestRefusesPatternsThatCannotMatchAnEndpoint(t *testing.T) {
+	for _, pattern := range []string{"https://receiver.example/ssf/.", "https://receiver.example/ssf/a%5Cb", "https://receiver.example/ssf/a%5cb*"} {
+		registration := registered("acme", func(registration *transmitter.ReceiverRegistration) {
+			registration.PushEndpointPatterns = []string{pattern}
+		})
+		if registration.Validate() == nil {
+			t.Errorf("%q is a pattern", pattern)
+		}
+	}
+	// a prefix that ends with a dot stands for names such as .well-known
+	registration := registered("acme", func(registration *transmitter.ReceiverRegistration) {
+		registration.PushEndpointPatterns = []string{"https://receiver.example/.*"}
+	})
+	if err := registration.Validate(); err != nil || !registration.AllowsPushEndpoint(mustURL(t, "https://receiver.example/.well-known/push")) {
+		t.Fatalf("a pattern that ends with a dot before its star: %v", err)
 	}
 }
 

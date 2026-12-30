@@ -530,8 +530,10 @@ func (p *Poller) record(ctx context.Context, key string, ack PendingAck) (settle
 // than MaxJTILength, the length of the column of the sqlstore, not one that is not Unicode, a
 // surrogate without its pair (RFC 8259, section 8.2), which a database refuses or replaces, and
 // not one with U+0000, which is Unicode but which PostgreSQL does not take in a text column.
+// Oracle Database takes an empty string for NULL, which the column of the jti does not allow:
+// the Java library runs on it, with the same tables, so an empty one is not stored either.
 func storable(jti string) bool {
-	return utf8.ValidString(jti) && utf8.RuneCountInString(jti) <= MaxJTILength && !strings.Contains(jti, "\x00")
+	return jti != "" && utf8.ValidString(jti) && utf8.RuneCountInString(jti) <= MaxJTILength && !strings.Contains(jti, "\x00")
 }
 
 // unstoredAcks is what the poller keeps itself for a key, oldest first.

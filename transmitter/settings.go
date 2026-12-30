@@ -317,11 +317,15 @@ func namesAnotherPlace(path string) bool {
 // calls it: a pattern says which URLs it is willing to call (SsfPushEndpointPatterns in Java).
 //
 // A pattern is one of three: a URL with scheme, host and path, which a push endpoint has to be
-// exactly (https://receiver.example/ssf/push); such a URL followed by *, which a push endpoint
-// has to begin with (https://receiver.example/ssf/*; scheme, host and port are always the ones
-// of the pattern, there is no wildcard for a part of a host); and a scheme followed by ://*,
-// for every URL of that scheme (http://*), which says nothing about where and is for
-// development.
+// exactly (https://receiver.example/ssf/push); such a URL without a query, followed by *, which
+// a push endpoint has to begin with (https://receiver.example/ssf/*; scheme, host and port are
+// always the ones of the pattern, there is no wildcard for a part of a host, and it is the path
+// that is compared, so the query of the endpoint is whatever the receiver chose); and a scheme
+// followed by ://*, for every URL of that scheme (http://*), which says nothing about where
+// and is for development.
+//
+// A pattern that no push endpoint fits is refused: one whose path ends with a dot segment or
+// has a backslash, which an endpoint must not have.
 func ValidatePushEndpointPatterns(patterns []string) error {
 	for _, pattern := range patterns {
 		if strings.TrimSpace(pattern) == "" {
@@ -339,6 +343,21 @@ func ValidatePushEndpointPatterns(patterns []string) error {
 			strings.Contains(text, "#") || !strings.HasPrefix(parsed.EscapedPath(), "/") {
 			return fmt.Errorf("A push endpoint pattern is a URL with scheme, host and path, with * at its end at most, or a "+ //nolint:staticcheck // the message of the Java library
 				"scheme followed by ://*: %s", pattern)
+		}
+		prefix := strings.HasSuffix(pattern, "*")
+		// what a prefix is compared with is the path of an endpoint, which has no query: a
+		// prefix with one would fit no endpoint
+		if prefix && strings.Contains(text, "?") {
+			return fmt.Errorf("A push endpoint pattern that ends with * has no query, as it is the path an endpoint has to "+ //nolint:staticcheck // the message of the Java library
+				"begin with: %s", pattern)
+		}
+		// a prefix that ends with a dot still stands for a name such as .well-known
+		path := parsed.EscapedPath()
+		if prefix {
+			path += "x"
+		}
+		if namesAnotherPlace(path) {
+			return fmt.Errorf("The push endpoint pattern has a path that no push endpoint may use: %s", pattern) //nolint:staticcheck // the message of the Java library
 		}
 	}
 	return nil

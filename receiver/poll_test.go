@@ -979,6 +979,9 @@ func storeWithAColumnForTheJTI() receiver.PollAckStore {
 
 func (s *columnAckStore) Record(ctx context.Context, issuer string, ack receiver.PendingAck) error {
 	switch {
+	case ack.JTI == "":
+		// Oracle Database takes an empty string for NULL
+		return errors.New(`ORA-01400: cannot insert NULL into ("EASYSSF_POLL_ACK"."JTI")`)
 	case utf8.RuneCountInString(ack.JTI) > 255:
 		return errors.New("value too long for column JTI")
 	case !utf8.ValidString(ack.JTI):
@@ -1178,6 +1181,25 @@ func TestSetWithAJTIThatHoldsNULIsReportedAndNotDeliveredAgain(t *testing.T) {
 		t.Fatalf("%v", acked)
 	}
 	if !reportedOnly(transmitter, nul) || reported(transmitter)[nul].Code != "invalid_request" {
+		t.Fatalf("%q", transmitter.ReportedErrors())
+	}
+	if p.LastPollError() != "" || p.PendingAckCount(ctx) != 0 || pollNow(t, p) != 0 {
+		t.Fatalf("%q, %d pending", p.LastPollError(), p.PendingAckCount(ctx))
+	}
+}
+
+func TestSetListedUnderAnEmptyKeyIsReportedAndNotDeliveredAgain(t *testing.T) {
+	transmitter := ssftest.New()
+	h := &handled{}
+	p := columnPoller(t, transmitter, h, nil)
+	// Oracle Database takes an empty string for NULL, which the column of the jti does not
+	// allow: the store is not asked, the poller keeps the report itself
+	transmitter.QueueSetWithJTI("", "not-a-set")
+
+	if pollNow(t, p) != 1 || len(h.jtis) != 0 {
+		t.Fatalf("one fetched, none handled: %v", h.jtis)
+	}
+	if !reportedOnly(transmitter, "") {
 		t.Fatalf("%q", transmitter.ReportedErrors())
 	}
 	if p.LastPollError() != "" || p.PendingAckCount(ctx) != 0 || pollNow(t, p) != 0 {

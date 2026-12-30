@@ -354,6 +354,58 @@ func TestTokenBoundToAKeyIsAcceptedWithAProofOfThatKeyForThatToken(t *testing.T)
 	}
 }
 
+// What else a cnf claim holds next to the thumbprint of the key: a member that is no
+// confirmation method is left aside, as Keycloak adds one that names what the thumbprint is
+// for; another confirmation method is a binding that is not checked here, and a claim with no
+// method that is known is one as well.
+func TestMembersOfTheConfirmationThatAreNoMethodAreLeftAsideAndOtherMethodsRefused(t *testing.T) {
+	p := newProofs(t)
+	jkt := jktOf(t, proofKey)
+	ath := thumbprintOf([]byte("bound-token"))
+	withToken := func(claims map[string]any) { claims["ath"] = ath }
+	bound := func(confirmation map[string]any) func(authorization string, proofs ...string) bool {
+		authenticator, err := transmitter.NewAccessTokenAuthenticator(tokenSourceFunc(
+			func(_ context.Context, token string, _ transmitter.AuthenticationRequest) (*transmitter.AccessToken, error) {
+				return &transmitter.AccessToken{Value: token, ClientID: "ssf-client", Scopes: []string{"ssf.manage"}, OfTheClient: true,
+					Confirmation: confirmation}, nil
+			}), transmitter.DefaultOAuth2Settings())
+		if err != nil {
+			t.Fatal(err)
+		}
+		authenticator.DPoP, err = transmitter.NewJWTDPoPProofVerifier(transmitter.NewInMemoryDPoPProofStore(p.clock.Now, 100), p.clock.Now, 60*time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return func(authorization string, proofs ...string) bool {
+			header := http.Header{"Authorization": {authorization}}
+			for _, proof := range proofs {
+				header.Add("DPoP", proof)
+			}
+			return authenticateWith(t, authenticator, header).IsAuthenticated()
+		}
+	}
+	// as Keycloak issues it
+	keycloak := bound(map[string]any{"jkt": jkt, "kc-jkt-type": "DPoP"})
+	if !keycloak("DPoP bound-token", p.of(proofKey, withToken)) {
+		t.Fatal("a token of Keycloak with a good proof is refused")
+	}
+	// and held to its proof as any other
+	if keycloak("Bearer bound-token") || keycloak("DPoP bound-token") || keycloak("DPoP bound-token", p.of(otherProofKey, withToken)) {
+		t.Fatal("a token of Keycloak is accepted without the proof of its key")
+	}
+	// bound by another method as well, which nothing checks here (RFC 7800)
+	for _, method := range []string{"jwk", "jwe", "kid", "jku", "osc"} {
+		if bound(map[string]any{"jkt": jkt, method: "something"})("DPoP bound-token", p.of(proofKey, withToken)) {
+			t.Errorf("a token bound by %s as well is accepted", method)
+		}
+	}
+	// and bound by nothing that is known
+	unknown := bound(map[string]any{"kc-jkt-type": "DPoP"})
+	if unknown("DPoP bound-token", p.of(proofKey, withToken)) || unknown("Bearer bound-token") {
+		t.Fatal("a token bound by nothing that is known is accepted")
+	}
+}
+
 // The URL of a request is compared as it was sent: a tenant whose path has an escaped slash is
 // called at a URL with %2F, and the proof names that URL.
 func TestProofForAURLWithAnEscapeInItsPathFits(t *testing.T) {

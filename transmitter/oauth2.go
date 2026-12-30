@@ -264,6 +264,12 @@ func (a *AccessTokenAuthenticator) registration(ctx context.Context, token *Acce
 	return a.Registrations.FindByClientID(ctx, request.Issuer, token.ClientID)
 }
 
+// otherConfirmationMethods are the confirmation methods of the registry "JWT Confirmation
+// Methods" (RFC 7800, section 6.2) that are not checked here: a key or a reference to one (RFC
+// 7800, sections 3.2 to 3.5) and an OSCORE context (RFC 9203). A token that names one of them
+// is bound in a way that is not checked, whatever else it names.
+var otherConfirmationMethods = []string{"jwk", "jwe", "kid", "jku", "osc"}
+
 // isPresentedByItsHolder is RFC 8705, section 3 and RFC 9449, section 7.1: a token that names
 // its holder in cnf is a token for that holder only, and a token that names none is a bearer
 // token.
@@ -276,12 +282,19 @@ func (a *AccessTokenAuthenticator) isPresentedByItsHolder(ctx context.Context, t
 	if !ok || len(confirmation) == 0 {
 		return false
 	}
-	for member := range confirmation {
-		// RFC 8705, section 3.1 and RFC 9449, section 6.1
-		if member != "x5t#S256" && member != "jkt" {
-			// bound in a way that cannot be checked here
+	// bound in a way that cannot be checked here: by another confirmation method than the two
+	// (RFC 8705, section 3.1 and RFC 9449, section 6.1), or by none that is known. A member
+	// that is no confirmation method says nothing of the holder and is left aside: Keycloak
+	// names what a jkt is for next to it ("kc-jkt-type": "DPoP")
+	for _, method := range otherConfirmationMethods {
+		if _, named := confirmation[method]; named {
 			return false
 		}
+	}
+	_, certificate := confirmation["x5t#S256"]
+	_, key := confirmation["jkt"]
+	if !certificate && !key {
+		return false
 	}
 	if bound, named := confirmation["x5t#S256"]; named {
 		thumbprint, ok := bound.(string)
