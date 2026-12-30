@@ -32,7 +32,7 @@ One Go module, `github.com/easyssf/easyssf-go`. Packages, in dependency order:
 | Package | Holds | Port of | Depends on |
 |---|---|---|---|
 | `ssf` | `Settings` (what receiver and transmitter of an application share: event families and aliases), and the vocabulary: SETs (`EventToken`, the builder `NewSET`), subjects (`Subject`, `SubjectIdentifier`, the builders `IssSub`, `Email`, `Complex`, ...), `DeliveryMethod`, `StreamRequest`, `StreamDelivery`, `StreamConfiguration`, `StreamStatus`, `TransmitterMetadata`, the events of all families (`Event`, `StreamEvent`, `GenericEvent`), the names of the protocol (`protocol.go`, `Profile`, `Version`), over `map[string]any`; the vocabulary of both sides, a transmitter reads strictly with the `Parse...` functions | `easyssf-core` | stdlib |
-| `ssf/eventtypes` | The event type URIs of SSF, CAEP, RISC and SCIM Events, their families (`Family`: four constants and the ones of `RegisterFamily`, for an application or a draft profile such as WISE), the alias registry and `ResolveName` for the names of a configuration | `easyssf-core::event_types` | stdlib |
+| `ssf/eventtypes` | The event type URIs of SSF, CAEP, RISC and SCIM Events, their families (`Family`: four constants and the ones of `RegisterFamily`, for an application or a draft profile such as WISE, with the event types `Family.RegisterEventTypes` names), the alias registry, `ResolveName` for the names of a configuration and `ResolveAll` for a list an application wrote, where the name of a family is its event types | `easyssf-core::event_types` | stdlib |
 | `ssf/caep`, `ssf/risc`, `ssf/scim` | The typed events per family: kinds / operations, common and event-specific claims, the `scim` subject; the builders `caep.NewEvent`, `risc.NewEvent`, `scim.NewEvent` (`caep.NewPayload` for the payload alone) | `easyssf-core::{caep,risc,scim}` | `ssf` |
 | `ssf/signing` | `Signer`: signs the claims of `ssf.NewSET` as a SET with an RSA, ECDSA or Ed25519 key, for tests and small senders; keeps go-jose out of `ssf` | none, Go only | `ssf`, `go-jose/v4` |
 | `receiver` | The receiver: verification, what a receiver demands of a SET (`SETPolicy`, `SETMaxAgePolicy`), de-duplication, push, poll, stream management, typed handlers, revocation, session termination, metrics, `Config`, `Transmitter` and `Receiver` | `easyssf-receiver` incl. `config` and `receiver` | `ssf`, `go-jose/v4` |
@@ -42,7 +42,7 @@ One Go module, `github.com/easyssf/easyssf-go`. Packages, in dependency order:
 | `ssftest` | `TestTransmitter`: signs SETs, serves metadata and JWK Set, issues tokens, emulates stream management and the poll endpoint, in-process over an `http.RoundTripper` | `easyssf-test` | `ssf`, `go-jose/v4` |
 | `receiver/sqlstore` | The three tables shared with Java, .NET and Rust, on `database/sql`, with the `SQLite`, `PostgreSQL`, `MySQL` and `MariaDB` dialects, the version table and the migrator shared with Java (`migrator.go`), every statement in `StoreStatements` | `easyssf-receiver-sqlx`, `easyssf-receiver-jdbc`, `easyssf-core::jdbc` | `receiver` |
 | `conformance` (module `github.com/easyssf/easyssf-go/conformance`, `replace`d to `../`) | The OpenID conformance suite started with testcontainers-go, the receiver under test that plays the scenarios and the transmitter under test (`transmitter.go`), four plan tests for each (`EASYSSF_CONFORMANCE_TESTS=true`) and `cmd/cts` for manual runs of the receiver | `easyssf-test-conformance`, `easyssf-receiver-spring-boot-conformance-tests`, `easyssf-test-conformance-transmitter`, `easyssf-transmitter-spring-boot-conformance-tests` | `receiver`, `transmitter`, `ssftest`, testcontainers-go |
-| `transmitter-examples/*` | The ports of the Spring Boot examples of the transmitter: `example-transmitter` (a configuration, SQLite), `example-multi-tenant-transmitter`, `example-relay` (receiver and transmitter); in the main module, not published. The authorization server and its client are not ported: Go has no Spring Authorization Server | `easyssf-transmitter-spring-boot-examples/` | `transmitter`, `transmitter/sqlstore`, `receiver`, `ssftest`, modernc.org/sqlite |
+| `transmitter-examples/*` | The ports of the Spring Boot examples of the transmitter: `example-transmitter` (a configuration, SQLite), `example-multi-tenant-transmitter`, `example-relay` (receiver and transmitter), `example-wise-transmitter` (the events of a draft profile, by a family of the configuration); in the main module, not published. The authorization server and its client are not ported: Go has no Spring Authorization Server | `easyssf-transmitter-spring-boot-examples/` | `transmitter`, `transmitter/sqlstore`, `receiver`, `ssftest`, modernc.org/sqlite |
 | `receiver-examples/*` | The ports of the Spring Boot examples (`resource-server`, `oidc-client`, `scim-provisioning`) and the Keycloak compose setup (`keycloak/`, the same files as in the Java and Rust repositories), in the main module, not published | `receiver-examples/` | `receiver`, `ssftest` |
 
 **No package per web framework.** `net/http` is the standard library, so `receiver.PushHandler`
@@ -114,7 +114,9 @@ cd conformance && EASYSSF_CONFORMANCE_TESTS=true go test -run Plan -timeout 60m 
   otherwise follow Java: `JTIDedupStore`, `TokenRevocationStore`, `MetadataResolver`.
 - `schema.sql`, `schema-mysql.sql`, `schema-mariadb.sql` and `migration/*.sql` of
   `receiver/sqlstore` are copies of the Java files, byte for byte; CI compares them. Change them
-  in the Java repository first.
+  in the Java repository first. The Java library has variants of a migration for Oracle
+  Database and SQL Server (`V1__baseline.oracle.sql`), which are not ported and which CI
+  leaves aside.
 
 ## Code conventions
 
@@ -231,7 +233,9 @@ The Java test classes and their Go files, so that the four suites can be compare
 | `AbstractJdbcSsfStoresTests`, `AbstractJdbcSharedReceiversTests` | `receiver/sqlstore/stores_test.go`, `receiver/sqlstore/shared_receivers_test.go` |
 | `SsfJdbcScriptsTests`, `SsfJdbcKeysTests`, `JdbcSsfSchemaProbeTests`, the schema, version and identifier tests of `AbstractJdbcSsfStoresTests` | `receiver/sqlstore/schema_test.go`, `receiver/sqlstore/keys_internal_test.go` |
 | `SsfStreamRequestTests`, `SsfStreamStatusTests`, `SsfEventTests`, `SsfEventTokenTests`, `SsfTransmitterMetadataTests`, `SsfUnicodeTests` | `ssf/stream_test.go`, `ssf/event_test.go`, `ssf/metadata_test.go`, `ssf/unicode_test.go`, `internal/wtf8/wtf8_test.go` |
-| `SsfEventTypesTests` (families), `SsfSettingsTests`, the builder tests of the families | `ssf/eventtypes/family_test.go`, `ssf/settings_test.go`, `ssf/{caep,risc,scim}/builder_test.go` |
+| `SsfEventTypesTests` (families, their event types and `resolveAll`), `SsfSettingsTests`, the builder tests of the families | `ssf/eventtypes/family_test.go`, `ssf/settings_test.go`, `ssf/{caep,risc,scim}/builder_test.go` |
+| The tests of `SsfGenericEvent.builder` in `SsfEventTypesTests` | `ssf/event_test.go` |
+| `ExampleWiseTransmitterApplicationTests` | `transmitter-examples/example-wise-transmitter/main_test.go` |
 | `SsfTransmitterEndpointsTests`, `SsfTransmitterReceiverTests` | `transmitter/endpoints_test.go`, `transmitter/receiver_test.go` |
 | `SsfStreamRulesTests`, `SsfStreamAdministrationTests`, `SsfSubjectExclusionTests`, `SsfStreamSubjectStoreTests`, `SsfStreamEventFilterTests`, `SsfPushEndpointPolicyTests`, `SsfLocalTransmitterTests`, `SsfSecretStoreTests`, `SsfEventStreamTests` | `transmitter/stream_test.go` |
 | `SsfPushDeliveryTests`, `JdkSsfSetPusherTests`, `SsfIdempotentPublishTests`, `SsfTransactionIdTests`, `SsfMaxSetSizeTests`, `SsfOutboxDrainerTests`, `SsfOutboxBackoffTests` | `transmitter/delivery_test.go` |
@@ -308,7 +312,12 @@ outbox is woken for, which the tests use to push when they say so.
 `transmitter/sqlstore` runs the statements of `SsfTransmitterJdbcStatements` as they are, with
 the two PostgreSQL has of its own (`ON CONFLICT DO NOTHING`, the claim that skips locked rows).
 Its `schema.sql` and `migration/*.sql` are copies of the Java files, byte for byte, and CI
-compares them; Oracle Database and SQL Server are not ported. The statements cannot be replaced
+compares them; Oracle Database and SQL Server are not ported, on neither side:
+`JdbcSsfIdentifiers`, which makes trailing spaces count on SQL Server, has no counterpart.
+`SsfJdbcDatabase` and `SsfJdbcOperations.withDatabase` have none either, as nothing here reads
+the name a driver reports: an application names the `sqlcore.Dialect` itself
+(`sqlcore.NewOperations(db, sqlcore.PostgreSQL)`), also for a database that is compatible
+with one of them. The statements cannot be replaced
 one by one yet, as `StoreStatements` of the receiver can. go-sql-driver/mysql counts the rows a
 statement changed, not the ones it found, where the JDBC driver counts the ones it found: an
 update that writes what is there returns 0, so "update, else insert" has to cope with a
@@ -418,7 +427,15 @@ differ for a few letters (the dotted capital I is i for Java only, the Kelvin si
 what counts is that a family and an alias are compared in the same way. `ssf.Settings` is a
 struct with the keys of a configuration where Java has `SsfSettings` and the `SsfProperties` of
 the starters; it applies its entries by name, as a Go map has no order. A setting both sides
-share goes there, with a value of `ssf.Setting` when it can be refused.
+share goes there, with a value of `ssf.Setting` when it can be refused. A family of it is an
+`ssf.EventFamily`, which reads the namespace alone as well, as the starter binds either.
+`Family.RegisterEventTypes`, `EventType` and `AliasOf` return an error where Java throws, and
+so does `ResolveAll`, for a family without event types: a builder and a `Validate` hand it on,
+and what returns no error (`ssf.PushRequest`, `Settings.Supports`,
+`ReceiverRegistration.EventsOutOf`) takes such a family for no event types
+(`listedEventTypes` in `transmitter/settings.go`). The words of a name are ASCII letters and
+digits, as `\p{Alnum}` of Java is. `ssf.NewGenericEventBuilder` is `SsfGenericEvent.builder`;
+what the Java builder refuses with an exception is an error of `Build`.
 
 Not included, on purpose, as in the other ports: an OpenTelemetry `Metrics`
 implementation (a separate module when it comes), session integrations for gorilla/sessions or

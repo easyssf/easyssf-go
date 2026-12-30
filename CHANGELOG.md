@@ -149,12 +149,21 @@ the SETs whose `jti` no store keeps instead of fetching them for good.
   delivered entry of the kind to find them. `Migrate` applies it. The statement for the
   streams another node delivers to says that it means the entries that wait, so that it does
   not look at the delivered ones either. As in `easyssf-transmitter-jdbc`.
+- `transmitter/sqlstore`: schema version 4 of the transmitter, `V4__outbox_issuer_index`, an
+  index on `(KIND, ISSUER_KEY, STATUS, NEXT_ATTEMPT_AT)` of the outbox. A transmitter among
+  several in one database, one per tenant for instance, counts and claims the entries of its
+  own issuer, and no index had the issuer, so every entry of the kind was read for it. `Migrate`
+  applies it. As in `easyssf-transmitter-jdbc`.
 - `transmitter.DefaultOutboxBackoff` has nine attempts where it had eight: one more than it
   has delays, so that the last delay, a day, is waited as well before a SET is given up.
 - A push endpoint whose path ends with a dot segment (`/ssf/.`) or has a backslash that is
   percent-encoded (`%5c`) fits no pattern of `ReceiverRegistration.PushEndpointPatterns` or
   `Settings.InsecurePushEndpointPatterns`: a server may read it as another place than it
-  looks like.
+  looks like. A pattern with such a path is refused where it is configured, as it was accepted
+  and then fitted nothing, and so is one with a query before its `*`
+  (`https://receiver.example/push?tenant=*`): a pattern that ends with `*` is compared with the
+  path of an endpoint, which has no query. A pattern that ends with a dot before its star still
+  stands for names such as `.well-known`.
 - `ssf.ParseStreamDelivery` asks for the `endpoint_url` of a push delivery also where the
   method has the name the drafts had for it.
 - **Receivers of the drafts before SSF 1.0**: a transmitter with `ssf.ProfileSSECAEP` in
@@ -178,6 +187,11 @@ the SETs whose `jti` no store keeps instead of fetching them for good.
   and its outbox in a SQLite file, `example-multi-tenant-transmitter` has a transmitter for each
   tenant, added and removed while it runs, and `example-relay` is a receiver and a transmitter
   in one, which passes on what it hears under the idempotency key of the SET it received.
+  `example-wise-transmitter` is a trust domain authority that publishes the events of the
+  OpenID WISE profile, a draft easyssf has no constants for: it names the family and the 26
+  event types of the draft in its configuration and builds the events member by member, with
+  a workload or a trust domain as the `uri` subject and one `txn` for the events of one
+  occurrence.
 - **A transmitter from a configuration**: `transmitter.Config` has the keys of the Spring Boot
   starter of the Java library under `easyssf.transmitter`: the settings of the transmitter, its
   `receivers`, `signing`, `oauth2`, `outbox` and `endpoints.max-request-size`. `DefaultConfig`
@@ -217,7 +231,10 @@ the SETs whose `jti` no store keeps instead of fetching them for good.
   answers are kept for `OAuth2Settings.IntrospectionCacheDuration`. A token that is bound to
   its holder is accepted from that holder only: to a client certificate (RFC 8705) with that
   certificate, to a key (DPoP, RFC 9449) with a proof that `JWTDPoPProofVerifier` verifies and
-  a `DPoPProofStore` remembers, in memory by default. `OAuth2Settings` has what holds for all
+  a `DPoPProofStore` remembers, in memory by default. A token bound in another way is refused:
+  by another confirmation method of RFC 7800 (`jwk`, `jwe`, `kid`, `jku`, `osc`), or by none of
+  the two; a member of `cnf` that is no confirmation method is left aside, as Keycloak names
+  what the thumbprint is for next to it (`"kc-jkt-type": "DPoP"`). `OAuth2Settings` has what holds for all
   of them; authorization servers are called with TLS, on a loopback address, or where
   `InsecureURLPatterns` allows it for development. Where the Java library has an abstract
   class with two subclasses, there is one authenticator over an `AccessTokenSource`
@@ -354,9 +371,31 @@ the SETs whose `jti` no store keeps instead of fetching them for good.
   `CaepSessionRevoked`. An event type is of the family with the longest namespace it is in.
   `CheckFamily` is the check without the registration, `Family.IsBuiltIn` tells a constant from
   a registered family, and `FamilyNames` are the names for a message.
+  A family names its event types with `Family.RegisterEventTypes("workload-disabled", ...)`,
+  each by what follows the namespace in its URI. Each gets the alias the event types of the
+  specifications have, the name of the family and its own in Pascal case
+  (`WiseWorkloadDisabled`, see `Family.AliasOf`; `Family.EventType` is its URI), so no URI is
+  written twice; a name that makes no absolute URI is refused, and nothing is registered for
+  it. And the name of a family stands for all its event types where several are listed: the
+  event types a stream asks for (`ssf.NewStreamRequestBuilder().EventsRequested("wise")`,
+  `easyssf.receiver.stream.events-requested`) and, on the transmitter, the ones it supports
+  (`Settings.EventsSupported`, `events-supported`) and a receiver may get
+  (`ReceiverRegistration.Events`, `receivers.<name>.events`). `eventtypes.ResolveAll` does
+  that; `caep` is every CAEP event type easyssf has a constant for. A family nobody named event
+  types of would be a list of nothing: it is an error of `Build`, of `Config.Validate` of both
+  sides, of `Settings.Validate` and of `ReceiverRegistration.Validate`, and `ssf.PushRequest`
+  and `ssf.PollRequest`, which return no error, ask for none of it. What a peer sends is not
+  read that way.
+- `ssf.NewGenericEventBuilder(eventType)` builds an event of a type easyssf has no model of,
+  member by member, with a method for each of the members CAEP 1.0, section 2 has for all its
+  events and other profiles take over: `EventTimestamp(time.Time)`, which is written in
+  seconds, `InitiatingEntity`, and `ReasonAdmin` and `ReasonUser` by language, which add to a
+  copy of a map a caller gave with `Member`. Until now such an event was a map an application
+  filled. `SsfGenericEvent.builder` of the Java library.
 - `ssf.Settings` is what an application settles once for all of easyssf in it, for its receiver
   and its transmitter alike: so far `EventFamilies` and `EventAliases`, bound from
-  `easyssf.event-families` and `easyssf.event-aliases`. `Apply` registers the families, then
+  `easyssf.event-families` and `easyssf.event-aliases`. A family is an `ssf.EventFamily` with
+  `namespace` and `event-types`, or the namespace alone as a string. `Apply` registers the families, then
   the aliases, and a `*ssf.SettingsError` names the setting and the entry that was refused
   (`Setting`, `Name`, `Value`), so that an application can say it with the key of its
   configuration. `SsfSettings` of the Java library.
@@ -412,6 +451,10 @@ the SETs whose `jti` no store keeps instead of fetching them for good.
 
 ### Changed
 
+- A polled SET that is listed under an empty key is reported by the poller itself and not
+  through the `PollAckStore`, as one with a key a database does not keep is: Oracle Database,
+  which the Java library keeps the same tables on, takes an empty string for NULL, and the SET
+  came again with every poll there.
 - The aliases of event types are configured at `easyssf.event-aliases`, with `ssf.Settings`,
   next to `easyssf.event-families` and no longer below `easyssf.receiver`. Aliases are kept
   once for a process, so the ones of a receiver were the ones of a transmitter in the same

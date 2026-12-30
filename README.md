@@ -498,7 +498,28 @@ profile (OpenID WISE) that is:
 
 ```go
 wise, err := eventtypes.RegisterFamily("wise", "https://schemas.openid.net/secevent/wise/event-type/")
+err = wise.RegisterEventTypes("workload-disabled", "credential-revoked")
 err = eventtypes.RegisterAlias("AcmeLogin", "https://events.acme.example/login")
+```
+
+An event type of a family is named by what follows the namespace in its URI and gets an alias
+as the built-in ones have theirs, the name of the family and its own in Pascal case:
+`WiseWorkloadDisabled` (`Family.AliasOf`, `Family.EventType` for the URI). The name of the
+family stands for all its event types where several are listed: `events-requested: [wise,
+CaepSessionRevoked]` asks for the two above and one of CAEP, and on the transmitter
+`events-supported` and the `events` of a receiver take it the same way
+(`eventtypes.ResolveAll`); `caep` is every CAEP event type easyssf has a constant for. A
+family nobody named event types of would be a list of nothing and is refused there. What a
+peer sends is event types and is not read that way. An event of such a type is an
+`*ssf.GenericEvent`, which a transmitter builds member by member:
+
+```go
+event, err := ssf.NewGenericEventBuilder("WiseWorkloadDisabled").
+    EventTimestamp(time.Now()).                    // event_timestamp, in seconds
+    InitiatingEntity(ssf.InitiatingEntityAdmin).
+    ReasonAdmin("en", "Decommissioned").           // once per language
+    Member("reason", "administrative").            // any other member
+    Build()
 ```
 
 `ssf.Settings` takes both from a configuration and registers them, the families first. It is
@@ -508,7 +529,10 @@ what a receiver and a transmitter of one application have in common, so it is bo
 ```yaml
 easyssf:
   event-families:
-    wise: https://schemas.openid.net/secevent/wise/event-type/
+    wise:
+      namespace: https://schemas.openid.net/secevent/wise/event-type/
+      event-types: [workload-disabled, credential-revoked]
+    acme: https://events.acme.example/           # the namespace alone
   event-aliases:
     AcmeLogin: https://events.acme.example/login
 ```
@@ -520,8 +544,9 @@ if err := settings.Apply(); err != nil {     // a *ssf.SettingsError names the s
 
 A name is a family or an alias of an event type, never both, whatever its case, and the name
 of a family has no `:` or `/`: where a configuration takes either, the name tells which one is
-meant. A name or a namespace another family has is refused. Families and aliases are kept once
-for the process. `easyssf.receiver.event-aliases`, where the aliases were before 0.10.0, still
+meant. A name or a namespace another family has is refused, and so is an event type of a
+family whose alias is taken or whose URI is none. Families and aliases are kept once for the
+process. `easyssf.receiver.event-aliases`, where the aliases were before 0.10.0, still
 works, is deprecated and goes with 0.11.0.
 
 What else an application demands, by event type, family or transmitter, is a `receiver.SETPolicy`.
@@ -781,7 +806,9 @@ endpoints, err := transmitter.NewEndpointsOf(tx, transmitter.AnyOf(jwts, introsp
   certificate (RFC 8705, `cnf.x5t#S256`) with that certificate in the TLS handshake, one bound
   to a key (DPoP, RFC 9449, `cnf.jkt`) with the `DPoP` scheme and a proof for the request, which
   needs a verifier in `authenticator.DPoP`, `transmitter.NewJWTDPoPProofVerifier(nil, nil, 0)`; without it a
-  token bound to a key is refused. A proof is good once, for a minute; the proofs that were
+  token bound to a key is refused. A token bound in another way is refused: by another
+  confirmation method (`jwk`, `jwe`, `kid`, `jku`, `osc`), or by none of the two. What else
+  `cnf` holds is left aside, the `kc-jkt-type` Keycloak adds for instance. A proof is good once, for a minute; the proofs that were
   used are kept in memory, so several instances need a `DPoPProofStore` they share. The proof
   names the URL the receiver called: behind a proxy that ends TLS, `Endpoints.ExternalURL` has
   to say that URL.
@@ -813,7 +840,7 @@ authenticator.Registrations = receivers                             // an Access
 | `Events`, `DeliveryMethods` | the event types and delivery methods it may have, of what the transmitter has; `nil` for all, an empty list for none |
 | `Audience` | the `aud` of its SETs, in place of the one the transmitter gives every receiver |
 | `Access` | the most it may do, whatever its credentials allow; the zero value is no access, so start from `NewReceiverRegistration` |
-| `PushEndpointPatterns` | where the transmitter may push its SETs (`https://receiver.example/ssf/*`); checked when a stream is created or moved, and again before every push |
+| `PushEndpointPatterns` | where the transmitter may push its SETs: exact URLs, or URLs with `*` at the end (`https://receiver.example/ssf/*`), which is the path an endpoint begins with, so such a pattern has no query; a pattern no endpoint fits, with a dot segment at its end or a backslash, is refused. Checked when a stream is created or moved, and again before every push |
 | `MinVerificationInterval`, `InactivityTimeout` | its own interval between verification requests and its own inactivity timeout, 0 for none; `nil` for the ones of the transmitter |
 | `DefaultStreamStatus` | the status of a stream it creates: `paused` for a receiver whose stream is looked at first, which keeps what is published meanwhile, or `disabled` |
 | `VerifyStreamAfterCreation` | whether its new stream gets a verification event, in place of the setting of the transmitter |
@@ -926,7 +953,7 @@ mux.Handle("/", built.Endpoints)
 |---|---|---|
 | `enabled` | `true` | `NewFromConfig` returns `ErrDisabled` otherwise |
 | `issuer` | | the `iss` of the SETs and the URL the endpoints are below |
-| `events-supported` | CAEP, RISC and SCIM | by alias or URI |
+| `events-supported` | CAEP, RISC and SCIM | by alias or URI, or the name of a family for all its event types (`caep`, or one of `easyssf.event-families`); the `events` of a receiver are named the same way |
 | `delivery-methods` | `push, poll` | |
 | `profiles` | `ssf-1-0` | with `sse-caep` also the profile of the drafts, for the receivers with `profile: sse-caep` |
 | `default-subjects` | `all` | or `none` |
