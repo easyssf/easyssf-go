@@ -2,6 +2,8 @@ package eventtypes
 
 import (
 	"reflect"
+	"slices"
+	"strings"
 	"testing"
 )
 
@@ -17,6 +19,10 @@ func TestEventTypeIsOfTheFamilyWhoseNamespaceItIsIn(t *testing.T) {
 		t.Fatal("a later CAEP event")
 	}
 	// and what is of no specification
+	// a profile that is a draft is of no family until the application registers one
+	if FamilyOf("https://schemas.openid.example/draft/event-type/thing") != 0 {
+		t.Fatal("a draft has a family")
+	}
 	if FamilyOf("https://vendor.example/events/thing") != 0 || FamilyOf("NoSuchAlias") != 0 || FamilyOf("") != 0 || IsRiscEvent("") {
 		t.Fatal("no family")
 	}
@@ -71,24 +77,157 @@ func TestWhatAStreamCanDeliverIsWithoutTheEventsAboutTheStreamAndWithoutAliasesO
 	}
 }
 
-func TestEventTypesOfWISEAreAFamilyWithoutConstants(t *testing.T) {
-	credentialCompromised := "https://schemas.openid.net/secevent/wise/event-type/credential-compromised"
-	if FamilyOf(credentialCompromised) != WISE || WISE.Namespace() != "https://schemas.openid.net/secevent/wise/event-type/" ||
-		WISE.String() != "WISE" {
-		t.Fatal("the family of WISE")
+func TestFamilyOfAnApplicationIsRegisteredAndFoundLikeTheOnesOfTheSpecifications(t *testing.T) {
+	namespace := "https://schemas.openid.net/secevent/wise/event-type/"
+	wise, err := RegisterFamily("wise", namespace)
+	if err != nil {
+		t.Fatal(err)
 	}
-	// a draft: no constants and no aliases yet, and nothing a stream is asked for by default
-	if OfFamily(WISE) != nil {
-		t.Fatalf("%v", OfFamily(WISE))
+	if wise.String() != "wise" || wise.Namespace() != namespace || wise.IsBuiltIn() || !CAEP.IsBuiltIn() || Family(0).IsBuiltIn() {
+		t.Fatalf("%v %s", wise, wise.Namespace())
 	}
-	for _, eventType := range Deliverable() {
-		if FamilyOf(eventType) == WISE {
-			t.Fatal(eventType)
+	// once more is the same family, whatever the case of its name
+	for _, name := range []string{"wise", "WISE"} {
+		if again, err := RegisterFamily(name, namespace); err != nil || again != wise {
+			t.Fatalf("%v %v", again, err)
 		}
 	}
-	if FamilyNamed("wise") != WISE || FamilyNamed("CAEP") != CAEP || FamilyNamed("Scim") != SCIM || FamilyNamed("other") != 0 ||
+	if FamilyNamed("WISE") != wise || FamilyNamed("caep") != CAEP || FamilyNamed("Scim") != SCIM || FamilyNamed("no-such-family") != 0 ||
 		FamilyNamed("") != 0 {
 		t.Fatal("families by their names")
+	}
+	all := Families()
+	if !reflect.DeepEqual(all[:4], []Family{SSF, CAEP, RISC, SCIM}) || !slices.Contains(all, wise) {
+		t.Fatalf("%v", all)
+	}
+	if names := FamilyNames(); !slices.Contains(names, "caep") || !slices.Contains(names, "wise") {
+		t.Fatalf("%v", names)
+	}
+	if FamilyOf(namespace+"credential-revoked") != wise {
+		t.Fatal("the family of an event type of WISE")
+	}
+	// its event types are the ones the application has an alias for
+	if OfFamily(wise) != nil {
+		t.Fatalf("%v", OfFamily(wise))
+	}
+	if err := RegisterAlias("WiseCredentialRevoked", namespace+"credential-revoked"); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(OfFamily(wise), []string{namespace + "credential-revoked"}) || FamilyOf("WiseCredentialRevoked") != wise {
+		t.Fatalf("%v", OfFamily(wise))
+	}
+	// and none of what a stream delivers by default
+	if slices.Contains(Deliverable(), namespace+"credential-revoked") {
+		t.Fatal("an event type of the application is delivered by default")
+	}
+}
+
+func TestFamilyThatWouldTakeTheNameOrTheNamespaceOfAnotherIsRefused(t *testing.T) {
+	if _, err := RegisterFamily("vendor-one", "https://vendor-one.example/events/"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := RegisterFamily("vendor-one", "https://elsewhere.example/events/"); err == nil || !strings.Contains(err.Error(), "vendor-one") {
+		t.Fatal(err)
+	}
+	for name, namespace := range map[string]string{
+		"vendor-two": "https://vendor-one.example/events/",
+		// of a specification
+		"caep": "https://vendor.example/caep/", "mine": CAEP.Namespace(),
+		// and what is no namespace: it ends where an event type begins
+		"open": "https://vendor.example/events", "relative": "events/", "two words": "urn:x:", "": "urn:y:", "empty": "",
+	} {
+		if family, err := RegisterFamily(name, namespace); err == nil || family != 0 {
+			t.Fatalf("%q with %q is registered", name, namespace)
+		}
+		if err := CheckFamily(name, namespace); err == nil {
+			t.Fatalf("%q with %q passes the check", name, namespace)
+		}
+	}
+	// a check registers nothing
+	if err := CheckFamily("vendor-checked", "https://vendor-checked.example/events/"); err != nil || FamilyNamed("vendor-checked") != 0 {
+		t.Fatal(err)
+	}
+}
+
+func TestEventTypeIsOfTheFamilyWithTheLongerNamespace(t *testing.T) {
+	outer, err := RegisterFamily("nested-outer", "https://nested.example/events/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	inner, err := RegisterFamily("nested-inner", "https://nested.example/events/billing/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if FamilyOf("https://nested.example/events/billing/paid") != inner || FamilyOf("https://nested.example/events/other") != outer {
+		t.Fatal("the longer namespace does not count")
+	}
+}
+
+func TestANameIsAFamilyOrAnAliasAndNeverBoth(t *testing.T) {
+	// where a configuration names a family or an event type, a family of the name of an event
+	// type would take what is said of the event type
+	if _, err := RegisterFamily("caepsessionrevoked", "urn:example:unrelated:"); err == nil || !strings.Contains(err.Error(), "alias of an event type") {
+		t.Fatal(err)
+	}
+	if FamilyNamed("CaepSessionRevoked") != 0 {
+		t.Fatal("the alias is a family")
+	}
+	if err := RegisterAlias("AcmeTaken", "https://taken.example/events/taken"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := RegisterFamily("ACMETAKEN", "https://taken.example/other/"); err == nil {
+		t.Fatal("a family has the name of an alias")
+	}
+
+	if _, err := RegisterFamily("acme-first", "https://first.example/events/"); err != nil {
+		t.Fatal(err)
+	}
+	if err := RegisterAlias("Acme-First", "https://first.example/events/one"); err == nil || !strings.Contains(err.Error(), "event family") {
+		t.Fatal(err)
+	}
+	if err := CheckAlias("Acme-First", "https://first.example/events/one"); err == nil {
+		t.Fatal("the alias passes the check")
+	}
+	if err := RegisterAlias("caep", "https://first.example/events/two"); err == nil {
+		t.Fatal("an alias has the name of a family of a specification")
+	}
+	if IsAlias("Acme-First") {
+		t.Fatal("the name of a family is an alias")
+	}
+}
+
+func TestAFamilyIsNotNamedLikeAURI(t *testing.T) {
+	for _, name := range []string{"https://schemas.openid.net/secevent/caep/event-type/session-revoked", "urn:x"} {
+		if _, err := RegisterFamily(name, "urn:example:other:"); err == nil {
+			t.Fatalf("%s is the name of a family", name)
+		}
+	}
+}
+
+// Java compares the names with equalsIgnoreCase, Go with strings.EqualFold; what counts is
+// that a family and an alias are compared in the same way, also where the case of a letter is
+// not the one of a Latin letter: the Kelvin sign (U+212A) is k for EqualFold and no k for the
+// lower case of the whole name.
+func TestANameIsAFamilyOrAnAliasAlsoWhereItsCaseIsNotTheOneOfLatinLetters(t *testing.T) {
+	risk, err := RegisterFamily("risk", "urn:family:risk:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.EqualFold("ris\u212a", "risk") {
+		t.Fatal("the Kelvin sign is no k")
+	}
+	if FamilyNamed("ris\u212a") != risk {
+		t.Fatal("the family is not found by a name that is the same")
+	}
+	if err := RegisterAlias("ris\u212a", "urn:vendor:incident"); err == nil || !strings.Contains(err.Error(), "event family") {
+		t.Fatal(err)
+	}
+	// and the other way round
+	if err := RegisterAlias("lin\u212a", "urn:vendor:link-changed"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := RegisterFamily("link", "urn:family:link:"); err == nil || !strings.Contains(err.Error(), "alias") {
+		t.Fatal(err)
 	}
 }
 
