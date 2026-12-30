@@ -179,6 +179,64 @@ func TestEntryIsQueuedOnceAndReadAsItWasStored(t *testing.T) {
 	})
 }
 
+// A SET an application queues in a transaction of its own is a row that is written and not
+// committed until that transaction ends. The databases Go has stores for read what was
+// committed and do not wait for it; SQL Server, which Java has as well, did.
+func TestLookThroughTheOutboxDoesNotWaitForATransactionThatQueuedASet(t *testing.T) {
+	each(t, func(t *testing.T, db database) {
+		pool, shared := db.ops.DB().(*sql.DB)
+		if !shared || db.ops.IsEmbeddedDatabase() {
+			t.Skip("one connection: there is no other transaction to look from")
+		}
+		clock := newTestClock()
+		store := sqlstore.NewOutboxStore(db.ops, prefix, clock.Now)
+		committed := queue(t, store, owner("alice"), "committed")
+		clock.Advance(time.Millisecond)
+		queue(t, store, owner("bob"), "of-bob")
+		tx, err := pool.BeginTx(ctx, nil)
+		must(t, err)
+		defer func() { _ = tx.Rollback() }()
+		// the store of the application, on the connection of its transaction
+		queue(t, sqlstore.NewOutboxStore(sqlcore.NewOperations(tx, db.ops.Dialect()), prefix, clock.Now), owner("alice"), "not-committed")
+
+		looked := make(chan string, 1)
+		go func() {
+			claimed, err := store.ClaimDue(ctx, transmitter.OutboxClaim{Kind: transmitter.OutboxPush, Token: "t1", Lease: time.Minute, Limit: 10})
+			if err != nil {
+				looked <- err.Error()
+				return
+			}
+			held := make([]string, 0, len(claimed))
+			for _, entry := range claimed {
+				held = append(held, entry.ID)
+			}
+			_, releaseErr := store.ReleaseClaims(ctx, held, "t1")
+			pending, pendingErr := store.FindPending(ctx, owner("alice"), 10)
+			count, countErr := store.Count(ctx, owner("alice"), transmitter.OutboxPending)
+			byStatus, statusErr := store.CountByStatus(ctx, transmitter.OutboxPush, "")
+			expired, expireErr := store.ExpireQueued(ctx, transmitter.OutboxPush, "", clock.Now().Add(-time.Hour), 10, "too old")
+			if err := errors.Join(releaseErr, pendingErr, countErr, statusErr, expireErr); err != nil {
+				looked <- err.Error()
+				return
+			}
+			pendingIDs := make([]string, 0, len(pending))
+			for _, entry := range pending {
+				pendingIDs = append(pendingIDs, entry.ID)
+			}
+			looked <- fmt.Sprintf("%s|%s|%d|%d|%d", ids(claimed), strings.Join(pendingIDs, " "), count, byStatus[transmitter.OutboxPending], len(expired))
+		}()
+		// what is committed, and nothing of the transaction that is open
+		select {
+		case found := <-looked:
+			if expected := fmt.Sprintf("committed of-bob|%s|1|2|0", committed.ID); found != expected {
+				t.Fatalf("%s, not %s", found, expected)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatal("the look through the outbox waits for the transaction that queued a SET")
+		}
+	})
+}
+
 func TestIdentifiersThatDifferInCaseOnlyAreDifferentEntries(t *testing.T) {
 	each(t, func(t *testing.T, db database) {
 		store := sqlstore.NewOutboxStore(db.ops, prefix, nil)
