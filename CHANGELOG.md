@@ -86,6 +86,20 @@ the SETs whose `jti` no store keeps instead of fetching them for good.
 
 ### Added
 
+- `transmitter/sqlstore` has the stores of a transmitter for a database, in the tables of
+  `easyssf-transmitter-jdbc` of the Java library, on SQLite, PostgreSQL, MySQL and MariaDB:
+  `StreamStore`, `StreamSubjectStore`, `OutboxStore` and `Lock`, or all four with `NewStores`,
+  whose `Options` puts them into the options of a transmitter. With them several instances are
+  one transmitter, and streams and the SETs that wait outlive each of them. The schema has
+  versions: `Prepare` creates the tables and applies the numbered migrations (`Migrate`), or
+  requires them to be there and at the schema of the release (`MissingTables`, `Mismatch`);
+  the versions are kept in `EASYSSF_SCHEMA_VERSION` under the component of the transmitter,
+  next to those of a receiver. `schema.sql` and `migration/*.sql` are the files of the Java
+  library byte for byte, without its variants for Oracle Database and SQL Server. Rows are
+  found by the SHA-256 keys the Java library makes, the one of a subject included
+  (`SubjectKey`), so that applications of both can share the tables; the table
+  `EASYSSF_RECEIVER` of that schema is created and not used yet.
+
 - **A minimal transmitter, a first cut**: package `transmitter`, a port of the core of
   `easyssf-transmitter` of the Java library. `transmitter.New(settings, signer, options)` is
   one issuer: it publishes its metadata and JWK Set, lets receivers manage their stream (SSF
@@ -97,10 +111,10 @@ the SETs whose `jti` no store keeps instead of fetching them for good.
   tenant over shared stores. Events are published once under an idempotency key
   (`PublishWith`), a paused stream keeps its events and a disabled one drops them, a stream
   whose receiver went quiet expires (`Settings.InactivityTimeout`), and a receiver may have a
-  pushed and a polled stream (`Settings.StreamPerDeliveryMethod`). Everything is kept in memory:
-  `StreamStore`, `StreamSubjectStore`, `OutboxStore`, `SecretStore` and `Lock` are the
-  interfaces of the Java library, for stores on a database that follow. Not there yet: those
-  stores, OAuth 2.0 access tokens, introspection and DPoP for receivers, receiver
+  pushed and a polled stream (`Settings.StreamPerDeliveryMethod`). Everything is kept in memory
+  unless the options name other stores: `StreamStore`, `StreamSubjectStore`, `OutboxStore`,
+  `SecretStore` and `Lock` are the interfaces of the Java library. Not there yet: OAuth 2.0
+  access tokens, introspection and DPoP for receivers, receiver
   registrations, the profile of the drafts, mappers, metrics, the transmitter plans of the
   conformance suite and examples. The API may still change.
 
@@ -235,6 +249,12 @@ the SETs whose `jti` no store keeps instead of fetching them for good.
 
 ### Changed
 
+- What the database stores of a receiver and of a transmitter share is in a package of its own,
+  `sqlcore`: `Operations`, `Dialect` and the four dialects, `Error`, `Row`, the `Migrator` and
+  what reads migrations from scripts, `Key` and `KeyOfText`. `receiver/sqlstore` hands these on
+  under the names it had (`sqlstore.Operations`, `sqlstore.PostgreSQL`, `sqlstore.NewMigrator`,
+  ...), as aliases: code that uses them compiles as before. `sqlcore.SQLState` is new, for a
+  store that has to tell a deadlock from another failure.
 - The examples moved from `examples/` to `receiver-examples/`, to leave room for the examples of
   a transmitter: `go run ./receiver-examples/resource-server`, and the Keycloak setup is in
   `receiver-examples/keycloak`. `receiver-examples/oidc-client` maps its events with

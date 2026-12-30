@@ -40,6 +40,8 @@ CHANGELOG says so. Go 1.26 or later, no cgo, Apache-2.0.
 | `receiver` | The receiver: verification, de-duplication with a lease, push and poll, stream management, typed handlers, token revocation, session termination, metrics; `Config` and `Receiver`, which assembles a receiver from it; `PushHandler` (an `http.Handler`) and `RevocationMiddleware` |
 | `receiver/sqlstore` | The three tables shared with Java, .NET and Rust, on `database/sql`: SQLite, PostgreSQL, MySQL and MariaDB, with the versions of their schema |
 | `transmitter` | A minimal transmitter, a first cut: settings, stream management, signed SETs through an outbox, pushed and polled, the endpoints as an `http.Handler`; in memory, see [A transmitter](#a-transmitter) |
+| `transmitter/sqlstore` | The stores of a transmitter on `database/sql`, in the tables of `easyssf-transmitter-jdbc`: streams, subjects, the outbox and a lock, with the versions of their schema |
+| `sqlcore` | What the database stores of both sides share: `Operations`, the dialects, the `Migrator`, the keys of rows; `receiver/sqlstore` hands its types on under the names it had |
 | `ssftest` | `TestTransmitter`: signs SETs, serves metadata and the JWK Set, issues tokens, emulates stream management and the poll endpoint, in-process through an `*http.Client` it hands out, no socket involved |
 | `conformance` (own module) | Runs the OpenID conformance suite's SSF receiver test plans against the receiver, with the suite started by testcontainers-go, see [Conformance](#conformance) |
 
@@ -665,13 +667,31 @@ HTTP, for a receiver and for whoever operates the transmitter (`SetStatus`, `Del
 `SendVerification`, `ExpireInactiveStreams`), and `tx.Outbox()` shows what waits and what was
 given up.
 
+Everything is in memory unless the options name other stores. `transmitter/sqlstore` has them
+for a database, in the tables of the Java library (`EASYSSF_STREAM`, `EASYSSF_STREAM_SUBJECT`,
+`EASYSSF_OUTBOX`, `EASYSSF_LOCK`), on SQLite, PostgreSQL, MySQL and MariaDB:
+
+```go
+ops := sqlcore.NewOperations(db, sqlcore.PostgreSQL)
+if _, err := sqlstore.Prepare(ctx, ops, sqlstore.DefaultTablePrefix, true); err != nil { ... } // creates and migrates; false to require
+stores := sqlstore.NewStores(ops, sqlstore.DefaultTablePrefix, nil)
+tx, err := transmitter.New(settings, signer, stores.Options(transmitter.Options{}))
+```
+
+With them several instances are one transmitter: a stream a receiver created at one is known to
+all, a SET is pushed by one of them, and what an instance that stops leaves is taken up by
+another when its claim has run out. The schema has versions, kept in `EASYSSF_SCHEMA_VERSION`
+next to those of a receiver in the same database; `schema.sql` and `migration/*.sql` of the
+package are the files of the Java library, for an installation with a migration tool of its
+own. An event is queued in a transaction of the application with an outbox store over that
+transaction (`sqlstore.NewOutboxStore(sqlcore.NewOperations(tx, dialect), prefix, nil)`).
+
 Limits, on purpose for now: one stream per receiver, or one per delivery method
 (`Settings.StreamPerDeliveryMethod`); poll requests are answered at once, also with
 `returnImmediately: false`; a receiver is known by a fixed token, or by a `ReceiverAuthenticator`
 of the application; pushes go to https URLs only unless `Settings.InsecurePushEndpointPatterns`
 names others, for development; a failed push is tried again by the clock, so SETs may arrive out
-of order after a failure. Not there yet, where the Java library has them: stores on a database,
-OAuth 2.0 access tokens, introspection and DPoP for receivers, receiver registrations, the
+of order after a failure. Not there yet, where the Java library has them: OAuth 2.0 access tokens, introspection and DPoP for receivers, receiver registrations, the
 profile of the drafts before SSF 1.0, subject and event mappers, metrics and tracing, the
 transmitter plans of the conformance suite, and examples.
 
@@ -703,8 +723,8 @@ manual runs against a suite of your own.
 
 ## Not included (yet)
 
-- A transmitter for production: package `transmitter` is a first cut that keeps everything in
-  memory, see [A transmitter](#a-transmitter) for what it leaves out.
+- A transmitter for production: package `transmitter` is a first cut, see
+  [A transmitter](#a-transmitter) for what it leaves out.
 - An OpenTelemetry or Prometheus implementation of `Metrics`; it is a small interface, implement
   it over your meter.
 - Session integrations for gorilla/sessions or scs; `SessionTerminator` and `SubjectMatchesWithin` are
