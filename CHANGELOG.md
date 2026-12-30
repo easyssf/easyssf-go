@@ -101,6 +101,29 @@ the SETs whose `jti` no store keeps instead of fetching them for good.
   token, and with `ConfiguredClientsOnly` lets only registered clients do anything.
   `Transmitter.ReceiverRegistration` reads the one of a receiver. A receiver that is not
   registered gets what every receiver gets, as before.
+- **How a receiver knows a subject**: `Options.SubjectMapper` gives every receiver the subject
+  of a SET as it knows it (`ToReceiver`), pairwise identifiers for instance, and takes a
+  subject a receiver adds or removes back to the one the application publishes
+  (`SubjectFromReceiverMapper.FromReceiver`); `Options.EventMapper` says what the payload of an
+  event is for a receiver, with `MappingContext.ToReceiver` for a subject inside it; and
+  `Options.SubjectMatcher` names the subjects that stand for the subject of an event, with
+  `URIOriginMatcher` (`easyssf.transmitter.match-subjects-by-origin`) and `AnySubjectMatcher`.
+  A receiver a mapper returns nothing for gets no SET. `SsfSubjectMapper`, `SsfEventMapper`
+  and `SsfSubjectMatcher` of the Java library.
+- `transmitter/sqlstore`: schema version 3 of the transmitter, `V3__outbox_settled_index`, an
+  index on `(KIND, STATUS, SETTLED_AT)` of the outbox for the entries a drainer removes with
+  every tick once they were settled long enough ago; without it a database read every
+  delivered entry of the kind to find them. `Migrate` applies it. The statement for the
+  streams another node delivers to says that it means the entries that wait, so that it does
+  not look at the delivered ones either. As in `easyssf-transmitter-jdbc`.
+- `transmitter.DefaultOutboxBackoff` has nine attempts where it had eight: one more than it
+  has delays, so that the last delay, a day, is waited as well before a SET is given up.
+- A push endpoint whose path ends with a dot segment (`/ssf/.`) or has a backslash that is
+  percent-encoded (`%5c`) fits no pattern of `ReceiverRegistration.PushEndpointPatterns` or
+  `Settings.InsecurePushEndpointPatterns`: a server may read it as another place than it
+  looks like.
+- `ssf.ParseStreamDelivery` asks for the `endpoint_url` of a push delivery also where the
+  method has the name the drafts had for it.
 - **Receivers of the drafts before SSF 1.0**: a transmitter with `ssf.ProfileSSECAEP` in
   `Settings.Profiles` (`easyssf.transmitter.profiles: ssf-1-0, sse-caep`) speaks the profile of
   the drafts as well, for the receivers that are registered with it
@@ -130,7 +153,7 @@ the SETs whose `jti` no store keeps instead of fetching them for good.
   receivers, what authenticates them and the endpoints (`Configured`), with what a
   configuration cannot name in `ConfigOptions`. `NewKeySignerFromJWK` and
   `NewKeySignerFromJWKSet` sign with a key as a file holds it. Not bound, as Go has nothing
-  for them: `match-subjects-by-origin`, `authorization-server.*`, `jdbc.*`,
+  for them: `authorization-server.*`, `jdbc.*`,
   `metrics.*`, `observations.*`, `administration.*` and the client registrations of Spring
   Security; an introspection names its `client-authentication-method` itself.
 - `ssf.Duration` and `ssf.ByteSize` are what the configurations of a receiver and of a
@@ -207,7 +230,7 @@ the SETs whose `jti` no store keeps instead of fetching them for good.
   names neither and they answer 404, whatever is sent. `Options.VerificationListener` is told of a verification a
   receiver asked for. Everything is kept in memory
   unless the options name other stores: `StreamStore`, `StreamSubjectStore`, `OutboxStore`,
-  `SecretStore` and `Lock` are the interfaces of the Java library. Not there yet: mappers and tracing. The API may still change.
+  `SecretStore` and `Lock` are the interfaces of the Java library. Not there yet: tracing and long polling. The API may still change.
 
 - `sqlstore.Migrator` applies numbered schema migrations and notes them in a version table, by
   component (`receiver`, `transmitter`, `common`): each once, in order, with one of several

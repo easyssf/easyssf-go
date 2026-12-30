@@ -931,6 +931,7 @@ mux.Handle("/", built.Endpoints)
 | `profiles` | `ssf-1-0` | with `sse-caep` also the profile of the drafts, for the receivers with `profile: sse-caep` |
 | `default-subjects` | `all` | or `none` |
 | `subject-management-enabled` | `true` | the Add Subject and Remove Subject Endpoint |
+| `match-subjects-by-origin` | `false` | a `uri` subject without a path stands for every `uri` subject under it (`URIOriginMatcher`) |
 | `authorization-schemes` | `urn:ietf:rfc:6750` | |
 | `max-poll-events`, `max-set-size` | `100`, `65535B` | |
 | `min-verification-interval` | `1m` | `0s` for no limit |
@@ -958,11 +959,34 @@ reads no file and changes nothing. What a configuration cannot name comes with
 `issuer-uri` is a client such an authenticator knows; without one it is refused. The event
 families and aliases of the application are `ssf.Settings` at `easyssf`, applied before.
 
-Not there, as Go has nothing to bind them to: `match-subjects-by-origin`,
+Not there, as Go has nothing to bind them to:
 `authorization-server.*`, `jdbc.*` (the stores are options), `metrics.*`, `observations.*`,
 `administration.*`, `endpoints.enabled` and `endpoints.security.*`, and the client
 registrations of Spring Security, in whose place an introspection names its
 `client-authentication-method` itself.
+
+### How a receiver knows a subject
+
+An application publishes an event about a subject as it knows it itself, and by default every
+receiver gets that subject as it is. Three options say otherwise:
+
+```go
+transmitter.Options{
+    SubjectMapper:  pairwise{},                         // the sub_id of a SET, for each receiver
+    EventMapper:    actor,                              // the payload of an event, for each receiver
+    SubjectMatcher: transmitter.URIOriginMatcher(),     // which subjects stand for another
+}
+```
+
+| | |
+|---|---|
+| `SubjectMapper` | `ToReceiver` gives the subject identifier a receiver gets: pairwise identifiers, another format, or none, and the stream gets no SET then. With `FromReceiver` (`SubjectFromReceiverMapper`) a subject a receiver adds or removes is taken back to the one the application publishes; one that is none of its own is answered with 404 |
+| `EventMapper` | the payload of an event for a receiver; `nil` keeps the event from it. `MappingContext.ToReceiver` maps a subject inside the payload with the subject mapper, and `Then` asks one mapper after another |
+| `SubjectMatcher` | names the subjects a receiver may have added or removed that stand for the subject of an event: a tenant for its users, a trust domain for its workloads. `URIOriginMatcher` lets `wimse://trust.example.com` stand for every `uri` subject under it, `AnySubjectMatcher` puts several together |
+
+Both mappers get a `MappingContext` with the stream, the receiver, its registration and the
+client it is, so that an identity provider gives a receiver the `sub` of its ID tokens.
+Neither is asked for the events about a stream itself.
 
 ### Metrics of a transmitter
 
@@ -988,7 +1012,7 @@ Limits, on purpose for now: one stream per receiver, or one per delivery method
 (`Settings.StreamPerDeliveryMethod`); poll requests are answered at once, also with
 `returnImmediately: false`; pushes go to https URLs only unless `Settings.InsecurePushEndpointPatterns`
 names others, for development; a failed push is tried again by the clock, so SETs may arrive out
-of order after a failure. Not there yet, where the Java library has them: subject and event mappers, and tracing.
+of order after a failure. Not there yet, where the Java library has them: tracing and long polling.
 
 ## Examples
 

@@ -242,6 +242,7 @@ The Java test classes and their Go files, so that the four suites can be compare
 | `SsfTransmitterAutoConfigurationTests` of the starter, as far as Go has the settings | `transmitter/config_test.go` |
 | `SsfTransmitterMetricsTests`, with a recording `Metrics` where Java has Micrometer | `transmitter/metrics_test.go` |
 | `SsfLegacyProfileTests` | `transmitter/legacy_test.go` |
+| `SsfSubjectMapperTests`, the subject matcher tests of `SsfTransmitterEndpointsTests` | `transmitter/mapping_test.go` |
 | `JdbcSsfOutboxStoreTests`, `JdbcSsfStreamStoresTests`, `JdbcSsfTransmitterTests`, `SsfTransmitterJdbcStatementsTests` | `transmitter/sqlstore/stores_test.go`, `schema_test.go`, `transmitter_test.go` |
 | `ConformanceSuiteModulesTests`, `ConformanceRunLocalTransmitterTests`, the four plan tests | `conformance/modules_test.go`, `conformance/run_test.go`, `conformance/plans_test.go` |
 | `AbstractTransmitterConformanceTest`, `SpringTransmitterConformanceTest`, the four transmitter plan tests | `conformance/transmitter.go`, `conformance/transmitter_test.go`, `conformance/transmitter_plans_test.go` |
@@ -363,8 +364,14 @@ it reads no registration for it. Not ported: `SseTransmitterMetadataProvider` as
 application replaces, and the `subjectCompatibilityMode` of `SsfSetFactory`, which puts the
 subject into the event for receivers of SSF 1.0 as well.
 
-Not ported yet: trace propagation, `SsfSubjectMapper`, `SsfEventMapper`,
-`SsfSubjectMatcher`, `SsfPushAuthorizer` beyond `HTTPSETPusher.Authorize`,
+`SubjectMapper`, `EventMapper` and `SubjectMatcher` are in `mapping.go` (the Java package
+`stream` has them). `SsfSubjectMapper.fromReceiver` is a default method there and the optional
+interface `SubjectFromReceiverMapper` here; `EventMapper` and `SubjectMatcher` are function
+types, and a nil one is the identity or no matcher, so that a transmitter without mappers
+makes no `MappingContext`. The context takes a `context.Context` where it reads the
+registration of the receiver, which a store may answer with an error.
+
+Not ported yet: trace propagation, `SsfPushAuthorizer` beyond `HTTPSETPusher.Authorize`,
 `SsfTransmitterAuthorizer`, observations (tracing), long polling and the transmitter plans on
 PostgreSQL. A SET is queued in a transaction of the caller with an
 `OutboxStore` over that `*sql.Tx`; the dispatcher does not wait for the commit before it wakes
