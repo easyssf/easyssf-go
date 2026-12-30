@@ -988,6 +988,29 @@ Both mappers get a `MappingContext` with the stream, the receiver, its registrat
 client it is, so that an identity provider gives a receiver the `sub` of its ID tokens.
 Neither is asked for the events about a stream itself.
 
+### Who operates a transmitter
+
+What an application operates a transmitter with, an administration console or a job, are the
+methods of `Streams()` that name no receiver (`EventStreams`, `FindEventStream`, `SetStatus`,
+`Delete`, `SendVerification`, `ExpireInactiveStreams`) and `Outbox()` (`Counts`, `Entries`,
+`Retry`, `Delete`). `Options.Authorizer` is asked before each of them, with the `Operation`
+(`stream:status`, `outbox:retry`, ...) and what it is done to, and nothing is done or returned
+for a caller it refuses:
+
+```go
+transmitter.Options{Authorizer: func(ctx context.Context, operation transmitter.Operation, of transmitter.OperationContext) error {
+    if !userOf(ctx).May(string(operation), of.Issuer) {          // who calls is in the context
+        return &transmitter.AccessDeniedError{Operation: operation}
+    }
+    return nil
+}}
+```
+
+Without an authorizer everything is allowed. What a receiver does with its own stream is not
+asked, nor what the transmitter does by itself; what the application does itself, a job that
+tidies up, runs with `transmitter.AsSystem(ctx)`. A caller that may not look does not learn
+whether a stream or an entry is there.
+
 ### Metrics of a transmitter
 
 `Options.Metrics` is told what the transmitter does, to count and time it; `NoopMetrics`, the
@@ -1012,7 +1035,7 @@ Limits, on purpose for now: one stream per receiver, or one per delivery method
 (`Settings.StreamPerDeliveryMethod`); poll requests are answered at once, also with
 `returnImmediately: false`; pushes go to https URLs only unless `Settings.InsecurePushEndpointPatterns`
 names others, for development; a failed push is tried again by the clock, so SETs may arrive out
-of order after a failure. Not there yet, where the Java library has them: tracing and long polling.
+of order after a failure. Not there yet, where the Java library has it: tracing.
 
 ## Examples
 

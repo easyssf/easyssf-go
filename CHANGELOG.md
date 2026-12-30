@@ -101,6 +101,14 @@ the SETs whose `jti` no store keeps instead of fetching them for good.
   token, and with `ConfiguredClientsOnly` lets only registered clients do anything.
   `Transmitter.ReceiverRegistration` reads the one of a receiver. A receiver that is not
   registered gets what every receiver gets, as before.
+- **Who operates a transmitter**: `Options.Authorizer` is asked before the operations of
+  whoever operates a transmitter, the methods of `StreamService` that name no receiver and
+  `OutboxAdministration`, with the `Operation` (`stream:read`, `stream:status`,
+  `stream:delete`, `stream:verify`, `stream:expire`, `outbox:read`, `outbox:retry`,
+  `outbox:delete`) and an `OperationContext` with the issuer and, where there is one, the
+  receiver and the stream. A caller it refuses (`*AccessDeniedError`) gets nothing done and
+  nothing returned; `AsSystem(ctx)` is for what the application does itself. Everything is
+  allowed without one, as before. `SsfTransmitterAuthorizer` of the Java library.
 - **How a receiver knows a subject**: `Options.SubjectMapper` gives every receiver the subject
   of a SET as it knows it (`ToReceiver`), pairwise identifiers for instance, and takes a
   subject a receiver adds or removes back to the one the application publishes
@@ -230,7 +238,7 @@ the SETs whose `jti` no store keeps instead of fetching them for good.
   names neither and they answer 404, whatever is sent. `Options.VerificationListener` is told of a verification a
   receiver asked for. Everything is kept in memory
   unless the options name other stores: `StreamStore`, `StreamSubjectStore`, `OutboxStore`,
-  `SecretStore` and `Lock` are the interfaces of the Java library. Not there yet: tracing and long polling. The API may still change.
+  `SecretStore` and `Lock` are the interfaces of the Java library. Not there yet: tracing. The API may still change.
 
 - `sqlstore.Migrator` applies numbered schema migrations and notes them in a version table, by
   component (`receiver`, `transmitter`, `common`): each once, in order, with one of several

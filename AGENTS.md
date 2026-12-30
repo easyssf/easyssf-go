@@ -242,6 +242,7 @@ The Java test classes and their Go files, so that the four suites can be compare
 | `SsfTransmitterAutoConfigurationTests` of the starter, as far as Go has the settings | `transmitter/config_test.go` |
 | `SsfTransmitterMetricsTests`, with a recording `Metrics` where Java has Micrometer | `transmitter/metrics_test.go` |
 | `SsfLegacyProfileTests` | `transmitter/legacy_test.go` |
+| `SsfTransmitterAuthorizerTests` | `transmitter/authorizer_test.go` |
 | `SsfSubjectMapperTests`, the subject matcher tests of `SsfTransmitterEndpointsTests` | `transmitter/mapping_test.go` |
 | `JdbcSsfOutboxStoreTests`, `JdbcSsfStreamStoresTests`, `JdbcSsfTransmitterTests`, `SsfTransmitterJdbcStatementsTests` | `transmitter/sqlstore/stores_test.go`, `schema_test.go`, `transmitter_test.go` |
 | `ConformanceSuiteModulesTests`, `ConformanceRunLocalTransmitterTests`, the four plan tests | `conformance/modules_test.go`, `conformance/run_test.go`, `conformance/plans_test.go` |
@@ -371,9 +372,17 @@ types, and a nil one is the identity or no matcher, so that a transmitter withou
 makes no `MappingContext`. The context takes a `context.Context` where it reads the
 registration of the receiver, which a store may answer with an error.
 
+`transmitter.Authorizer` is `SsfTransmitterAuthorizer`, in `authorizer.go`. Java wraps the
+administration service in one that asks (`AuthorizedSsfStreamAdministrationService`) and marks
+the thread for `asSystem`; Go has the methods of `StreamService` that name no receiver ask
+themselves (`allowed`, `existing`) and marks the context (`AsSystem`, `IsSystem`), so that what
+is handed to another goroutine with that context is the application's as well. A method that
+calls another of them after it was allowed goes on with `AsSystem`, so that an operation is
+asked once.
+
 Not ported yet: trace propagation, `SsfPushAuthorizer` beyond `HTTPSETPusher.Authorize`,
-`SsfTransmitterAuthorizer`, observations (tracing), long polling and the transmitter plans on
-PostgreSQL. A SET is queued in a transaction of the caller with an
+observations (tracing) and the transmitter plans on PostgreSQL. A poll request is answered at
+once, as in Java: long polling is optional (RFC 8936, section 2.2). A SET is queued in a transaction of the caller with an
 `OutboxStore` over that `*sql.Tx`; the dispatcher does not wait for the commit before it wakes
 the drainer (`afterCommit` in Java), the next tick finds the entry.
 
