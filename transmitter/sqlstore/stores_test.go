@@ -3,6 +3,9 @@ package sqlstore_test
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
 	"os"
 	"strings"
 	"sync"
@@ -590,4 +593,172 @@ func TestKeyOfASubjectIsTheOneTheJavaLibraryMakes(t *testing.T) {
 	if nested != sqlcore.KeyOfText(`{"format":"complex","session":{"format":"opaque","id":"s"},"user":{"email":"a@example.com","format":"email"}}`) {
 		t.Fatal(nested)
 	}
+}
+
+// ---- the receivers
+
+func TestReceiverIsFoundByNameAndByClientAndReadAsItWasStored(t *testing.T) {
+	each(t, func(t *testing.T, db database) {
+		receivers := sqlstore.NewReceiverRegistrationStore(db.ops, prefix)
+		nothing, err := receivers.FindByName(ctx, issuer, "acme")
+		must(t, err)
+		all, err := receivers.FindAll(ctx, issuer)
+		must(t, err)
+		deleted, err := receivers.Delete(ctx, issuer, "acme")
+		must(t, err)
+		if nothing != nil || len(all) != 0 || deleted {
+			t.Fatalf("%v %v %v", nothing, all, deleted)
+		}
+		acme := transmitter.NewReceiverRegistration("acme")
+		acme.ClientID, acme.Description, acme.Audience = "acme-client", "The receiver of Acme", []string{"https://acme.example"}
+		acme.Events, acme.DeliveryMethods, acme.Access = []string{"CaepSessionRevoked", "CaepCredentialChange"}, []ssf.DeliveryMethod{ssf.Push}, transmitter.AccessRead
+		acme.PushEndpointPatterns, acme.Profile = []string{"https://acme.example/ssf/*"}, ssf.ProfileSSECAEP
+		acme.MinVerificationInterval, acme.VerifyStreamAfterCreation, acme.InactivityTimeout = new(5*time.Minute), new(true), new(2*time.Hour)
+		acme.DefaultStreamStatus, acme.VerificationRegardlessOfStatus, acme.TracePropagation = ssf.StatePaused, true, true
+		acme.Attributes = map[string]any{"tenant": "acme", "limits": map[string]any{"streams": 1}}
+		must(t, receivers.Save(ctx, issuer, acme))
+		must(t, receivers.Save(ctx, issuer, transmitter.NewReceiverRegistration("plain")))
+
+		read, err := receivers.FindByName(ctx, issuer, "acme")
+		must(t, err)
+		if read == nil || read.Name != "acme" || read.ClientID != "acme-client" || read.Description != "The receiver of Acme" ||
+			len(read.Audience) != 1 || read.Audience[0] != "https://acme.example" ||
+			len(read.Events) != 2 || read.Events[0] != eventtypes.CaepSessionRevoked || read.Events[1] != eventtypes.CaepCredentialChange ||
+			len(read.DeliveryMethods) != 1 || read.DeliveryMethods[0] != ssf.Push || read.Access != transmitter.AccessRead ||
+			len(read.PushEndpointPatterns) != 1 || read.PushEndpointPatterns[0] != "https://acme.example/ssf/*" || read.Profile != ssf.ProfileSSECAEP ||
+			read.MinVerificationInterval == nil || *read.MinVerificationInterval != 5*time.Minute ||
+			read.VerifyStreamAfterCreation == nil || !*read.VerifyStreamAfterCreation ||
+			read.InactivityTimeout == nil || *read.InactivityTimeout != 2*time.Hour || read.DefaultStreamStatus != ssf.StatePaused ||
+			!read.VerificationRegardlessOfStatus || !read.TracePropagation || read.Attributes["tenant"] != "acme" {
+			t.Fatalf("%+v", read)
+		}
+		if limits, ok := read.Attributes["limits"].(map[string]any); !ok || fmt.Sprint(limits["streams"]) != "1" {
+			t.Fatalf("%v", read.Attributes)
+		}
+		byClient, err := receivers.FindByClientID(ctx, issuer, "acme-client")
+		must(t, err)
+		inAnotherCase, err := receivers.FindByClientID(ctx, issuer, "ACME-CLIENT")
+		must(t, err)
+		if byClient == nil || byClient.Name != "acme" || inAnotherCase != nil {
+			t.Fatalf("%v %v", byClient, inAnotherCase)
+		}
+		// what a registration leaves open stays open
+		plain, err := receivers.FindByName(ctx, issuer, "plain")
+		must(t, err)
+		if plain.ClientID != "" || plain.Events != nil || plain.DeliveryMethods != nil || plain.MinVerificationInterval != nil ||
+			plain.VerifyStreamAfterCreation != nil || plain.InactivityTimeout != nil || plain.DefaultStreamStatus != "" ||
+			plain.VerificationRegardlessOfStatus || plain.TracePropagation || plain.Access != transmitter.AccessManage || plain.Profile != ssf.ProfileSSF1_0 {
+			t.Fatalf("%+v", plain)
+		}
+		all, err = receivers.FindAll(ctx, issuer)
+		must(t, err)
+		if len(all) != 2 || all[0].Name != "acme" || all[1].Name != "plain" {
+			t.Fatalf("%v", all)
+		}
+		// no events at all is something else than no limit
+		none := transmitter.NewReceiverRegistration("none")
+		none.Events, none.DeliveryMethods = []string{}, []ssf.DeliveryMethod{}
+		must(t, receivers.Save(ctx, issuer, none))
+		if none, err = receivers.FindByName(ctx, issuer, "none"); err != nil || none.Events == nil || len(none.Events) != 0 ||
+			none.DeliveryMethods == nil || len(none.DeliveryMethods) != 0 {
+			t.Fatalf("%+v %v", none, err)
+		}
+		// of one transmitter, not of another
+		elsewhere, err := receivers.FindByName(ctx, "https://other.example", "acme")
+		must(t, err)
+		clientElsewhere, err := receivers.FindByClientID(ctx, "https://other.example", "acme-client")
+		must(t, err)
+		if elsewhere != nil || clientElsewhere != nil {
+			t.Fatal("the receiver of one transmitter is found at another")
+		}
+		deleted, err = receivers.Delete(ctx, issuer, "acme")
+		must(t, err)
+		gone, err := receivers.FindByClientID(ctx, issuer, "acme-client")
+		must(t, err)
+		if !deleted || gone != nil {
+			t.Fatalf("%v %v", deleted, gone)
+		}
+	})
+}
+
+func TestClientIsOneReceiverOfATransmitter(t *testing.T) {
+	each(t, func(t *testing.T, db database) {
+		receivers := sqlstore.NewReceiverRegistrationStore(db.ops, prefix)
+		client := func(name, clientID, description string) *transmitter.ReceiverRegistration {
+			registration := transmitter.NewReceiverRegistration(name)
+			registration.ClientID, registration.Description = clientID, description
+			return registration
+		}
+		must(t, receivers.Save(ctx, issuer, client("acme", "client", "")))
+		if err := receivers.Save(ctx, issuer, client("other", "client", "")); !errors.Is(err, transmitter.ErrReceiverClientTaken) ||
+			!strings.Contains(err.Error(), "acme") {
+			t.Fatalf("%v", err)
+		}
+		// the same receiver again, also as it is, with another client, and the client at another
+		// transmitter
+		must(t, receivers.Save(ctx, issuer, client("acme", "client", "again")))
+		must(t, receivers.Save(ctx, issuer, client("acme", "client", "again")))
+		must(t, receivers.Save(ctx, issuer, client("acme", "new-client", "")))
+		must(t, receivers.Save(ctx, issuer, client("other", "client", "")))
+		must(t, receivers.Save(ctx, "https://other.example", client("third", "client", "")))
+		ofClient, err := receivers.FindByClientID(ctx, issuer, "client")
+		must(t, err)
+		ofNewClient, err := receivers.FindByClientID(ctx, issuer, "new-client")
+		must(t, err)
+		if ofClient == nil || ofClient.Name != "other" || ofNewClient == nil || ofNewClient.Name != "acme" {
+			t.Fatalf("%v %v", ofClient, ofNewClient)
+		}
+		// several receivers without a client are no clash
+		must(t, receivers.Save(ctx, issuer, transmitter.NewReceiverRegistration("no-client-1")))
+		must(t, receivers.Save(ctx, issuer, transmitter.NewReceiverRegistration("no-client-2")))
+		if all, err := receivers.FindAll(ctx, issuer); err != nil || len(all) != 4 {
+			t.Fatalf("%v %v", all, err)
+		}
+		// and a registration that is not valid is not kept
+		if receivers.Save(ctx, issuer, transmitter.NewReceiverRegistration(" ")) == nil {
+			t.Fatal("a receiver without a name is kept")
+		}
+	})
+}
+
+// A registration the Java library wrote is read, and what is written is what it reads.
+func TestRegistrationIsStoredAsTheJavaLibraryStoresIt(t *testing.T) {
+	each(t, func(t *testing.T, db database) {
+		receivers := sqlstore.NewReceiverRegistrationStore(db.ops, prefix)
+		java := `{"name":"java","client_id":"java-client","audience":["https://java.example"],"events":[],"delivery_methods":["POLL"],` +
+			`"access":"READ","push_endpoint_patterns":[],"profile":"SSF_1_0","min_verification_interval":0,"inactivity_timeout":600,` +
+			`"default_stream_status":"disabled","verification_regardless_of_status":false,"attributes":{}}`
+		_, err := db.ops.Update(ctx, "INSERT INTO "+sqlstore.ReceiverTable(prefix)+
+			" (ISSUER_KEY, NAME_KEY, ISSUER, NAME, CLIENT_KEY, REGISTRATION) VALUES (?, ?, ?, ?, ?, ?)",
+			sqlcore.Key(issuer), sqlcore.Key("java"), issuer, "java", sqlcore.Key("java-client"), java)
+		must(t, err)
+		read, err := receivers.FindByClientID(ctx, issuer, "java-client")
+		must(t, err)
+		if read == nil || read.Name != "java" || read.Access != transmitter.AccessRead || read.Events == nil || len(read.Events) != 0 ||
+			len(read.DeliveryMethods) != 1 || read.DeliveryMethods[0] != ssf.Poll || read.MinVerificationInterval == nil ||
+			*read.MinVerificationInterval != 0 || *read.InactivityTimeout != 10*time.Minute || read.DefaultStreamStatus != ssf.StateDisabled ||
+			read.VerificationRegardlessOfStatus {
+			t.Fatalf("%+v", read)
+		}
+		must(t, receivers.Save(ctx, issuer, read))
+		rows, err := db.ops.Query(ctx, "SELECT REGISTRATION FROM "+sqlstore.ReceiverTable(prefix)+" WHERE NAME = ?", -1, "java")
+		must(t, err)
+		var written map[string]any
+		must(t, json.Unmarshal([]byte(rows[0].String(0)), &written))
+		for member, expected := range map[string]string{"access": "READ", "profile": "SSF_1_0", "delivery_methods": "[POLL]", "events": "[]",
+			"audience": "[https://java.example]", "push_endpoint_patterns": "[]", "min_verification_interval": "0", "inactivity_timeout": "600",
+			"default_stream_status": "disabled", "attributes": "map[]", "client_id": "java-client", "name": "java"} {
+			if got := fmt.Sprint(written[member]); got != expected {
+				t.Errorf("%s = %s", member, got)
+			}
+		}
+		// what the Java library does not find it cannot read: a registration that is not stored
+		// as it should be is an error, and no registration with what could be read of it
+		_, err = db.ops.Update(ctx, "UPDATE "+sqlstore.ReceiverTable(prefix)+" SET REGISTRATION = ? WHERE NAME = ?",
+			`{"name":"java","access":"ROOT","profile":"SSF_1_0"}`, "java")
+		must(t, err)
+		if _, err := receivers.FindByName(ctx, issuer, "java"); err == nil {
+			t.Fatal("a registration with an access that is none is read")
+		}
+	})
 }

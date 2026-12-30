@@ -676,7 +676,7 @@ func TestAddressThatIsNotPublicIsRefused(t *testing.T) {
 	settings := transmitter.NewSettings(issuer)
 	refusal := func(endpoint string) string {
 		parsed, _ := url.Parse(endpoint)
-		return policy(ctx, parsed, settings, receiverName)
+		return policy(ctx, parsed, transmitter.PushEndpointContext{Settings: settings, Receiver: receiverName})
 	}
 	for _, endpoint := range []string{"https://127.0.0.1/push", "https://10.1.2.3/push", "https://192.168.1.1/push", "https://172.16.0.1/push",
 		"https://169.254.169.254/latest/meta-data", "https://100.64.0.1/push", "https://0.0.0.0/push", "https://[::1]/push", "https://[fd00::1]/push",
@@ -699,8 +699,8 @@ func TestAddressThatIsNotPublicIsRefused(t *testing.T) {
 func TestPolicyOfTheApplicationSaysWhereTheTransmitterPushesForAReceiver(t *testing.T) {
 	f := newFixture(t, func(_ *transmitter.Settings, options *transmitter.Options) {
 		options.PushEndpointPolicy = transmitter.StandardPushEndpointPolicy().And(
-			func(_ context.Context, endpoint *url.URL, _ transmitter.Settings, receiver string) string {
-				if endpoint.Hostname() != receiver+".example" {
+			func(_ context.Context, endpoint *url.URL, of transmitter.PushEndpointContext) string {
+				if endpoint.Hostname() != of.Receiver+".example" {
 					return "delivery.endpoint_url is not one this receiver may use"
 				}
 				return ""

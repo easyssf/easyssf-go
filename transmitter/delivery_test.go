@@ -190,7 +190,7 @@ func TestNothingIsPushedToAnEndpointThePolicyRefusesByThen(t *testing.T) {
 	allowed := true
 	f := newFixture(t, func(_ *transmitter.Settings, options *transmitter.Options) {
 		options.PushEndpointPolicy = transmitter.StandardPushEndpointPolicy().And(
-			func(context.Context, *url.URL, transmitter.Settings, string) string {
+			func(context.Context, *url.URL, transmitter.PushEndpointContext) string {
 				if !allowed {
 					return "delivery.endpoint_url must not lead into a private network"
 				}
