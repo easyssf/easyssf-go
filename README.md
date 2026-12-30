@@ -863,12 +863,88 @@ servers to introspect at, where an opaque token of the one would be shown to the
 configuration. `ReceiverSettings` and `ReceiverIntrospection` print without their token and
 secret.
 
+### A transmitter from a configuration
+
+`transmitter.Config` is the configuration of one transmitter, with the keys of the Spring Boot
+starter of the Java library under `easyssf.transmitter`, and `NewFromConfig` puts together
+what it describes: the settings, the key, the receivers, what authenticates them and the
+endpoints.
+
+```yaml
+easyssf:
+  transmitter:
+    issuer: https://idp.example
+    events-supported: [CaepSessionRevoked, CaepCredentialChange]
+    inactivity-timeout: 720h
+    signing:
+      jwk-set-location: /run/secrets/ssf-keys.json      # the first private key signs, all are published
+    receivers:
+      ops:
+        access-token: ${OPS_TOKEN}                      # a fixed token
+      partner:
+        issuer-uri: https://login.partner.example       # a client of another authorization server
+        client-id: ssf-client
+        access: read
+        events: [CaepSessionRevoked]
+        push-endpoint-urls: ["https://partner.example/ssf/*"]
+```
+
+```go
+config := transmitter.DefaultConfig()               // bind easyssf.transmitter over it
+built, err := transmitter.NewFromConfig(ctx, config, transmitter.ConfigOptions{
+    Options: stores.Options(transmitter.Options{}), // the stores of transmitter/sqlstore, or none for memory
+})
+built.Transmitter.Start(ctx)
+defer built.Transmitter.Stop(ctx)
+mux.Handle("/", built.Endpoints)
+```
+
+| Key under `easyssf.transmitter` | Default | |
+|---|---|---|
+| `enabled` | `true` | `NewFromConfig` returns `ErrDisabled` otherwise |
+| `issuer` | | the `iss` of the SETs and the URL the endpoints are below |
+| `events-supported` | CAEP, RISC and SCIM | by alias or URI |
+| `delivery-methods` | `push, poll` | |
+| `default-subjects` | `all` | or `none` |
+| `subject-management-enabled` | `true` | the Add Subject and Remove Subject Endpoint |
+| `authorization-schemes` | `urn:ietf:rfc:6750` | |
+| `max-poll-events`, `max-set-size` | `100`, `65535B` | |
+| `min-verification-interval` | `1m` | `0s` for no limit |
+| `verify-stream-after-creation`, `verify-stream-after-creation-delay` | `false`, `1.5s` | |
+| `stream-per-delivery-method` | `false` | |
+| `inactivity-timeout`, `inactivity-action` | never, `pause` | `pause`, `disable` or `delete` |
+| `insecure-push-endpoint-urls` | | http URLs the transmitter pushes to, for development |
+| `public-push-endpoints-only` | `false` | refuses push endpoints at loopback, private and link-local addresses |
+| `receivers.<name>.access-token` | | a fixed token; without it the receiver is a client |
+| `receivers.<name>.client-id`, `issuer-uri`, `jwk-set-uri` | | the client it is, and the authorization server whose client it is |
+| `receivers.<name>.introspection.uri`, `client-id`, `client-secret`, `client-authentication-method`, `client-assertion-audience` | | asks that authorization server about every token (RFC 7662) |
+| `receivers.<name>.access`, `events`, `delivery-methods`, `audience`, `push-endpoint-urls`, `min-verification-interval`, `inactivity-timeout`, `default-stream-status`, `verify-stream-after-creation`, `verification-regardless-of-status` | | its registration, see [What a receiver may have](#what-a-receiver-may-have) |
+| `signing.jwk-location`, `signing.jwk-set-location` | | a private JWK, or a JWK Set; without either a key is generated for the run, with a warning |
+| `oauth2.manage-scope`, `read-scope`, `client-credentials-only`, `audiences`, `client-id-claims`, `client-token-claims`, `introspection-cache-duration`, `insecure-urls` | as `DefaultOAuth2Settings` | what an access token has to be like |
+| `outbox.interval`, `batch-size`, `max-attempts`, `backoff`, `claim-lease`, `per-stream-batch-size`, `delivery-concurrency`, `pending-max-age`, `delivered-retention`, `dead-letter-retention`, `parallel` | as `DefaultOutboxSettings` | how pushed SETs are drained |
+| `outbox.poll.pending-max-age`, `delivered-retention`, `dead-letter-retention`, `cleanup-interval` | `168h`, `1h`, `336h`, `1m` | the SETs that wait to be fetched |
+| `endpoints.max-request-size` | `256KB` | |
+
+`Config.Validate` reports every failure at once, each with its key
+(`easyssf.transmitter.receivers.partner.issuer-uri: ...`), as a `*transmitter.ConfigError`; it
+reads no file and changes nothing. What a configuration cannot name comes with
+`ConfigOptions`: the stores and the pusher (`Options`), a `Signer` of the application,
+`Authenticators` of its own, which are asked after the ones of the configuration, and the
+`HTTPClient` that calls the authorization servers. A receiver without a token and without an
+`issuer-uri` is a client such an authenticator knows; without one it is refused. The event
+families and aliases of the application are `ssf.Settings` at `easyssf`, applied before.
+
+Not there, as Go has nothing to bind them to: `profiles`, `match-subjects-by-origin`,
+`authorization-server.*`, `jdbc.*` (the stores are options), `metrics.*`, `observations.*`,
+`administration.*`, `endpoints.enabled` and `endpoints.security.*`, and the client
+registrations of Spring Security, in whose place an introspection names its
+`client-authentication-method` itself.
+
 Limits, on purpose for now: one stream per receiver, or one per delivery method
 (`Settings.StreamPerDeliveryMethod`); poll requests are answered at once, also with
 `returnImmediately: false`; pushes go to https URLs only unless `Settings.InsecurePushEndpointPatterns`
 names others, for development; a failed push is tried again by the clock, so SETs may arrive out
-of order after a failure. Not there yet, where the Java library has them: a configuration
-to bind as the receiver has with `Config`, the profile of the drafts before SSF 1.0, subject and event mappers, metrics and tracing, and
+of order after a failure. Not there yet, where the Java library has them: the profile of the drafts before SSF 1.0, subject and event mappers, metrics and tracing, and
 examples.
 
 ## Examples

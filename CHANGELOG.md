@@ -101,6 +101,20 @@ the SETs whose `jti` no store keeps instead of fetching them for good.
   token, and with `ConfiguredClientsOnly` lets only registered clients do anything.
   `Transmitter.ReceiverRegistration` reads the one of a receiver. A receiver that is not
   registered gets what every receiver gets, as before.
+- **A transmitter from a configuration**: `transmitter.Config` has the keys of the Spring Boot
+  starter of the Java library under `easyssf.transmitter`: the settings of the transmitter, its
+  `receivers`, `signing`, `oauth2`, `outbox` and `endpoints.max-request-size`. `DefaultConfig`
+  has the defaults to bind over, `Config.Validate` reports every failure at once with its key
+  as a `*transmitter.ConfigError`, and `NewFromConfig` puts together the transmitter, its
+  receivers, what authenticates them and the endpoints (`Configured`), with what a
+  configuration cannot name in `ConfigOptions`. `NewKeySignerFromJWK` and
+  `NewKeySignerFromJWKSet` sign with a key as a file holds it. Not bound, as Go has nothing
+  for them: `profiles`, `match-subjects-by-origin`, `authorization-server.*`, `jdbc.*`,
+  `metrics.*`, `observations.*`, `administration.*` and the client registrations of Spring
+  Security; an introspection names its `client-authentication-method` itself.
+- `ssf.Duration` and `ssf.ByteSize` are what the configurations of a receiver and of a
+  transmitter bind durations and sizes with; `receiver.Duration` and `receiver.ByteSize` are
+  the same types under the names they had.
 - **The receivers of a configuration**: `ReceiverSettings` is a receiver as a configuration
   names it, what is registered of it and how it is known: by a fixed access token, as a client
   of the authorization server the application is, or as a client of another authorization
