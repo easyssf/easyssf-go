@@ -8,8 +8,6 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
-
-	"github.com/easyssf/easyssf-go/ssf"
 )
 
 // ReceiverSettings are a receiver as the configuration of an application names it: what is
@@ -248,10 +246,9 @@ func (e *ReceiverSettingsError) Error() string {
 // receivers of, without registering them: for an application that keeps its receivers in a
 // store of its own, where RegisterReceivers is not called. It fails with a
 // *ReceiverSettingsError if a receiver has no name or no access, has a token and is a client
-// as well, has a registration that is not valid, or speaks a profile the transmitter does
-// not: a transmitter of this library speaks SSF 1.0.
+// as well, has a registration that is not valid, or speaks a profile the transmitter does not
+// (Settings.Profiles).
 func ValidateReceivers(settings Settings, receivers []ReceiverSettings) error {
-	_ = settings // every transmitter of this library speaks the same profile, so far
 	for _, receiver := range receivers {
 		if err := receiver.check(); err != nil {
 			return err
@@ -259,9 +256,9 @@ func ValidateReceivers(settings Settings, receivers []ReceiverSettings) error {
 		if err := receiver.Registration.Validate(); err != nil {
 			return &ReceiverSettingsError{Receiver: receiver.Name(), Setting: ReceiverSettingRegistration, Message: err.Error()}
 		}
-		if profile := receiver.Registration.Profile; profile != ssf.ProfileSSF1_0 {
+		if profile := receiver.Registration.Profile; !settings.Speaks(profile) {
 			return &ReceiverSettingsError{Receiver: receiver.Name(), Setting: ReceiverSettingProfile, Value: profile.String(),
-				Message: fmt.Sprintf("The transmitter does not speak the profile %s of the receiver, it speaks %s", profile, ssf.ProfileSSF1_0)}
+				Message: fmt.Sprintf("The transmitter does not speak the profile %s of the receiver, it speaks %v", profile, settings.normalized().Profiles)}
 		}
 	}
 	return nil

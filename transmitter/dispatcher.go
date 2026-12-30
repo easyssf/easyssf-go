@@ -99,6 +99,10 @@ type DispatcherOptions struct {
 	Clock Clock
 	// NewID makes the jti of a SET and the txn of an event, a random UUID by default.
 	NewID func() string
+	// Profile gives the version of the protocol the receiver of a stream speaks: a SET for a
+	// receiver of ssf.ProfileSSECAEP has the shape of the drafts before SSF 1.0. SSF 1.0 for
+	// every stream if nil.
+	Profile func(ctx context.Context, stream *EventStream) (ssf.Profile, error)
 	// Metrics is told of the SETs that are queued and of the streams that get none;
 	// NoopMetrics if nil.
 	Metrics Metrics
@@ -310,17 +314,30 @@ func (d *Dispatcher) enqueue(ctx context.Context, stream *EventStream, eventType
 	for name, value := range payload {
 		event[name] = value
 	}
+	profile := ssf.ProfileSSF1_0
+	if d.options.Profile != nil {
+		var err error
+		if profile, err = d.options.Profile(ctx, stream); err != nil {
+			return "", err
+		}
+	}
 	// RFC 7519, section 2: a NumericDate is in seconds
-	builder := ssf.NewSET(d.issuer).JTI(jti).IssuedAt(d.options.Clock().Truncate(time.Second)).Subject(subjectID).Event(eventType, event)
-	if audience := stream.Configuration.Audience(); len(audience) > 0 {
-		builder.Audience(audience...)
-	}
-	if txn != "" {
-		builder.Txn(txn)
-	}
-	claims, err := builder.Claims()
-	if err != nil {
-		return "", err
+	issuedAt := d.options.Clock().Truncate(time.Second)
+	var claims ssf.Claims
+	if profile == ssf.ProfileSSECAEP {
+		claims = legacySET(d.issuer, jti, issuedAt, stream.Configuration.Audience(), eventType, event, subjectID)
+	} else {
+		builder := ssf.NewSET(d.issuer).JTI(jti).IssuedAt(issuedAt).Subject(subjectID).Event(eventType, event)
+		if audience := stream.Configuration.Audience(); len(audience) > 0 {
+			builder.Audience(audience...)
+		}
+		if txn != "" {
+			builder.Txn(txn)
+		}
+		var err error
+		if claims, err = builder.Claims(); err != nil {
+			return "", err
+		}
 	}
 	encoded, err := d.signer.Sign(ctx, claims)
 	if err != nil {
@@ -348,6 +365,32 @@ func (d *Dispatcher) enqueue(ctx context.Context, stream *EventStream, eventType
 		d.options.Metrics.EventSuppressed(d.issuer, stream.Receiver, SuppressedDuplicate)
 	}
 	return jti, nil
+}
+
+// legacySET are the claims of a SET of the drafts before SSF 1.0 (the SSE framework): no
+// sub_id and no txn, which the drafts did not have, and the subject in the event, as the
+// members of a complex subject side by side and a simple subject as its user.
+func legacySET(issuer, jti string, issuedAt time.Time, audience []string, eventType string, event, subjectID ssf.Claims) ssf.Claims {
+	subject := ssf.Claims{}
+	if format, _ := subjectID["format"].(string); format == "complex" {
+		for member, value := range subjectID {
+			if member != "format" {
+				subject[member] = value
+			}
+		}
+	} else {
+		subject["user"] = subjectID
+	}
+	event["subject"] = subject
+	claims := ssf.Claims{"iss": issuer, "jti": jti, "iat": issuedAt.Unix(), "events": ssf.Claims{eventType: event}}
+	switch len(audience) {
+	case 0:
+	case 1:
+		claims["aud"] = audience[0]
+	default:
+		claims["aud"] = append([]string(nil), audience...)
+	}
+	return claims
 }
 
 // settle sees what became of a stream after a SET was queued for it. A SET is queued by what

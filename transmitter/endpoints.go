@@ -119,8 +119,10 @@ func MetadataPath(issuer string) string {
 // is looked up; a path it accepts is one of an endpoint only if there is a transmitter with
 // that issuer. path is the path of the request as it was sent, not decoded.
 func MayHandle(path string) bool {
-	if rest, ok := strings.CutPrefix(path, WellKnownPath); ok {
-		return rest == "" || strings.HasPrefix(rest, "/")
+	for _, wellKnown := range []string{WellKnownPath, SSEWellKnownPath} {
+		if rest, ok := strings.CutPrefix(path, wellKnown); ok {
+			return rest == "" || strings.HasPrefix(rest, "/")
+		}
 	}
 	for _, endpoint := range endpointPaths {
 		if strings.HasSuffix(path, endpoint) {
@@ -137,6 +139,8 @@ type target struct {
 	transmitter *Transmitter
 	endpoint    string
 	metadata    bool
+	// legacy says that the metadata is the one of the legacy profile
+	legacy bool
 }
 
 // resolve finds the transmitter a request is for. The URL of an endpoint is the issuer
@@ -148,11 +152,23 @@ func (e *Endpoints) resolve(ctx context.Context, called *url.URL) (*target, erro
 		return nil, nil
 	}
 	path := called.EscapedPath()
-	if issuerPath, ok := strings.CutPrefix(path, WellKnownPath); ok {
+	for _, wellKnown := range []string{WellKnownPath, SSEWellKnownPath} {
+		issuerPath, ok := strings.CutPrefix(path, wellKnown)
+		if !ok {
+			continue
+		}
 		if issuerPath != "" && !strings.HasPrefix(issuerPath, "/") {
 			return nil, nil
 		}
-		return e.targetOf(ctx, called, issuerPath, "", true)
+		found, err := e.targetOf(ctx, called, issuerPath, "", true)
+		if err != nil || found == nil {
+			return nil, err
+		}
+		// the legacy metadata of a transmitter that speaks the legacy profile only
+		if found.legacy = wellKnown == SSEWellKnownPath; found.legacy && !found.transmitter.settings.Speaks(ssf.ProfileSSECAEP) {
+			return nil, nil
+		}
+		return found, nil
 	}
 	for _, endpoint := range endpointPaths {
 		// as it was sent: the path of an issuer is compared with what is in front of the
@@ -272,6 +288,9 @@ func (e *Endpoints) Handle(ctx context.Context, request EndpointRequest) Endpoin
 	if target.metadata {
 		if request.Method != http.MethodGet {
 			return methodNotAllowed("GET")
+		}
+		if target.legacy {
+			return jsonResponse(http.StatusOK, transmitter.SSEMetadata())
 		}
 		return jsonResponse(http.StatusOK, transmitter.Metadata().Claims())
 	}

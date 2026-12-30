@@ -1077,8 +1077,10 @@ func (s *StreamService) checkDelivery(ctx context.Context, receiver string, requ
 	for _, offered := range methods {
 		allowed = allowed || offered == method
 	}
-	// the names of the drafts are for receivers of the drafts, which this transmitter has none of
-	if !known || !allowed || delivery.HasLegacyMethod() {
+	// the names of the drafts are for receivers of the drafts, at a transmitter that speaks
+	// their profile
+	legacy := s.settings.Speaks(ssf.ProfileSSECAEP) && registration != nil && registration.Profile == ssf.ProfileSSECAEP
+	if !known || !allowed || (delivery.HasLegacyMethod() && !legacy) {
 		offered := make([]string, 0, len(methods))
 		for _, method := range methods {
 			offered = append(offered, method.URI())

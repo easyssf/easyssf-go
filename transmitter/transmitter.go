@@ -20,6 +20,9 @@ const (
 	// WellKnownPath is where the metadata is published; the path of the issuer follows (SSF
 	// 1.0, section 7.2).
 	WellKnownPath = "/.well-known/ssf-configuration"
+	// SSEWellKnownPath is where the metadata of the legacy profile is published, by a
+	// transmitter that speaks it; the path of the issuer follows, as for the one of SSF 1.0.
+	SSEWellKnownPath = "/.well-known/sse-configuration"
 	// JWKSPath is where the JWK Set is published, below the issuer.
 	JWKSPath = "/jwks"
 	// ConfigurationPath is the configuration endpoint (SSF 1.0, section 8.1.1), below the
@@ -182,6 +185,18 @@ func New(settings Settings, signer SETSigner, options Options) (*Transmitter, er
 		}
 		return StatusIndependentEventTypesOf(registration != nil && registration.VerificationRegardlessOfStatus), nil
 	}
+	// the profile of the receiver a SET is for: looked up only by a transmitter that speaks
+	// more than SSF 1.0
+	var profileOf func(ctx context.Context, stream *EventStream) (ssf.Profile, error)
+	if settings.Speaks(ssf.ProfileSSECAEP) {
+		profileOf = func(ctx context.Context, stream *EventStream) (ssf.Profile, error) {
+			registration, err := registrations.FindByName(ctx, settings.Issuer, stream.Receiver)
+			if err != nil || registration == nil {
+				return ssf.ProfileSSF1_0, err
+			}
+			return registration.Profile, nil
+		}
+	}
 	t := &Transmitter{settings: settings, signer: signer, options: options, log: orDiscard(options.Log), delivery: options.Delivery}
 	if t.delivery == nil {
 		pushSettings, pollSettings := DefaultOutboxSettings(OutboxPush), DefaultOutboxSettings(OutboxPoll)
@@ -224,7 +239,7 @@ func New(settings Settings, signer SETSigner, options Options) (*Transmitter, er
 	if t.dispatcher, err = NewDispatcher(settings.Issuer, signer, DispatcherOptions{StreamStore: options.StreamStore, SubjectStore: options.SubjectStore,
 		Delivery: t.delivery, RegisteredSubjectsOnly: settings.DeliversRegisteredSubjectsOnly(), EventFilter: options.EventFilter,
 		MaxSETSize: settings.MaxSETSize, Lock: options.Lock, StatusIndependent: whatever, Metrics: options.Metrics, Clock: options.Clock,
-		Log: options.Log}); err != nil {
+		Profile: profileOf, Log: options.Log}); err != nil {
 		return nil, err
 	}
 	t.streams = NewStreamService(settings, t.dispatcher, StreamServiceOptions{StreamStore: options.StreamStore, SubjectStore: options.SubjectStore,
@@ -273,6 +288,32 @@ func (t *Transmitter) JWKSet(ctx context.Context) ([]byte, error) { return t.sig
 // registered.
 func (t *Transmitter) ReceiverRegistration(ctx context.Context, receiver string) (*ReceiverRegistration, error) {
 	return t.options.ReceiverRegistrations.FindByName(ctx, t.settings.Issuer, receiver)
+}
+
+// SSEMetadata is the transmitter metadata of the legacy profile, published at
+// /.well-known/sse-configuration followed by the path of the issuer: the metadata of SSF 1.0
+// without what the drafts did not have, so that a receiver of either profile calls the same
+// transmitter. It leaves out spec_version, status_endpoint, authorization_schemes and
+// default_subjects, and names the delivery methods as the drafts did. nil for a transmitter
+// that does not speak ssf.ProfileSSECAEP.
+func (t *Transmitter) SSEMetadata() ssf.Claims {
+	if !t.settings.Speaks(ssf.ProfileSSECAEP) {
+		return nil
+	}
+	legacy := ssf.Claims{}
+	for name, value := range t.Metadata().Claims() {
+		switch name {
+		case "spec_version", "status_endpoint", "authorization_schemes", "default_subjects":
+		default:
+			legacy[name] = value
+		}
+	}
+	methods := make([]any, 0, len(t.settings.DeliveryMethods))
+	for _, method := range t.settings.DeliveryMethods {
+		methods = append(methods, method.LegacyURI())
+	}
+	legacy["delivery_methods_supported"] = methods
+	return legacy
 }
 
 // Streams is the stream management of this transmitter without HTTP: what a receiver reads

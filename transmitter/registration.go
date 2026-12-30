@@ -52,8 +52,9 @@ type ReceiverRegistration struct {
 	// transmitter allow such URLs.
 	PushEndpointPatterns []string
 	// Profile is the version of the protocol the receiver speaks, SSF 1.0 by default. A
-	// transmitter of this library speaks SSF 1.0 only: it is kept for the registrations it
-	// shares with the Java library in a database.
+	// receiver of ssf.ProfileSSECAEP, the drafts before SSF 1.0, may name its delivery method
+	// as the drafts did and gets its SETs in their shape, at a transmitter that speaks that
+	// profile as well (Settings.Profiles).
 	Profile ssf.Profile
 	// MinVerificationInterval is how long this receiver has to wait between two verification
 	// requests for a stream (min_verification_interval, SSF 1.0, section 8.1.1), in place of

@@ -63,6 +63,11 @@ type Settings struct {
 	// DeliveryMethods are the delivery methods receivers may ask for, both by default. Without
 	// ssf.Poll a stream has to name its delivery.
 	DeliveryMethods []ssf.DeliveryMethod
+	// Profiles are the versions of the protocol the transmitter speaks, SSF 1.0 by default and
+	// if empty. With ssf.ProfileSSECAEP it publishes the metadata of the drafts before SSF 1.0
+	// as well (SSEWellKnownPath), and the receivers that are registered with that profile get
+	// streams and SETs in the shape of the drafts; every other receiver notices nothing of it.
+	Profiles []ssf.Profile
 	// DefaultSubjects says which subjects a stream gets events for when none were registered
 	// with it: DefaultSubjectsAll (the default) or DefaultSubjectsNone.
 	DefaultSubjects string
@@ -130,6 +135,7 @@ func NewSettings(issuer string) Settings {
 		Issuer:                         strings.TrimSuffix(strings.TrimSpace(issuer), "/"),
 		EventsSupported:                eventtypes.Deliverable(),
 		DeliveryMethods:                []ssf.DeliveryMethod{ssf.Push, ssf.Poll},
+		Profiles:                       []ssf.Profile{ssf.ProfileSSF1_0},
 		DefaultSubjects:                DefaultSubjectsAll,
 		AuthorizationSchemes:           []string{"urn:ietf:rfc:6750"},
 		Audience:                       func(receiver string) []string { return []string{receiver} },
@@ -166,6 +172,11 @@ func (s Settings) Validate() error {
 	for _, method := range s.DeliveryMethods {
 		if method != ssf.Push && method != ssf.Poll {
 			fail("DeliveryMethods must be push or poll")
+		}
+	}
+	for _, profile := range s.Profiles {
+		if profile != ssf.ProfileSSF1_0 && profile != ssf.ProfileSSECAEP {
+			fail("Profiles must be SSF 1.0 or the profile of the drafts before it")
 		}
 	}
 	if s.DefaultSubjects != DefaultSubjectsAll && s.DefaultSubjects != DefaultSubjectsNone {
@@ -221,6 +232,20 @@ func (s Settings) DeliversRegisteredSubjectsOnly() bool {
 	return s.DefaultSubjects == DefaultSubjectsNone
 }
 
+// Speaks reports whether the transmitter speaks the version of the protocol: SSF 1.0 where
+// Profiles names nothing.
+func (s Settings) Speaks(profile ssf.Profile) bool {
+	if len(s.Profiles) == 0 {
+		return profile == ssf.ProfileSSF1_0
+	}
+	for _, spoken := range s.Profiles {
+		if spoken == profile {
+			return true
+		}
+	}
+	return false
+}
+
 // Offers reports whether receivers may ask for the delivery method.
 func (s Settings) Offers(method ssf.DeliveryMethod) bool {
 	for _, offered := range s.DeliveryMethods {
@@ -267,6 +292,11 @@ func (s Settings) normalized() Settings {
 	}
 	s.EventsSupported = events
 	s.DeliveryMethods = append([]ssf.DeliveryMethod(nil), s.DeliveryMethods...)
+	if len(s.Profiles) == 0 {
+		s.Profiles = []ssf.Profile{ssf.ProfileSSF1_0}
+	} else {
+		s.Profiles = append([]ssf.Profile(nil), s.Profiles...)
+	}
 	s.AuthorizationSchemes = append([]string(nil), s.AuthorizationSchemes...)
 	s.InsecurePushEndpointPatterns = append([]string(nil), s.InsecurePushEndpointPatterns...)
 	return s

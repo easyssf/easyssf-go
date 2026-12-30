@@ -46,6 +46,9 @@ type Config struct {
 	// DeliveryMethods are the delivery methods receivers may ask for: push, poll, or both,
 	// which is the default.
 	DeliveryMethods []string `json:"delivery-methods" yaml:"delivery-methods" mapstructure:"delivery-methods"`
+	// Profiles are the versions of the protocol the transmitter speaks: ssf-1-0, which is the
+	// default, and sse-caep for receivers of the drafts before it, see Settings.Profiles.
+	Profiles []string `json:"profiles" yaml:"profiles" mapstructure:"profiles"`
 	// DefaultSubjects says which subjects a new stream gets the events of: all but the ones
 	// its receiver removes, or none but the ones its receiver adds (SSF 1.0, section 7.1).
 	DefaultSubjects string `json:"default-subjects" yaml:"default-subjects" mapstructure:"default-subjects"`
@@ -156,7 +159,8 @@ type ReceiverConfig struct {
 	// this library has no tracing yet.
 	TracePropagation bool `json:"trace-propagation" yaml:"trace-propagation" mapstructure:"trace-propagation"`
 	// Profile is the version of the protocol the receiver speaks: ssf-1-0, which is the
-	// default and the one a transmitter of this library speaks.
+	// default, or sse-caep for a receiver of the drafts before it, which the transmitter has
+	// to speak as well (profiles).
 	Profile string `json:"profile" yaml:"profile" mapstructure:"profile"`
 	// Audience are the audiences of the SETs for the receiver; empty for the ones the
 	// transmitter gives every receiver.
@@ -309,6 +313,7 @@ func DefaultConfig() Config {
 	return Config{
 		Enabled:                        true,
 		DeliveryMethods:                []string{"push", "poll"},
+		Profiles:                       []string{"ssf-1-0"},
 		DefaultSubjects:                "all",
 		SubjectManagementEnabled:       true,
 		AuthorizationSchemes:           settings.AuthorizationSchemes,
@@ -405,6 +410,18 @@ func deliveryMethodsNamed(names []string) ([]ssf.DeliveryMethod, string) {
 	return methods, ""
 }
 
+// profileNamed is the profile a configuration names: ssf-1-0 or sse-caep, written with - or
+// with _, in any case.
+func profileNamed(name string) (ssf.Profile, bool) {
+	switch strings.ReplaceAll(strings.ToLower(strings.TrimSpace(name)), "_", "-") {
+	case "ssf-1-0":
+		return ssf.ProfileSSF1_0, true
+	case "sse-caep":
+		return ssf.ProfileSSECAEP, true
+	}
+	return ssf.ProfileSSF1_0, false
+}
+
 // eventTypesNamed are the URIs of the event types a setting names, and the first name that is
 // none.
 func eventTypesNamed(names []string) ([]string, string) {
@@ -446,6 +463,18 @@ func (c Config) settings(found *failures) Settings {
 		found.add("delivery-methods", "The transmitter needs a delivery method")
 	} else {
 		settings.DeliveryMethods = methods
+	}
+	if len(c.Profiles) == 0 {
+		found.add("profiles", "The transmitter needs a profile")
+	}
+	settings.Profiles = nil
+	for _, name := range c.Profiles {
+		profile, known := profileNamed(name)
+		if !known {
+			found.add("profiles", "must be ssf-1-0 or sse-caep (value: '%s')", name)
+			continue
+		}
+		settings.Profiles = append(settings.Profiles, profile)
 	}
 	switch strings.ToLower(strings.TrimSpace(c.DefaultSubjects)) {
 	case "", "all":
@@ -604,13 +633,12 @@ func (c Config) receiverSettings(found *failures) []ReceiverSettings {
 			}
 			registration.DeliveryMethods = methods
 		}
-		switch strings.ReplaceAll(strings.ToLower(strings.TrimSpace(receiver.Profile)), "_", "-") {
-		case "", "ssf-1-0":
-		case "sse-caep":
-			// which a transmitter of this library does not speak, and says so
-			registration.Profile = ssf.ProfileSSECAEP
-		default:
-			found.add(key+".profile", "must be ssf-1-0 (value: '%s')", receiver.Profile)
+		if name := strings.TrimSpace(receiver.Profile); name != "" {
+			profile, known := profileNamed(name)
+			if !known {
+				found.add(key+".profile", "must be ssf-1-0 or sse-caep (value: '%s')", receiver.Profile)
+			}
+			registration.Profile = profile
 		}
 		if receiver.MinVerificationInterval != nil {
 			registration.MinVerificationInterval = new(receiver.MinVerificationInterval.Std())
