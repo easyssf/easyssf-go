@@ -7,10 +7,14 @@ coverage.*
 
 # --- Project ---
 /scratch/
-# binaries a `go build ./receiver-examples/...` without -o drops into the working directory
+# binaries a `go build ./receiver-examples/...` or `./transmitter-examples/...` without -o drops into the
+# working directory
 /resource-server
 /oidc-client
 /scim-provisioning
+/example-transmitter
+/example-multi-tenant-transmitter
+/example-relay
 /cts
 
 # --- Editors / IDEs ---

@@ -101,6 +101,11 @@ the SETs whose `jti` no store keeps instead of fetching them for good.
   token, and with `ConfiguredClientsOnly` lets only registered clients do anything.
   `Transmitter.ReceiverRegistration` reads the one of a receiver. A receiver that is not
   registered gets what every receiver gets, as before.
+- `transmitter-examples/`: the ports of the Spring Boot examples of the transmitter that Go has
+  a counterpart for. `example-transmitter` is a transmitter of a configuration with its streams
+  and its outbox in a SQLite file, `example-multi-tenant-transmitter` has a transmitter for each
+  tenant, added and removed while it runs, and `example-relay` is a receiver and a transmitter
+  in one, which passes on what it hears under the idempotency key of the SET it received.
 - **A transmitter from a configuration**: `transmitter.Config` has the keys of the Spring Boot
   starter of the Java library under `easyssf.transmitter`: the settings of the transmitter, its
   `receivers`, `signing`, `oauth2`, `outbox` and `endpoints.max-request-size`. `DefaultConfig`

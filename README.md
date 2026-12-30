@@ -944,8 +944,8 @@ Limits, on purpose for now: one stream per receiver, or one per delivery method
 (`Settings.StreamPerDeliveryMethod`); poll requests are answered at once, also with
 `returnImmediately: false`; pushes go to https URLs only unless `Settings.InsecurePushEndpointPatterns`
 names others, for development; a failed push is tried again by the clock, so SETs may arrive out
-of order after a failure. Not there yet, where the Java library has them: the profile of the drafts before SSF 1.0, subject and event mappers, metrics and tracing, and
-examples.
+of order after a failure. Not there yet, where the Java library has them: the profile of the drafts before SSF 1.0, subject and event mappers, and metrics and
+tracing.
 
 ## Examples
 
@@ -956,6 +956,13 @@ when Keycloak reports a revoked session or changed credentials, and a SCIM provi
 application that mirrors SCIM `Users` from SCIM Events, with a demo service provider of its own.
 The two Keycloak applications run against [`receiver-examples/keycloak`](receiver-examples/keycloak), the Docker
 Compose setup with the `ssf-demo` realm shared with the Java and Rust repositories.
+
+[`transmitter-examples/`](transmitter-examples) holds the ports of the Spring Boot examples of
+the transmitter: an application that is a transmitter of a configuration and nothing else, with
+its streams and its outbox in a SQLite file; an application with a transmitter for each of its
+tenants, added and removed while it runs; and a relay, which is a receiver of the first and
+passes its events on to the services behind it as a transmitter of its own. They run without
+Docker.
 
 ## Conformance
 

@@ -42,6 +42,7 @@ One Go module, `github.com/easyssf/easyssf-go`. Packages, in dependency order:
 | `ssftest` | `TestTransmitter`: signs SETs, serves metadata and JWK Set, issues tokens, emulates stream management and the poll endpoint, in-process over an `http.RoundTripper` | `easyssf-test` | `ssf`, `go-jose/v4` |
 | `receiver/sqlstore` | The three tables shared with Java, .NET and Rust, on `database/sql`, with the `SQLite`, `PostgreSQL`, `MySQL` and `MariaDB` dialects, the version table and the migrator shared with Java (`migrator.go`), every statement in `StoreStatements` | `easyssf-receiver-sqlx`, `easyssf-receiver-jdbc`, `easyssf-core::jdbc` | `receiver` |
 | `conformance` (module `github.com/easyssf/easyssf-go/conformance`, `replace`d to `../`) | The OpenID conformance suite started with testcontainers-go, the receiver under test that plays the scenarios and the transmitter under test (`transmitter.go`), four plan tests for each (`EASYSSF_CONFORMANCE_TESTS=true`) and `cmd/cts` for manual runs of the receiver | `easyssf-test-conformance`, `easyssf-receiver-spring-boot-conformance-tests`, `easyssf-test-conformance-transmitter`, `easyssf-transmitter-spring-boot-conformance-tests` | `receiver`, `transmitter`, `ssftest`, testcontainers-go |
+| `transmitter-examples/*` | The ports of the Spring Boot examples of the transmitter: `example-transmitter` (a configuration, SQLite), `example-multi-tenant-transmitter`, `example-relay` (receiver and transmitter); in the main module, not published. The authorization server and its client are not ported: Go has no Spring Authorization Server | `easyssf-transmitter-spring-boot-examples/` | `transmitter`, `transmitter/sqlstore`, `receiver`, `ssftest`, modernc.org/sqlite |
 | `receiver-examples/*` | The ports of the Spring Boot examples (`resource-server`, `oidc-client`, `scim-provisioning`) and the Keycloak compose setup (`keycloak/`, the same files as in the Java and Rust repositories), in the main module, not published | `receiver-examples/` | `receiver`, `ssftest` |
 
 **No package per web framework.** `net/http` is the standard library, so `receiver.PushHandler`
@@ -68,6 +69,7 @@ go test ./receiver -run TestRejects      # the negative verifier tests
 go vet ./... && gofmt -l .               # CI fails on either
 make lint                                # golangci-lint (.golangci.yml, includes staticcheck) and govulncheck; CI runs both
 go run ./receiver-examples/resource-server        # against the Keycloak of receiver-examples/keycloak, see receiver-examples/README.md
+go run ./transmitter-examples/example-transmitter # a transmitter of a configuration, see transmitter-examples/README.md
 EASYSSF_DATABASE_TESTS=true EASYSSF_POSTGRES_URL=postgres://... EASYSSF_MYSQL_URL=user:pw@tcp(host:3306)/db EASYSSF_MARIADB_URL=user:pw@tcp(host:3307)/db go test -p 1 ./receiver/sqlstore ./transmitter/sqlstore
 cd conformance && go test ./...            # the scenarios against the test transmitter, no Docker
 cd conformance && EASYSSF_CONFORMANCE_TESTS=true go test -run Plan -timeout 60m -v .   # the suite in Docker, minutes per plan
@@ -343,8 +345,8 @@ that Go cannot honour are left out and listed in the README, not bound and ignor
 
 Not ported yet: the SSE profile of the drafts, trace propagation, `SsfSubjectMapper`, `SsfEventMapper`,
 `SsfSubjectMatcher`, `SsfPushAuthorizer` beyond `HTTPSETPusher.Authorize`,
-`SsfTransmitterAuthorizer`, metrics, observations, long polling, the transmitter plans on
-PostgreSQL and the examples. A SET is queued in a transaction of the caller with an
+`SsfTransmitterAuthorizer`, metrics, observations, long polling and the transmitter plans on
+PostgreSQL. A SET is queued in a transaction of the caller with an
 `OutboxStore` over that `*sql.Tx`; the dispatcher does not wait for the commit before it wakes
 the drainer (`afterCommit` in Java), the next tick finds the entry.
 
