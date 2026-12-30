@@ -83,7 +83,7 @@ func (p TransmitterPlan) AcceptedResults(module string) []string {
 const (
 	// TransmitterAccessToken is the bearer token the suite authenticates with at the
 	// transmitter under test.
-	TransmitterAccessToken = "easyssf-go-transmitter-access-token"
+	TransmitterAccessToken = "easyssf-go-transmitter-access-token" //nolint:gosec // the token of a test, known to the suite and to nobody else
 	// TransmitterReceiverName is the name the transmitter under test knows the suite by.
 	TransmitterReceiverName = "conformance-suite"
 	// TransmitterAudience is the audience of the SETs for the suite.

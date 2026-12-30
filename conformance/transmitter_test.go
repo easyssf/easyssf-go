@@ -72,7 +72,7 @@ func TestTransmitterUnderTestSendsTheCaepEventsWhenAVerificationIsRequested(t *t
 	}
 	defer underTest.Stop(t.Context())
 	// the metadata as the CAEP Interoperability Profile asks for it
-	request := httptest.NewRequest("GET", underTestIssuer+"/.well-known/ssf-configuration", nil)
+	request := httptest.NewRequest(http.MethodGet, underTestIssuer+"/.well-known/ssf-configuration", nil)
 	recorder := httptest.NewRecorder()
 	underTest.ServeHTTP(recorder, request)
 	metadata, err := ssf.ParseClaims(recorder.Body.Bytes())
@@ -100,7 +100,7 @@ func TestTransmitterUnderTestSendsTheCaepEventsWhenAVerificationIsRequested(t *t
 	// every module gets a transmitter without streams, with the same key
 	keys := func() string {
 		recorder := httptest.NewRecorder()
-		underTest.ServeHTTP(recorder, httptest.NewRequest("GET", underTestIssuer+"/jwks", nil))
+		underTest.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, underTestIssuer+"/jwks", nil))
 		return recorder.Body.String()
 	}
 	before := keys()
