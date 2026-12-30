@@ -147,7 +147,7 @@ func TestSETIsHeldToTheAgeOfItsEventTypeThenOfItsFamilyThenOfAll(t *testing.T) {
 
 	// the event types of a profile, by what their URIs start with: the longest start counts,
 	// and an event type comes before it
-	wise := eventtypes.WISE.Namespace()
+	wise := "https://schemas.openid.net/secevent/wise/event-type/"
 	byNamespace := receiver.NewSETMaxAgePolicyBuilder().
 		MaxAge(6*time.Hour).
 		NamespaceMaxAge("https://schemas.openid.net/secevent/", 2*time.Hour).
@@ -168,6 +168,11 @@ func TestSETIsHeldToTheAgeOfItsEventTypeThenOfItsFamilyThenOfAll(t *testing.T) {
 }
 
 func TestAgeLimitIsNamedAsAConfigurationHasIt(t *testing.T) {
+	// a family of the application among them, here the one of a profile that is a draft
+	wise, err := eventtypes.RegisterFamily("wise", "https://schemas.openid.net/secevent/wise/event-type/")
+	if err != nil {
+		t.Fatal(err)
+	}
 	policy := receiver.NewSETMaxAgePolicyBuilder().
 		MaxAgeOf("WISE", time.Minute).
 		MaxAgeOf("caep", time.Hour).
@@ -178,7 +183,7 @@ func TestAgeLimitIsNamedAsAConfigurationHasIt(t *testing.T) {
 		MaxAgeOf(eventtypes.RiscAccountDisabled, 4*time.Minute).
 		MustBuild()
 	for eventType, expected := range map[string]time.Duration{
-		eventtypes.WISE.Namespace() + "credential-revoked": time.Minute, "CaepCredentialChange": time.Hour,
+		wise.Namespace() + "credential-revoked": time.Minute, "CaepCredentialChange": time.Hour,
 		"CaepSessionRevoked": 5 * time.Minute, "https://events.example/billing/invoice-paid": 2 * time.Minute,
 		"urn:example:events:thing": 3 * time.Minute, "RiscAccountDisabled": 4 * time.Minute,
 	} {
@@ -188,6 +193,36 @@ func TestAgeLimitIsNamedAsAConfigurationHasIt(t *testing.T) {
 	}
 	if _, ok := policy.MaxAgeOf("RiscAccountEnabled"); ok {
 		t.Fatal("nothing is said of the other events of RISC")
+	}
+	// a name nobody registered is no family, and the message says which there are
+	if _, err := receiver.NewSETMaxAgePolicyBuilder().MaxAgeOf("no-such-family", time.Minute).Build(); err == nil ||
+		!strings.Contains(err.Error(), "caep") || !strings.Contains(err.Error(), "wise") {
+		t.Fatal(err)
+	}
+}
+
+// Of the families that have a limit, the one with the longest namespace counts: an application
+// may have registered one inside another, and only one of them may have a limit.
+func TestAgeLimitOfAFamilyInsideAnotherComesFirst(t *testing.T) {
+	outer, err := eventtypes.RegisterFamily("policy-outer", "https://policy.example/events/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	inner, err := eventtypes.RegisterFamily("policy-inner", "https://policy.example/events/billing/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	both := receiver.NewSETMaxAgePolicyBuilder().FamilyMaxAge(outer, time.Hour).FamilyMaxAge(inner, time.Minute).MustBuild()
+	if maxAge, _ := both.MaxAgeOf(inner.Namespace() + "paid"); maxAge != time.Minute {
+		t.Fatal(maxAge)
+	}
+	if maxAge, _ := both.MaxAgeOf(outer.Namespace() + "other"); maxAge != time.Hour {
+		t.Fatal(maxAge)
+	}
+	// the outer one holds for the inner one where that has none
+	outerOnly := receiver.NewSETMaxAgePolicyBuilder().FamilyMaxAge(outer, time.Hour).MustBuild()
+	if maxAge, ok := outerOnly.MaxAgeOf(inner.Namespace() + "paid"); !ok || maxAge != time.Hour {
+		t.Fatal(maxAge)
 	}
 }
 

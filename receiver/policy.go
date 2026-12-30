@@ -140,8 +140,16 @@ func (p *SETMaxAgePolicy) MaxAgeOf(eventType string) (maxAge time.Duration, ok b
 			return namespace.maxAge, true
 		}
 	}
-	if ofFamily, ok := p.byFamily[eventtypes.FamilyOf(resolved)]; ok {
-		return ofFamily, true
+	// of the families that have a limit, the one with the longest namespace: an application
+	// may have registered one inside another
+	found, length := false, 0
+	for family, ofFamily := range p.byFamily {
+		if namespace := family.Namespace(); strings.HasPrefix(resolved, namespace) && len(namespace) > length {
+			maxAge, found, length = ofFamily, true, len(namespace)
+		}
+	}
+	if found {
+		return maxAge, true
 	}
 	return p.maxAge, p.maxAge > 0
 }
@@ -217,8 +225,8 @@ func (b *SETMaxAgePolicyBuilder) MaxAge(maxAge time.Duration) *SETMaxAgePolicyBu
 	return b
 }
 
-// FamilyMaxAge says how old a SET with an event of that family may be: CAEP, RISC, SCIM, WISE,
-// or the events about a stream itself.
+// FamilyMaxAge says how old a SET with an event of that family may be: CAEP, RISC, SCIM, the
+// events about a stream itself, or one that was registered (eventtypes.RegisterFamily).
 func (b *SETMaxAgePolicyBuilder) FamilyMaxAge(family eventtypes.Family, maxAge time.Duration) *SETMaxAgePolicyBuilder {
 	if family.Namespace() == "" {
 		return b.fail("family must be one of the event families")
@@ -263,7 +271,7 @@ func (b *SETMaxAgePolicyBuilder) NamespaceMaxAge(namespace string, maxAge time.D
 }
 
 // MaxAgeOf says how old a SET may be by a name as a configuration has it: the name of a family
-// (caep, risc, scim, wise, ssf, in upper or lower case), what the URIs of some event types
+// (caep, risc, scim, ssf or a registered one, in upper or lower case), what the URIs of some event types
 // start with if it ends with / or :, and an event type (alias or URI) otherwise. An alias is
 // found whatever its case is, if only one alias is written that way, as a configuration does
 // not always keep the case of a name; a name that is none of these is refused, so that a limit
@@ -280,8 +288,8 @@ func (b *SETMaxAgePolicyBuilder) MaxAgeOf(name string, maxAge time.Duration) *SE
 	}
 	uri, ok := eventtypes.ResolveName(name)
 	if !ok {
-		return b.fail("'%s' is no event type: not the URI of one, no alias, no family (caep, risc, scim, wise, ssf) "+
-			"and not what URIs start with, which ends in / or :", name)
+		return b.fail("'%s' is no event type: not the URI of one, no alias, no family %v "+
+			"and not what URIs start with, which ends in / or :", name, eventtypes.FamilyNames())
 	}
 	return b.EventMaxAge(uri, maxAge)
 }

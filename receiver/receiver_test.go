@@ -744,6 +744,84 @@ func TestAgeLimitForNothingFailsTheValidation(t *testing.T) {
 	}
 }
 
+// SsfSetMaxAgeEnvironmentTests: a family of event types of the application, a profile that is
+// still a draft for instance, is named in the settings of the application and then where a
+// family is named.
+func TestEventFamilyOfTheConfigurationIsNamedWhereAFamilyIsNamed(t *testing.T) {
+	namespace := "https://schemas.openid.example/go-family/event-type/"
+	var settings ssf.Settings
+	if err := json.Unmarshal([]byte(`{"event-families": {"go-family": "`+namespace+`"}}`), &settings); err != nil {
+		t.Fatal(err)
+	}
+	if err := settings.Apply(); err != nil {
+		t.Fatal(err)
+	}
+	transmitter := ssftest.New()
+	config := pushConfig(transmitter)
+	// as an environment variable has the name
+	config.SetValidation.EventMaxAge = map[string]receiver.Duration{"GO-FAMILY": receiver.D(5 * time.Minute)}
+	rcv, err := receiver.New(config, receiver.WithHTTPClient(transmitter.Client))
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := rcv.PushHandler().Handle(ctx, secret, oldSet(transmitter, namespace+"thing-happened", 10*time.Minute))
+	if old.Status != 400 || !strings.Contains(string(old.Body), "thing-happened") {
+		t.Fatalf("%+v %s", old, old.Body)
+	}
+	if recent := rcv.PushHandler().Handle(ctx, secret, oldSet(transmitter, namespace+"thing-happened", time.Minute)); recent.Status != 202 {
+		t.Fatalf("%+v %s", recent, recent.Body)
+	}
+}
+
+func TestEventFamilyWithTheNameOfAnEventTypeIsRefusedAndTakesNoAgeLimit(t *testing.T) {
+	err := ssf.Settings{EventFamilies: map[string]string{"caepsessionrevoked": "urn:example:unrelated:"}}.Apply()
+	var refused *ssf.SettingsError
+	if !errors.As(err, &refused) || refused.Setting != ssf.SettingEventFamily || refused.Name != "caepsessionrevoked" {
+		t.Fatal(err)
+	}
+	// the age limit is the one of the event type
+	transmitter := ssftest.New()
+	config := pushConfig(transmitter)
+	config.SetValidation.EventMaxAge = map[string]receiver.Duration{"caepsessionrevoked": receiver.D(5 * time.Minute)}
+	rcv, err := receiver.New(config, receiver.WithHTTPClient(transmitter.Client))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if old := rcv.PushHandler().Handle(ctx, secret, oldSet(transmitter, "CaepSessionRevoked", 10*time.Minute)); old.Status != 400 {
+		t.Fatalf("%+v", old)
+	}
+}
+
+func TestAgeLimitForAFamilyNobodyRegisteredFailsTheValidation(t *testing.T) {
+	config := pushConfig(ssftest.New())
+	config.SetValidation.EventMaxAge = map[string]receiver.Duration{"no-such-family": receiver.D(5 * time.Minute)}
+	err := config.Validate()
+	if err == nil || !strings.Contains(err.Error(), "event-max-age.no-such-family") || !strings.Contains(err.Error(), "caep") {
+		t.Fatal(err)
+	}
+}
+
+// The aliases were at the receiver before 0.10.0, where they still work: an alias may be at
+// both places with the same URI, and one with the name of a family is refused at either.
+func TestTakesAnEventTypeAliasThatIsAtBothPlacesWithTheSameURI(t *testing.T) {
+	moved := map[string]string{"AcmeMoved": "https://events.acme.example/moved"}
+	if err := (ssf.Settings{EventAliases: moved, EventFamilies: map[string]string{"acme-both": "https://events.acme.example/both/"}}).Apply(); err != nil {
+		t.Fatal(err)
+	}
+	transmitter := ssftest.New()
+	config := pushConfig(transmitter)
+	// the deprecated place for them, which still works
+	config.EventAliases = moved
+	if _, err := receiver.New(config, receiver.WithHTTPClient(transmitter.Client)); err != nil {
+		t.Fatal(err)
+	}
+	config.EventAliases = map[string]string{"Acme-Both": "https://events.acme.example/both/one"}
+	if err := config.Validate(); err == nil || !strings.Contains(err.Error(), "easyssf.receiver.event-aliases.Acme-Both") ||
+		!strings.Contains(err.Error(), "event family") {
+		t.Fatal(err)
+	}
+}
+
 func TestVerifierATransmitterEndsUpWithIsHeldToThePoliciesOfTheReceiver(t *testing.T) {
 	transmitter := ssftest.New()
 	config := pushConfig(transmitter)

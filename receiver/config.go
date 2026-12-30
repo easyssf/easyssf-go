@@ -105,9 +105,13 @@ type Config struct {
 	// TransmitterConfig holds the settings of the default transmitter, flattened: the keys sit
 	// directly under easyssf.receiver.
 	TransmitterConfig `json:",inline" yaml:",inline" mapstructure:",squash"`
-	// EventAliases are aliases for event type URIs, e.g. AcmeLogin =
-	// https://events.acme.example/login, usable wherever an event type is named. They add to
-	// the built-in aliases and cannot redefine one.
+	// EventAliases are aliases for event type URIs, as the EventAliases of ssf.Settings, which
+	// are for the receiver and the transmitter of an application alike.
+	//
+	// Deprecated: use ssf.Settings, bound from easyssf.event-aliases, and apply them before
+	// receiver.New. Aliases and families are kept once for a process, so the ones of a
+	// receiver were the ones of a transmitter in it already. This key still works and is
+	// removed in 0.11.0; an alias may be at both with the same URI.
 	EventAliases map[string]string `json:"event-aliases" yaml:"event-aliases" mapstructure:"event-aliases"`
 	// UnderstoodSubjectMembers are the members of a complex subject the application interprets.
 	// A SET with a member a transmitter declared critical (critical_subject_members) that is not
@@ -377,7 +381,7 @@ type SetValidationConfig struct {
 	// longer than the transmitter keeps trying.
 	MaxAge Duration `json:"max-age" yaml:"max-age" mapstructure:"max-age"`
 	// EventMaxAge is the same for the SETs with an event of one type, by its alias or URI, of
-	// one family (caep, risc, scim, wise, ssf), or of an application, by what the URIs of its
+	// one family (caep, risc, scim, ssf, or one of the EventFamilies of ssf.Settings), or of an application, by what the URIs of its
 	// event types start with, ending in / or :, in place of MaxAge: the event type comes before
 	// such a start, the longest first, that before its family, and that before MaxAge. A SET
 	// with several events is held to the shortest. An alias is found whatever its case is; a
@@ -424,7 +428,7 @@ func (v SetValidationConfig) maxAgePolicy(prefix string, eventType func(string) 
 			uri, _, ok := eventType(name)
 			if !ok {
 				failures = append(failures, fmt.Sprintf("%s: '%s' is no event type: not the URI of one, no alias, no family "+
-					"(caep, risc, scim, wise, ssf) and not what URIs start with, which ends in / or :", key, name))
+					"%v and not what URIs start with, which ends in / or :", key, name, eventtypes.FamilyNames()))
 				continue
 			}
 			builder.EventMaxAge(uri, maxAge)
