@@ -6,6 +6,7 @@ import (
 	"crypto/rsa"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"sync"
 
 	"github.com/go-jose/go-jose/v4"
@@ -156,4 +157,77 @@ func (s *KeySigner) Retire(keyID string) bool {
 		}
 	}
 	return false
+}
+
+// NewKeySignerFromJWK signs with a private key as a file or a secret holds it: a JWK (RFC
+// 7517) in JSON, RSA, EC or Ed25519, with its kid. It signs with the alg of the key if it has
+// one, else with the algorithm of its curve for an EC key and RS256 for an RSA key, which the
+// CAEP Interoperability Profile 1.0 requires (section 2.6); NimbusSsfSetSigner.ofJwk in Java.
+func NewKeySignerFromJWK(jwk []byte) (*KeySigner, error) {
+	var key jose.JSONWebKey
+	if err := json.Unmarshal(jwk, &key); err != nil {
+		return nil, fmt.Errorf("not a JWK: %w", err)
+	}
+	signer, err := signerOf(key)
+	if err != nil {
+		return nil, err
+	}
+	return NewKeySigner(signer)
+}
+
+// NewKeySignerFromJWKSet signs with the first private key of a JWK Set (RFC 7517, section 5)
+// in JSON and publishes all its keys, each of which needs a key id of its own. That is the
+// form in which several instances of an application are given the same keys, and in which a
+// key is changed for all of them: a new set with the new key first and the key before still
+// in it, until the SETs signed with it are delivered; NimbusSsfSetSigner.ofJwkSet in Java.
+func NewKeySignerFromJWKSet(jwkSet []byte) (*KeySigner, error) {
+	var keys jose.JSONWebKeySet
+	if err := json.Unmarshal(jwkSet, &keys); err != nil {
+		return nil, fmt.Errorf("not a JWK Set: %w", err)
+	}
+	signs := -1
+	for index, key := range keys.Keys {
+		if key.Key != nil && !key.IsPublic() {
+			signs = index
+			break
+		}
+	}
+	if signs < 0 {
+		return nil, errors.New("the JWK Set has no private key to sign with")
+	}
+	signer, err := signerOf(keys.Keys[signs])
+	if err != nil {
+		return nil, err
+	}
+	built := &KeySigner{signing: signer}
+	seen := map[string]bool{signer.KeyID(): true}
+	for index, key := range keys.Keys {
+		if index == signs {
+			continue
+		}
+		if key.KeyID == "" {
+			return nil, errors.New("every key of a JWK Set needs a key id")
+		}
+		if seen[key.KeyID] {
+			return nil, fmt.Errorf("two keys of the JWK Set have the key id %s", key.KeyID)
+		}
+		seen[key.KeyID] = true
+		published := key.Public()
+		if !published.Valid() {
+			return nil, fmt.Errorf("the key %s of the JWK Set cannot be published", key.KeyID)
+		}
+		built.others = append(built.others, published)
+	}
+	return built, nil
+}
+
+// signerOf signs with a private JWK.
+func signerOf(key jose.JSONWebKey) (*signing.Signer, error) {
+	if key.Key == nil || key.IsPublic() {
+		return nil, errors.New("the JWK is no private key to sign with")
+	}
+	if key.KeyID == "" {
+		return nil, errors.New("the key of a transmitter needs a key id")
+	}
+	return signing.NewSigner(key.Key, jose.SignatureAlgorithm(key.Algorithm), key.KeyID)
 }
