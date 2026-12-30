@@ -561,7 +561,7 @@ func (e *Endpoints) poll(ctx context.Context, transmitter *Transmitter, receiver
 	if err != nil {
 		return EndpointResponse{}, err
 	}
-	response, err := transmitter.PollService().Poll(ctx, receiver, streamID, body)
+	response, err := transmitter.Polls().Poll(ctx, receiver, streamID, body)
 	if err != nil {
 		return EndpointResponse{}, err
 	}

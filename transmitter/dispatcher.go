@@ -97,8 +97,14 @@ type DispatcherOptions struct {
 	StatusIndependent StatusIndependentEventTypes
 	// Clock tells the time, for the iat of the SETs.
 	Clock Clock
-	// NewID makes the jti of a SET and the txn of an event, a random UUID by default.
+	// NewID makes the jti of a SET, unique for the issuer (RFC 8417, section 2.2); a random
+	// UUID by default.
 	NewID func() string
+	// NewTransactionID makes the txn of the SETs of one event (RFC 8417, section 2.2; SSF
+	// 1.0, section 4.1.9), asked once for every event that is published and once for every
+	// event about a stream; NewID by default. "" sends none. An application that has an
+	// identifier of its own for what happened, a request or trace identifier, returns it.
+	NewTransactionID func() string
 	// SubjectMapper says how a receiver knows the subject of an event, and EventMapper what
 	// its payload is for a receiver; as the application published them if nil. Neither is
 	// asked for an event that is dispatched to one stream, an event about the stream itself.
@@ -171,6 +177,9 @@ func NewDispatcher(issuer string, signer SETSigner, options DispatcherOptions) (
 	if options.NewID == nil {
 		options.NewID = newID
 	}
+	if options.NewTransactionID == nil {
+		options.NewTransactionID = options.NewID
+	}
 	options.Metrics = orNoMetrics(options.Metrics)
 	options.Observations = orNoObservations(options.Observations)
 	return &Dispatcher{issuer: issuer, signer: signer, options: options, log: orDiscard(options.Log),
@@ -216,7 +225,7 @@ func (d *Dispatcher) Publish(ctx context.Context, eventType string, subject *ssf
 func (d *Dispatcher) publish(ctx context.Context, resolved string, subject *ssf.Subject, payload ssf.Claims, publication Publication) ([]string, error) {
 	txn := publication.TransactionID
 	if txn == "" {
-		txn = d.options.NewID()
+		txn = d.options.NewTransactionID()
 	}
 	streams, err := d.streamsFor(ctx, resolved, subject)
 	if err != nil {
@@ -312,7 +321,7 @@ func (d *Dispatcher) Dispatch(ctx context.Context, stream *EventStream, eventTyp
 	if resolved == eventtypes.SSFStreamVerification {
 		d.options.Metrics.VerificationRequested(d.issuer, stream.Receiver)
 	}
-	return d.enqueue(ctx, stream, resolved, subjectID, payload, d.options.NewID(), "", delay)
+	return d.enqueue(ctx, stream, resolved, subjectID, payload, d.options.NewTransactionID(), "", delay)
 }
 
 // StreamChanged implements StreamDispatch: the delivery is told that the status or the

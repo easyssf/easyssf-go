@@ -103,6 +103,13 @@ type Options struct {
 	Execute func(tick func())
 	// Metrics is told what the transmitter does, to count and time it; NoopMetrics by default.
 	Metrics Metrics
+	// NewID makes the jti of a SET, a random UUID by default, and NewTransactionID the txn of
+	// the SETs of one event, NewID by default and "" for none; see DispatcherOptions.
+	NewID, NewTransactionID func() string
+	// Polls answers the poll requests of receivers in place of the PollService of the
+	// transmitter: to hold a request until there is something to deliver (long polling, RFC
+	// 8936, section 2.2), or to count what receivers fetch. It may hand on to PollService.
+	Polls PollResponder
 	// Observations lets a tracer follow an event from its publication to its pushes;
 	// NoopObservations by default.
 	Observations Observations
@@ -142,6 +149,8 @@ type Transmitter struct {
 	delivery   SETDelivery
 	outbox     *OutboxSETDelivery
 	polls      *PollService
+	healthOnce sync.Once
+	health     *OutboxHealth
 
 	mu      sync.Mutex
 	cancel  context.CancelFunc
@@ -258,7 +267,8 @@ func New(settings Settings, signer SETSigner, options Options) (*Transmitter, er
 		Delivery: t.delivery, RegisteredSubjectsOnly: settings.DeliversRegisteredSubjectsOnly(), EventFilter: options.EventFilter,
 		MaxSETSize: settings.MaxSETSize, Lock: options.Lock, StatusIndependent: whatever, Metrics: options.Metrics, Clock: options.Clock,
 		Profile: profileOf, SubjectMapper: options.SubjectMapper, EventMapper: options.EventMapper, SubjectMatcher: options.SubjectMatcher,
-		ReceiverRegistrations: registrations, Observations: options.Observations, Log: options.Log}); err != nil {
+		ReceiverRegistrations: registrations, Observations: options.Observations, NewID: options.NewID, NewTransactionID: options.NewTransactionID,
+		Log: options.Log}); err != nil {
 		return nil, err
 	}
 	t.streams = NewStreamService(settings, t.dispatcher, StreamServiceOptions{StreamStore: options.StreamStore, SubjectStore: options.SubjectStore,
@@ -344,6 +354,14 @@ func (t *Transmitter) Streams() *StreamService { return t.streams }
 
 // PollService answers the poll requests of the receivers of this transmitter (RFC 8936).
 func (t *Transmitter) PollService() *PollService { return t.polls }
+
+// Polls is what answers the poll requests of receivers: Options.Polls, or the PollService.
+func (t *Transmitter) Polls() PollResponder {
+	if t.options.Polls != nil {
+		return t.options.Polls
+	}
+	return t.polls
+}
 
 // OutboxDelivery is the delivery through the outbox, with the drainers that push and keep it
 // tidy: to run a tick by hand, in a test or from a job of the application. nil for a

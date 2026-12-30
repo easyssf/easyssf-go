@@ -763,6 +763,26 @@ func (h *PushDeliveryHandler) registrationOf(issuer, receiver string) func(ctx c
 	}
 }
 
+// PollResponder answers the poll requests of receivers (RFC 8936): what stands behind the poll
+// endpoint of a transmitter (SsfPollService in Java). PollService is the one of the library;
+// an application gives another with Options.Polls to answer in another way.
+type PollResponder interface {
+	// Poll answers a poll request (RFC 8936, section 2.2): it removes what the receiver
+	// acknowledges or reports as erroneous, and returns what waits. request has the members
+	// of the request body, maxEvents, returnImmediately, ack and setErrs, and the answer the
+	// ones of the response, sets and moreAvailable. A request for a stream the receiver does
+	// not have or that is not polled, or one that cannot be read, is refused with an *Error.
+	Poll(ctx context.Context, receiver, streamID string, request ssf.Claims) (ssf.Claims, error)
+}
+
+// PollResponderFunc is a function as a PollResponder.
+type PollResponderFunc func(ctx context.Context, receiver, streamID string, request ssf.Claims) (ssf.Claims, error)
+
+// Poll implements PollResponder.
+func (f PollResponderFunc) Poll(ctx context.Context, receiver, streamID string, request ssf.Claims) (ssf.Claims, error) {
+	return f(ctx, receiver, streamID, request)
+}
+
 // how often one poll reads what waits for a stream, where it drops SETs of an earlier
 // generation of it and reads again for the places they took
 const maxPollReads = 4
