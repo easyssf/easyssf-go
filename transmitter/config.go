@@ -158,9 +158,9 @@ type ReceiverConfig struct {
 	// verification event also while it is paused or disabled, which the two sides agree on
 	// beforehand. Not by default.
 	VerificationRegardlessOfStatus bool `json:"verification-regardless-of-status" yaml:"verification-regardless-of-status" mapstructure:"verification-regardless-of-status"`
-	// TracePropagation is kept with the registration for the Java library, which lets the
-	// pushes to the receiver carry the trace context of the transmitter; a transmitter of
-	// this library has no tracing yet.
+	// TracePropagation says whether the pushes to this receiver carry the trace context of
+	// the transmitter (traceparent), so that the receiver continues the trace of the event.
+	// It tells the receiver the trace identifiers of the transmitter. Not by default.
 	TracePropagation bool `json:"trace-propagation" yaml:"trace-propagation" mapstructure:"trace-propagation"`
 	// Profile is the version of the protocol the receiver speaks: ssf-1-0, which is the
 	// default, or sse-caep for a receiver of the drafts before it, which the transmitter has

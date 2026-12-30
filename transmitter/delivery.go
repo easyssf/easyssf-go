@@ -10,6 +10,7 @@ import (
 	"math"
 	"net/http"
 	"net/url"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -77,8 +78,9 @@ type OutboxSETDeliveryOptions struct {
 	// "" if it does: what its PushEndpointPolicy says right before a push. The policy allowed
 	// the endpoint when the stream was created, but a host name may lead somewhere else by
 	// now, and the rules may have changed. A SET for an endpoint that is refused is given up.
-	// Every endpoint is pushed to if nil.
-	PushEndpointRefusal func(ctx context.Context, stream *EventStream) string
+	// Every endpoint is pushed to if nil. An error says that it could not be told, a store
+	// that is away for instance: the push is tried again then, and nothing is given up.
+	PushEndpointRefusal func(ctx context.Context, stream *EventStream) (refusal string, err error)
 	// StatusIndependent gives the event types a stream gets also while it is paused or
 	// disabled; the stream updated event if nil.
 	StatusIndependent StatusIndependentEventTypes
@@ -91,6 +93,12 @@ type OutboxSETDeliveryOptions struct {
 	Listener OutboxListener
 	// Metrics is told of the pushes and of the SETs that are given up; NoopMetrics if nil.
 	Metrics Metrics
+	// Observations lets a tracer follow a SET from where it is queued to its pushes;
+	// NoopObservations if nil.
+	Observations Observations
+	// ReceiverRegistrations is where the registration of the receiver of a push is found:
+	// whether its pushes carry the trace context, and for a PushAuthorizer. Nowhere if nil.
+	ReceiverRegistrations ReceiverRegistrationStore
 	// Execute runs the ticks the drainers are woken for, see OutboxDrainerOptions.Execute.
 	Execute func(tick func())
 	// Clock tells the time.
@@ -109,11 +117,12 @@ type OutboxSETDeliveryOptions struct {
 // What waits for a paused stream is held and released when the stream is enabled; what waits
 // for a disabled or deleted one is removed (SSF 1.0, section 8.1.2).
 type OutboxSETDelivery struct {
-	store       OutboxStore
-	whatever    StatusIndependentEventTypes
-	pushDrainer *OutboxDrainer
-	pollDrainer *OutboxDrainer
-	clock       Clock
+	observations Observations
+	store        OutboxStore
+	whatever     StatusIndependentEventTypes
+	pushDrainer  *OutboxDrainer
+	pollDrainer  *OutboxDrainer
+	clock        Clock
 }
 
 // NewOutboxSETDelivery delivers through an outbox. streamStore is where the streams are kept:
@@ -144,7 +153,8 @@ func NewOutboxSETDelivery(streamStore StreamStore, options OutboxSETDeliveryOpti
 	if pushSettings.Kind != OutboxPush || pollSettings.Kind != OutboxPoll {
 		return nil, errors.New("the settings of the outbox have to be for the kinds ssf-push and ssf-poll")
 	}
-	delivery := &OutboxSETDelivery{store: options.Store, clock: options.Clock, whatever: options.StatusIndependent}
+	delivery := &OutboxSETDelivery{store: options.Store, clock: options.Clock, whatever: options.StatusIndependent,
+		observations: orNoObservations(options.Observations)}
 	drainerOptions := OutboxDrainerOptions{Lock: options.Lock, Listener: withDeadLetters(options.Listener, options.Metrics), Execute: options.Execute,
 		Clock: options.Clock, Log: options.Log}
 	var err error
@@ -157,7 +167,8 @@ func NewOutboxSETDelivery(streamStore StreamStore, options OutboxSETDeliveryOpti
 			pusher = NewHTTPSETPusher(nil)
 		}
 		drainerOptions.Handler = &PushDeliveryHandler{StreamStore: streamStore, Pusher: pusher, PushEndpointRefusal: options.PushEndpointRefusal,
-			SecretStore: options.SecretStore, StatusIndependent: options.StatusIndependent, Metrics: options.Metrics}
+			SecretStore: options.SecretStore, StatusIndependent: options.StatusIndependent, Metrics: options.Metrics,
+			Observations: options.Observations, ReceiverRegistrations: options.ReceiverRegistrations}
 		if delivery.pushDrainer, err = NewOutboxDrainer(pushSettings, options.Store, drainerOptions); err != nil {
 			return nil, err
 		}
@@ -210,14 +221,21 @@ func (d *OutboxSETDelivery) Deliver(ctx context.Context, stream *EventStream, jt
 		delay = 0
 	}
 	entry := NewOutboxEntry(OutboxOwnerOf(stream), jti, eventType, encodedSET)
-	entry.Container, entry.Metadata = stream.Receiver, setMetadata(stream.Metadata.Generation)
+	entry.Container = stream.Receiver
 	if !due {
 		entry.Status = OutboxHeld
 	}
 	if delay > 0 {
 		entry.NextAttemptAt = d.clock().Add(delay)
 	}
-	_, queued, err := d.store.Enqueue(ctx, entry)
+	// a tracer hands over what it wants kept with the SET, to link its push to this moment,
+	// and hears whether the SET was queued or the stream had it already
+	set := ObservedSET{Issuer: stream.Issuer(), Receiver: stream.Receiver, StreamID: stream.StreamID(), JTI: jti, EventType: eventType}
+	queued, err := d.observations.Queued(ctx, set, func(ctx context.Context, carried map[string]string) (bool, error) {
+		entry.Metadata = setMetadata(carried, stream.Metadata.Generation)
+		_, queued, err := d.store.Enqueue(ctx, entry)
+		return queued, err
+	})
 	if err != nil {
 		return false, err
 	}
@@ -324,8 +342,90 @@ type PushRequest struct {
 	EncodedSET string
 	// Issuer, Receiver and StreamID say which stream the SET is for, for a pusher that
 	// authorizes its pushes by the stream: with an access token of the transmitter's own, or
-	// a client certificate per receiver.
+	// a client certificate per receiver. "" for a push that is for no stream.
 	Issuer, Receiver, StreamID string
+	// Registration finds what the transmitter knows of the receiver, nil for a receiver that
+	// is not registered; nothing if nil.
+	Registration func(ctx context.Context) (*ReceiverRegistration, error)
+	// TraceHeaders are the headers that carry the trace context of the transmitter to the
+	// receiver (traceparent, tracestate); empty unless the registration of the receiver says
+	// that its pushes carry it and the transmitter is traced.
+	TraceHeaders map[string]string
+}
+
+// PushContext is the stream a push is for, and what the transmitter adds to the request, as a
+// PushAuthorizer is told it (SsfPushAuthorizer.Context in Java).
+type PushContext struct {
+	// Issuer is the issuer of the transmitter.
+	Issuer string
+	// Receiver is the name of the receiver of the stream.
+	Receiver string
+	// StreamID is the identifier of the stream.
+	StreamID string
+	// AuthorizationHeader is the Authorization header the receiver named for the stream, as
+	// the SecretStore of the transmitter has it; "" if it named none.
+	AuthorizationHeader string
+	// TraceHeaders are the headers that carry the trace context of the transmitter to the
+	// receiver; an HTTPSETPusher has them on the request it hands over.
+	TraceHeaders map[string]string
+
+	registration func(ctx context.Context) (*ReceiverRegistration, error)
+}
+
+// ReceiverRegistration is what the transmitter knows of the receiver, nil for one that is not
+// registered.
+func (c PushContext) ReceiverRegistration(ctx context.Context) (*ReceiverRegistration, error) {
+	if c.registration == nil {
+		return nil, nil
+	}
+	return c.registration(ctx)
+}
+
+// String is the context without the Authorization header, which is a secret.
+func (c PushContext) String() string {
+	header := "(none)"
+	if c.AuthorizationHeader != "" {
+		header = "(set)"
+	}
+	names := make([]string, 0, len(c.TraceHeaders))
+	for name := range c.TraceHeaders {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	return fmt.Sprintf("PushContext[issuer=%s, receiver=%s, streamId=%s, authorizationHeader=%s, traceHeaders=%v]", c.Issuer, c.Receiver,
+		c.StreamID, header, names)
+}
+
+// GoString is the context without the Authorization header, as String.
+func (c PushContext) GoString() string { return c.String() }
+
+// PushAuthorizer sends the request of a push in the way its receiver takes it for authorized
+// (SsfPushAuthorizer in Java). SSF knows one way, the Authorization header the receiver names
+// for its stream (SSF 1.0, section 6.1.1), which HeaderPushAuthorizer adds and which is the
+// default. RFC 8935, section 3 leaves the rest to the two sides: a receiver may want an access
+// token the transmitter gets for itself, a proof of possession with a nonce it hands out
+// (DPoP, RFC 9449), or a client certificate of its own.
+//
+// So an authorizer is handed the whole exchange: the request, as the pusher made it and
+// without any authorization, the stream it is for, and the client to send it with. It may add
+// headers, send with another client (one that presents a certificate for this receiver), and
+// send again when the first answer asks for something, such as a nonce: request.GetBody gives
+// the body of the request anew. What it returns is the answer the pusher judges the push by
+// (RFC 8935, sections 2.2 to 2.4), and an error if the receiver could not be reached or what
+// authorizes the push could not be had: the push has failed and is tried again.
+//
+// It is called on the goroutine that pushes, for every push of a stream by an HTTPSETPusher.
+type PushAuthorizer func(ctx context.Context, request *http.Request, of PushContext, client *http.Client) (*http.Response, error)
+
+// HeaderPushAuthorizer is an authorizer that sends the Authorization header the receiver named
+// for its stream, and nothing if it named none.
+func HeaderPushAuthorizer() PushAuthorizer {
+	return func(_ context.Context, request *http.Request, of PushContext, client *http.Client) (*http.Response, error) {
+		if of.AuthorizationHeader != "" {
+			request.Header.Set("Authorization", of.AuthorizationHeader)
+		}
+		return client.Do(request)
+	}
 }
 
 // PushResult is what became of a push.
@@ -363,10 +463,11 @@ type HTTPSETPusher struct {
 	client *http.Client
 	// Timeout is how long one push may take, 10 seconds by default.
 	Timeout time.Duration
-	// Authorize sets what authorizes the request of a push, in the way its receiver takes it:
-	// by default the Authorization header its receiver asked for. Replace it to send an
-	// access token of the transmitter's own.
-	Authorize func(ctx context.Context, request *http.Request, push PushRequest) error
+	// Authorizer sends the request of a push in the way its receiver takes it for authorized:
+	// HeaderPushAuthorizer if nil, which sends the Authorization header its receiver asked
+	// for. It is asked for a push that is for a stream; one that names none is sent with its
+	// header.
+	Authorizer PushAuthorizer
 }
 
 // NewHTTPSETPusher pushes with the client, a client without a timeout of its own if nil.
@@ -396,14 +497,18 @@ func (p *HTTPSETPusher) Push(ctx context.Context, push PushRequest) PushResult {
 	}
 	request.Header.Set("Content-Type", ssf.SETMediaType)
 	request.Header.Set("Accept", "application/json")
-	if p.Authorize != nil {
-		if err := p.Authorize(ctx, request, push); err != nil {
-			return PushResult{Outcome: PushFailed, Error: "the push could not be authorized: " + err.Error()}
-		}
-	} else if push.AuthorizationHeader != "" {
-		request.Header.Set("Authorization", push.AuthorizationHeader)
+	for name, value := range push.TraceHeaders {
+		request.Header.Set(name, value)
 	}
-	response, err := p.client.Do(request)
+	authorizer := p.Authorizer
+	if authorizer == nil || push.StreamID == "" {
+		authorizer = HeaderPushAuthorizer()
+	}
+	response, err := authorizer(ctx, request, PushContext{Issuer: push.Issuer, Receiver: push.Receiver, StreamID: push.StreamID,
+		AuthorizationHeader: push.AuthorizationHeader, TraceHeaders: push.TraceHeaders, registration: push.Registration}, p.client)
+	if err == nil && response == nil {
+		err = errors.New("the push was not sent")
+	}
 	if err != nil {
 		// without the URL, which may hold a secret in its query
 		var failed *url.Error
@@ -493,7 +598,7 @@ type PushDeliveryHandler struct {
 	Pusher SETPusher
 	// PushEndpointRefusal says why the transmitter does not push to the endpoint of a stream,
 	// "" if it does; every endpoint is pushed to if nil.
-	PushEndpointRefusal func(ctx context.Context, stream *EventStream) string
+	PushEndpointRefusal func(ctx context.Context, stream *EventStream) (refusal string, err error)
 	// SecretStore is where the header a receiver wants on its pushes is kept; the header is
 	// the one kept with the stream if nil. A push whose header cannot be had is tried again.
 	SecretStore SecretStore
@@ -503,6 +608,13 @@ type PushDeliveryHandler struct {
 	// Metrics is told of every push and of every SET that has nowhere to go; NoopMetrics if
 	// nil.
 	Metrics Metrics
+	// Observations lets a tracer see every push, linked to where its SET was queued;
+	// NoopObservations if nil.
+	Observations Observations
+	// ReceiverRegistrations is where the registration of the receiver of a push is found,
+	// nowhere if nil: it says whether the pushes of the receiver carry the trace context, and
+	// is what a PushAuthorizer is told of the receiver.
+	ReceiverRegistrations ReceiverRegistrationStore
 }
 
 // orphaned gives up a SET that has nowhere to go.
@@ -565,13 +677,21 @@ func (h *PushDeliveryHandler) Prepare(ctx context.Context, entry OutboxEntry) (O
 		return Settled(DeadLetter("the stream has no push endpoint")), nil
 	}
 	metrics := orNoMetrics(h.Metrics)
-	return func(ctx context.Context) (OutboxResult, error) {
+	set := ObservedSET{Issuer: entry.Issuer, Receiver: stream.Receiver, StreamID: stream.StreamID(), JTI: entry.CorrelationID, EventType: entry.Type}
+	push := func(ctx context.Context) OutboxResult {
 		if h.PushEndpointRefusal != nil {
-			if refusal := h.PushEndpointRefusal(ctx, stream); refusal != "" {
+			refusal, err := h.PushEndpointRefusal(ctx, stream)
+			if err != nil {
+				// whether the endpoint is one to push to could not be told: not pushed, and
+				// not given up for it either
+				metrics.Pushed(entry.Issuer, stream.Receiver, PushRetry, 0)
+				return Retry("whether the push endpoint is allowed could not be told: " + err.Error())
+			}
+			if refusal != "" {
 				metrics.Pushed(entry.Issuer, stream.Receiver, PushNotAllowed, 0)
 				// not tried again: the operator sees it among what was given up, and queues
 				// it anew when the endpoint is one to push to again
-				return DeadLetter("the push endpoint is not allowed: " + refusal), nil
+				return DeadLetter("the push endpoint is not allowed: " + refusal)
 			}
 		}
 		// what stands for the header, see SecretStore
@@ -582,20 +702,65 @@ func (h *PushDeliveryHandler) Prepare(ctx context.Context, entry OutboxEntry) (O
 				// where secrets are kept may be away for a moment; never pushed without the
 				// header the receiver asked for
 				metrics.Pushed(entry.Issuer, stream.Receiver, PushRetry, 0)
-				return Retry("the authorization of the push could not be had: " + err.Error()), nil //nolint:nilerr // a result: the push is tried again
+				return Retry("the authorization of the push could not be had: " + err.Error())
 			}
 			if resolved == "" {
 				metrics.Pushed(entry.Issuer, stream.Receiver, PushRetry, 0)
-				return Retry("the authorization of the push could not be had: it is gone"), nil
+				return Retry("the authorization of the push could not be had: it is gone")
 			}
 			header = resolved
 		}
 		started := time.Now()
-		push := h.Pusher.Push(ctx, PushRequest{Endpoint: endpoint, AuthorizationHeader: header, EncodedSET: entry.Payload,
-			Issuer: entry.Issuer, Receiver: stream.Receiver, StreamID: stream.StreamID()})
+		request := PushRequest{Endpoint: endpoint, AuthorizationHeader: header, EncodedSET: entry.Payload,
+			Issuer: entry.Issuer, Receiver: stream.Receiver, StreamID: stream.StreamID(), Registration: h.registrationOf(entry.Issuer, stream.Receiver)}
+		var push PushResult
+		// agreed with this receiver: its pushes carry the trace of the transmitter. Asked only
+		// where something is traced
+		propagates := false
+		if _, untraced := orNoObservations(h.Observations).(NoopObservations); !untraced {
+			registration, err := request.Registration(ctx)
+			if err != nil {
+				metrics.Pushed(entry.Issuer, stream.Receiver, PushRetry, 0)
+				return Retry("the registration of the receiver could not be read: " + err.Error())
+			}
+			propagates = registration != nil && registration.TracePropagation
+		}
+		if propagates {
+			h.Observations.Send(ctx, set, func(ctx context.Context, headers map[string]string) {
+				request.TraceHeaders = headers
+				push = h.Pusher.Push(ctx, request)
+			})
+		} else {
+			push = h.Pusher.Push(ctx, request)
+		}
 		metrics.Pushed(entry.Issuer, stream.Receiver, pushMetricOf(push), time.Since(started))
-		return OutboxResultOf(push), nil
+		return OutboxResultOf(push)
+	}
+	carried := carriedOf(entry.Metadata)
+	return func(ctx context.Context) (result OutboxResult, err error) {
+		orNoObservations(h.Observations).Push(ctx, set, carried, func(ctx context.Context) string {
+			result = push(ctx)
+			return outcomeWord(result)
+		})
+		return result, nil
 	}, nil
+}
+
+// registrationOf finds the registration of a receiver when it is asked for, once.
+func (h *PushDeliveryHandler) registrationOf(issuer, receiver string) func(ctx context.Context) (*ReceiverRegistration, error) {
+	var looked bool
+	var found *ReceiverRegistration
+	return func(ctx context.Context) (*ReceiverRegistration, error) {
+		if looked || h.ReceiverRegistrations == nil {
+			return found, nil
+		}
+		registration, err := h.ReceiverRegistrations.FindByName(ctx, issuer, receiver)
+		if err != nil {
+			return nil, err
+		}
+		looked, found = true, registration
+		return found, nil
+	}
 }
 
 // how often one poll reads what waits for a stream, where it drops SETs of an earlier

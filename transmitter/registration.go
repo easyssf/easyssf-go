@@ -91,8 +91,9 @@ type ReceiverRegistration struct {
 	// why it is said here and not for all receivers of a transmitter.
 	VerificationRegardlessOfStatus bool
 	// TracePropagation says whether the pushes to this receiver carry the trace context of
-	// the transmitter. A transmitter of this library has no tracing yet: it is kept for the
-	// registrations it shares with the Java library in a database.
+	// the transmitter (traceparent), so that the receiver continues the trace of the event. It
+	// tells the receiver the trace identifiers of the transmitter, which is why the two sides
+	// agree on it; nothing is sent by a transmitter that is not traced (Options.Observations).
 	TracePropagation bool
 	// Attributes are what the application keeps with the receiver: a tenant, a contact, a
 	// plan. The transmitter does not look at it.

@@ -103,6 +103,9 @@ type Options struct {
 	Execute func(tick func())
 	// Metrics is told what the transmitter does, to count and time it; NoopMetrics by default.
 	Metrics Metrics
+	// Observations lets a tracer follow an event from its publication to its pushes;
+	// NoopObservations by default.
+	Observations Observations
 	// Authorizer says whether whoever calls may operate the transmitter: look at its streams
 	// and its outbox and change them, with the methods of Streams that name no receiver and
 	// with Outbox. Everything is allowed if nil.
@@ -227,20 +230,21 @@ func New(settings Settings, signer SETSigner, options Options) (*Transmitter, er
 		outbox, err := NewOutboxSETDelivery(options.StreamStore, OutboxSETDeliveryOptions{Store: options.OutboxStore, Pusher: options.Pusher,
 			PushSettings: &pushSettings, PollSettings: &pollSettings, SecretStore: options.SecretStore, Lock: options.Lock,
 			Listener: options.OutboxListener, Execute: options.Execute, Clock: options.Clock, Log: options.Log, StatusIndependent: whatever,
-			Metrics: options.Metrics,
+			Metrics: options.Metrics, Observations: options.Observations, ReceiverRegistrations: registrations,
 			// what the policy says of the endpoint of a stream right before a push, with the
 			// registration of the receiver as it is then
-			PushEndpointRefusal: func(ctx context.Context, stream *EventStream) string {
+			PushEndpointRefusal: func(ctx context.Context, stream *EventStream) (string, error) {
 				endpoint := stream.Configuration.DeliveryEndpointURL()
 				if endpoint == nil {
-					return ""
+					return "", nil
 				}
 				registration, err := registrations.FindByName(ctx, settings.Issuer, stream.Receiver)
 				if err != nil {
-					// nothing is pushed for a receiver nothing can be said of
-					return "the registration of the receiver could not be read"
+					// nothing is pushed for a receiver nothing can be said of, and nothing is
+					// given up for a store that is away
+					return "", fmt.Errorf("the registration of the receiver could not be read: %w", err)
 				}
-				return policy(ctx, endpoint, PushEndpointContext{Settings: settings, Receiver: stream.Receiver, Registration: registration})
+				return policy(ctx, endpoint, PushEndpointContext{Settings: settings, Receiver: stream.Receiver, Registration: registration}), nil
 			}})
 		if err != nil {
 			return nil, err
@@ -254,7 +258,7 @@ func New(settings Settings, signer SETSigner, options Options) (*Transmitter, er
 		Delivery: t.delivery, RegisteredSubjectsOnly: settings.DeliversRegisteredSubjectsOnly(), EventFilter: options.EventFilter,
 		MaxSETSize: settings.MaxSETSize, Lock: options.Lock, StatusIndependent: whatever, Metrics: options.Metrics, Clock: options.Clock,
 		Profile: profileOf, SubjectMapper: options.SubjectMapper, EventMapper: options.EventMapper, SubjectMatcher: options.SubjectMatcher,
-		ReceiverRegistrations: registrations, Log: options.Log}); err != nil {
+		ReceiverRegistrations: registrations, Observations: options.Observations, Log: options.Log}); err != nil {
 		return nil, err
 	}
 	t.streams = NewStreamService(settings, t.dispatcher, StreamServiceOptions{StreamStore: options.StreamStore, SubjectStore: options.SubjectStore,

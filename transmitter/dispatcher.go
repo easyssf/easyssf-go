@@ -113,6 +113,8 @@ type DispatcherOptions struct {
 	// receiver of ssf.ProfileSSECAEP has the shape of the drafts before SSF 1.0. SSF 1.0 for
 	// every stream if nil.
 	Profile func(ctx context.Context, stream *EventStream) (ssf.Profile, error)
+	// Observations lets a tracer see the publication of an event; NoopObservations if nil.
+	Observations Observations
 	// Metrics is told of the SETs that are queued and of the streams that get none;
 	// NoopMetrics if nil.
 	Metrics Metrics
@@ -170,6 +172,7 @@ func NewDispatcher(issuer string, signer SETSigner, options DispatcherOptions) (
 		options.NewID = newID
 	}
 	options.Metrics = orNoMetrics(options.Metrics)
+	options.Observations = orNoObservations(options.Observations)
 	return &Dispatcher{issuer: issuer, signer: signer, options: options, log: orDiscard(options.Log),
 		unsettled: map[unsettledKey]*EventStream{}, closed: make(chan struct{})}, nil
 }
@@ -202,6 +205,15 @@ func (d *Dispatcher) Publish(ctx context.Context, eventType string, subject *ssf
 		return nil, errors.New("subject must not be empty")
 	}
 	resolved := eventtypes.Resolve(eventType)
+	var jtis []string
+	err := d.options.Observations.Publish(ctx, d.issuer, resolved, func(ctx context.Context) (err error) {
+		jtis, err = d.publish(ctx, resolved, subject, payload, publication)
+		return err
+	})
+	return jtis, err
+}
+
+func (d *Dispatcher) publish(ctx context.Context, resolved string, subject *ssf.Subject, payload ssf.Claims, publication Publication) ([]string, error) {
 	txn := publication.TransactionID
 	if txn == "" {
 		txn = d.options.NewID()

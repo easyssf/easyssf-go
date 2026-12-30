@@ -165,14 +165,41 @@ func (e OutboxEntry) String() string {
 		e.ID, e.Kind, e.Issuer, e.Owner, e.Container, e.CorrelationID, e.Type, e.Status, e.Attempts)
 }
 
-// setMetadata is what the transmitter notes with a SET in the outbox, as JSON: the generation
-// of the stream the SET was queued for (SsfOutboxSetMetadata in Java, with the same members).
-func setMetadata(generation int64) string {
-	if generation <= 0 {
+// setMetadata is what the transmitter notes with a SET in the outbox, as JSON: what the
+// tracer wants kept under trace, and the generation of the stream the SET was queued for
+// under generation; "" if there is nothing to keep (SsfOutboxSetMetadata in Java, with the
+// same members).
+func setMetadata(carried map[string]string, generation int64) string {
+	metadata := map[string]any{}
+	if generation > 0 {
+		metadata["generation"] = generation
+	}
+	if len(carried) > 0 {
+		metadata["trace"] = carried
+	}
+	if len(metadata) == 0 {
 		return ""
 	}
-	encoded, _ := json.Marshal(map[string]any{"generation": generation})
+	encoded, _ := json.Marshal(metadata)
 	return string(encoded)
+}
+
+// carriedOf is what the tracer wanted kept with an entry; nil for an entry that has none, or
+// that was queued by something that notes other things with it.
+func carriedOf(metadata string) map[string]string {
+	var noted struct {
+		Trace map[string]any `json:"trace"`
+	}
+	if metadata == "" || json.Unmarshal([]byte(metadata), &noted) != nil || len(noted.Trace) == 0 {
+		return nil
+	}
+	carried := map[string]string{}
+	for name, value := range noted.Trace {
+		if text, ok := value.(string); ok {
+			carried[name] = text
+		}
+	}
+	return carried
 }
 
 // generationOf is the generation of the stream an entry was queued for, 0 if it notes none.
