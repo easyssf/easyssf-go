@@ -39,7 +39,8 @@
 //   - StreamStore, StreamSubjectStore, OutboxStore, SecretStore, Lock: where a transmitter
 //     keeps what it knows, in memory and for one process by default.
 //
-// What it leaves out for now: stores on a database, receivers that authenticate with OAuth 2.0
-// access tokens or DPoP, registrations that say what a receiver may have, the profile of the
+// Package transmitter/sqlstore has the stores for a database, in the tables of the Java
+// library. What is left out for now: receivers that authenticate with OAuth 2.0 access tokens
+// or DPoP, registrations that say what a receiver may have, the profile of the
 // drafts before SSF 1.0, metrics, and poll requests that are held (long polling).
 package transmitter
