@@ -1,8 +1,9 @@
 # Examples
 
 An application that is an SSF transmitter and nothing else; an application with a transmitter
-for each of its tenants; and an application that is a receiver and a transmitter, which passes
-on what it hears to the services behind it. They are the Go port of the
+for each of its tenants; an application that is a receiver and a transmitter, which passes
+on what it hears to the services behind it; and a transmitter for the events of a profile that
+is still a draft, OpenID WISE. They are the Go port of the
 [Spring Boot examples](https://github.com/easyssf/easyssf/tree/main/easyssf-transmitter-spring-boot-examples)
 of the Java transmitter. No Docker, no Keycloak: Go programs on one machine. Not published:
 they live in the main module for `go run`, nothing imports them.
@@ -12,6 +13,7 @@ they live in the main module for `go run`, nothing imports them.
 | [`example-transmitter/`](example-transmitter) | 9003 | The place to start: `transmitter.NewFromConfig` with a configuration, one receiver and a database. Stands on its own, see [Just a transmitter](#just-a-transmitter). |
 | [`example-multi-tenant-transmitter/`](example-multi-tenant-transmitter) | 9002 | One application, a transmitter for each tenant, added and removed while it runs. Stands on its own, see [Several tenants](#several-tenants). |
 | [`example-relay/`](example-relay) | 9004 | A receiver and a transmitter in one: it hears from `example-transmitter` and tells the services behind it. See [Receiver and transmitter in one](#receiver-and-transmitter-in-one). |
+| [`example-wise-transmitter/`](example-wise-transmitter) | 9005 | A trust domain authority that publishes the events of the OpenID WISE profile, a draft easyssf has no constants for. Stands on its own, see [Events of a draft profile](#events-of-a-draft-profile). |
 
 Not ported: `example-authorization-server` and `example-oauth2-client` of the Java examples.
 They show a Spring Authorization Server that is a transmitter for its own clients, and Go has
@@ -205,6 +207,98 @@ What to know before copying it:
 - **Trust moves.** A service believes the application, not the first transmitter: the
   application can say anything about anybody. That is the point of putting it there, and the
   reason to give each service a token of its own.
+
+## Events of a draft profile
+
+The Workload Identity Shared Events profile (OpenID WISE) is a draft, so easyssf has no
+constants for its event types: their names and their namespace may still change.
+`example-wise-transmitter` shows that an application needs none.
+
+- [`config.json`](example-wise-transmitter/config.json) names the family and the 26 event types
+  of the draft at `easyssf.event-families`, which `ssf.Settings` binds and applies before the
+  transmitter is made. Every event type has an alias from that, `WiseWorkloadDisabled`, and
+  `events-supported: [wise]` is all of them.
+- [`wise.go`](example-wise-transmitter/wise.go) says of each event type whether it is about a
+  workload or about a trust domain, and which members its payload has to have.
+- [`main.go`](example-wise-transmitter/main.go) publishes them, built member by member with
+  `ssf.NewGenericEventBuilder`.
+
+How the transmitter is set up for what the profile asks of one:
+
+| The profile | In the example |
+|---|---|
+| The subject is a top-level `sub_id` in the `uri` format: a workload by its Workload Identifier, `wimse://trust.example.com/workload/payment-service` (`spiffe://...` for SPIFFE) | `ssf.URI(...)` |
+| An event about a trust domain as a whole has its origin as the subject, `wimse://trust.example.com` | the same, without a path; for the events about a federation it is the trust domain of the partner |
+| Events of one occurrence share a `txn` | `tx.PublishWith(..., transmitter.Publication{TransactionID: txn})`: a workload that is disabled and its credential that is revoked with it |
+| Every event has an `event_timestamp`, in seconds | `ssf.NewGenericEventBuilder(...).EventTimestamp(time.Now())`, after the members of a request, which cannot replace it |
+| A transmitter verifies that a receiver may have the events of a subject | `default-subjects: none`: a stream gets the events of the subjects its receiver added, and nothing before |
+| | `match-subjects-by-origin: true`: a receiver that added the trust domain follows every workload under it |
+
+```sh
+go run ./transmitter-examples/example-wise-transmitter
+```
+
+A relying party creates a stream, follows the trust domain, and fetches what happens:
+
+```sh
+T=http://localhost:9005
+AUTH='Authorization: Bearer demo-token'
+
+# without events_requested the stream asks for every event type of the profile
+STREAM=$(curl -s -X POST $T/streams -H "$AUTH" -H 'Content-Type: application/json' \
+  -d '{"delivery":{"method":"urn:ietf:rfc:8936"}}')
+ID=$(echo "$STREAM" | jq -r .stream_id); POLL=$(echo "$STREAM" | jq -r .delivery.endpoint_url)
+
+# nothing yet: the relying party follows no subject
+curl -s -X POST "$T/workloads/payment-service/disable?reason=compromise" | jq .sets
+
+# it follows the trust domain, and with it every workload of the trust domain
+curl -s -X POST $T/subjects/add -H "$AUTH" -H 'Content-Type: application/json' \
+  -d "{\"stream_id\":\"$ID\",\"subject\":{\"format\":\"uri\",\"uri\":\"wimse://trust.example.com\"}}"
+
+# a workload is disabled and its credential revoked with it: two SETs with one txn
+curl -s -X POST "$T/workloads/payment-service/disable?reason=compromise" | jq
+
+# any other event of the profile, by its name; one about the trust domain needs no workload
+curl -s -X POST "$T/events/workload-degraded?workload=payment-service" -H 'Content-Type: application/json' \
+  -d '{"trust_level":"restricted","previous_trust_level":"full","reason":"anomaly_detected"}' | jq
+curl -s -X POST $T/events/trust-anchor-rotated -H 'Content-Type: application/json' \
+  -d '{"anchor_type":"jwks","trust_domain":"trust.example.com","new_key_id":"kid:signing-2025-q1"}' | jq
+
+# the relying party fetches the SETs and looks into them
+curl -s -X POST "$POLL" -H "$AUTH" -H 'Content-Type: application/json' -d '{}' \
+  | jq -r '.sets[]' | cut -d. -f2 \
+  | jq -R 'gsub("-";"+") | gsub("_";"/") | (. + "==="[0:((4 - (length % 4)) % 4)]) | @base64d | fromjson | {txn, sub_id, events}'
+```
+
+[`example-wise-transmitter.http`](example-wise-transmitter/example-wise-transmitter.http) has a
+request for each of the 26 event types, with the payloads of the examples in the profile, for
+the HTTP client of IntelliJ IDEA; it is the file of the Java example.
+
+A receiver names the family the same way and holds the SETs to an age, as the profile has a
+receiver refuse events that are unreasonably old:
+
+```yaml
+easyssf:
+  event-families:
+    wise:
+      namespace: https://schemas.openid.net/secevent/wise/event-type/
+      event-types: [workload-disabled, credential-revoked]
+  receiver:
+    stream:
+      events-requested: [wise]
+    set-validation:
+      event-max-age:
+        wise: 5m
+```
+
+Its handlers get the events as `*ssf.GenericEvent`, by their type and with their payload as a
+map.
+
+What the example leaves out: it has one receiver with a token and delivers any subject that
+receiver adds, and it keeps everything in memory. An authority decides which relying party may
+follow which workload, with a receiver registration for each and a `StreamEventFilter`, see
+[the transmitter](../README.md#a-transmitter).
 
 ## Without TLS
 

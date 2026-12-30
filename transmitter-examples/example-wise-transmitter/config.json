@@ -1,0 +1,57 @@
+{
+  "example": {
+    "trust-domain": "${TRUST_DOMAIN:trust.example.com}"
+  },
+  "easyssf": {
+    "event-families": {
+      "wise": {
+        "namespace": "https://schemas.openid.net/secevent/wise/event-type/",
+        "event-types": [
+          "credential-issued",
+          "credential-rotated",
+          "credential-revoked",
+          "credential-compromised",
+          "credential-renewal-failure",
+
+          "workload-disabled",
+          "workload-enabled",
+          "workload-degraded",
+          "workload-restored",
+          "workload-purged",
+
+          "trust-anchor-added",
+          "trust-anchor-rotated",
+          "trust-anchor-revoked",
+          "trust-domain-federation-established",
+          "trust-domain-federation-updated",
+          "trust-domain-federation-revoked",
+
+          "issuance-policy-changed",
+          "posture-evaluation-policy-changed",
+          "validation-policy-changed",
+          "posture-evaluation-failed",
+          "posture-evaluation-succeeded",
+
+          "workload-baseline-changed",
+          "workload-compromised",
+          "anomalous-behavior-detected",
+
+          "workload-provenance-changed",
+          "workload-vulnerability-status-changed"
+        ]
+      }
+    },
+    "transmitter": {
+      "issuer": "${BASE_URL:http://localhost:9005}",
+      "events-supported": ["wise"],
+      "default-subjects": "none",
+      "match-subjects-by-origin": true,
+      "insecure-push-endpoint-urls": ["${INSECURE_PUSH_URLS:http://*}"],
+      "receivers": {
+        "demo": {
+          "access-token": "${RECEIVER_TOKEN:demo-token}"
+        }
+      }
+    }
+  }
+}

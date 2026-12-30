@@ -1,0 +1,533 @@
+# Requests for the WISE transmitter example (IntelliJ IDEA / JetBrains HTTP Client).
+#
+# Prerequisites: the example is running,
+#   go run ./transmitter-examples/example-wise-transmitter
+# It is the transmitter of the trust domain trust.example.com and publishes the events of the OpenID
+# WISE profile (a draft). Sections 1 and 6 are what a relying party does: it creates a stream, follows
+# the trust domain, and fetches and acknowledges the SETs. Sections 2 to 5 are the trust domain
+# authority: something happens to a workload or to the trust domain, and the response names the
+# SETs that were made, none for a stream that does not follow the subject or did not ask for the
+# event. The payloads are the ones of the examples in the profile.
+# Run section 1 first, then any of the others, then section 6.
+
+@transmitter = http://localhost:9005
+@token = demo-token
+@wise = https://schemas.openid.net/secevent/wise/event-type
+
+# ==============================================================================
+# 1 The relying party: a stream that follows the trust domain
+# ==============================================================================
+
+### 1.1 The metadata of the transmitter: a stream gets the events of the subjects its receiver adds
+GET {{transmitter}}/.well-known/ssf-configuration
+
+> {%
+    client.test("streams get what their receiver follows", () => client.assert(response.body.default_subjects === "NONE"));
+%}
+
+### 1.2 The stream of an earlier run, if there is one: a receiver has one stream
+GET {{transmitter}}/streams
+Authorization: Bearer {{token}}
+
+> {%
+    client.global.set("earlier", response.body.length > 0 ? response.body[0].stream_id : "none");
+%}
+
+### 1.3 Remove it; answered with 404 if there was none
+DELETE {{transmitter}}/streams?stream_id={{earlier}}
+Authorization: Bearer {{token}}
+
+### 1.4 Create a stream that is polled; without events_requested it asks for every event type
+POST {{transmitter}}/streams
+Authorization: Bearer {{token}}
+Content-Type: application/json
+
+{
+  "delivery": {"method": "urn:ietf:rfc:8936"}
+}
+
+> {%
+    client.test("the stream was created", () => client.assert(response.status === 201));
+    client.test("it delivers the 26 event types of the profile", () => client.assert(response.body.events_delivered.length === 26));
+    client.global.set("stream", response.body.stream_id);
+    client.global.set("poll", response.body.delivery.endpoint_url);
+%}
+
+### 1.5 Follow the trust domain, by its origin: every workload under it is followed with it
+POST {{transmitter}}/subjects/add
+Authorization: Bearer {{token}}
+Content-Type: application/json
+
+{
+  "stream_id": "{{stream}}",
+  "subject": {"format": "uri", "uri": "wimse://trust.example.com"}
+}
+
+### 1.6 Follow the trust domains of the partners as well, for the events about a federation with them
+POST {{transmitter}}/subjects/add
+Authorization: Bearer {{token}}
+Content-Type: application/json
+
+{
+  "stream_id": "{{stream}}",
+  "subject": {"format": "uri", "uri": "wimse://newpartner.example.org"}
+}
+
+### 1.7 The partner of a federation that ends
+POST {{transmitter}}/subjects/add
+Authorization: Bearer {{token}}
+Content-Type: application/json
+
+{
+  "stream_id": "{{stream}}",
+  "subject": {"format": "uri", "uri": "wimse://partner.example.org"}
+}
+
+# ==============================================================================
+# 2 One occurrence, two events: a workload is disabled and its credential revoked
+# ==============================================================================
+
+### 2.1 Both SETs have the same txn, by which the relying party sees that they belong together
+POST {{transmitter}}/workloads/payment-service/disable?reason=compromise
+
+> {%
+    client.test("two SETs with one cause", () => client.assert(response.body.sets.length === 2 && !!response.body.txn));
+%}
+
+# ==============================================================================
+# 3 Workload credential lifecycle
+# ==============================================================================
+
+### 3.1 credential-issued
+POST {{transmitter}}/events/credential-issued?workload=payment-service
+Content-Type: application/json
+
+{
+  "credential_type": "wic",
+  "credential_id": "serial:ABC123DEF456",
+  "expiry": 1700086400
+}
+
+> {%
+    client.test("a SET about wimse://trust.example.com/workload/payment-service", () => client.assert(response.status === 200 && response.body.sets.length === 1 && response.body.subject.uri === "wimse://trust.example.com/workload/payment-service"));
+%}
+
+### 3.2 credential-rotated
+POST {{transmitter}}/events/credential-rotated?workload=payment-service
+Content-Type: application/json
+
+{
+  "credential_type": "wit",
+  "previous_credential_id": "jti:wit-2024-q4-001",
+  "new_credential_id": "jti:wit-2024-q4-002",
+  "grace_period_end": 1700003600
+}
+
+> {%
+    client.test("a SET about wimse://trust.example.com/workload/payment-service", () => client.assert(response.status === 200 && response.body.sets.length === 1 && response.body.subject.uri === "wimse://trust.example.com/workload/payment-service"));
+%}
+
+### 3.3 credential-revoked
+POST {{transmitter}}/events/credential-revoked?workload=payment-service
+Content-Type: application/json
+
+{
+  "credential_type": "wic",
+  "credential_id": "serial:ABC123DEF456",
+  "reason": "compromise"
+}
+
+> {%
+    client.test("a SET about wimse://trust.example.com/workload/payment-service", () => client.assert(response.status === 200 && response.body.sets.length === 1 && response.body.subject.uri === "wimse://trust.example.com/workload/payment-service"));
+%}
+
+### 3.4 credential-compromised
+POST {{transmitter}}/events/credential-compromised?workload=payment-service
+Content-Type: application/json
+
+{
+  "credential_type": "wit",
+  "credential_id": "jti:wit-signing-key-2024-q4",
+  "reason_admin": {
+    "en": "Private key material detected in public repository"
+  }
+}
+
+> {%
+    client.test("a SET about wimse://trust.example.com/workload/payment-service", () => client.assert(response.status === 200 && response.body.sets.length === 1 && response.body.subject.uri === "wimse://trust.example.com/workload/payment-service"));
+%}
+
+### 3.5 credential-renewal-failure
+POST {{transmitter}}/events/credential-renewal-failure?workload=payment-service
+Content-Type: application/json
+
+{
+  "credential_type": "wit",
+  "current_expiry": 1700003600,
+  "failure_reason": "posture_evaluation_failed"
+}
+
+> {%
+    client.test("a SET about wimse://trust.example.com/workload/payment-service", () => client.assert(response.status === 200 && response.body.sets.length === 1 && response.body.subject.uri === "wimse://trust.example.com/workload/payment-service"));
+%}
+
+# ==============================================================================
+# 4 Workload lifecycle
+# ==============================================================================
+
+### 4.1 workload-disabled
+POST {{transmitter}}/events/workload-disabled?workload=payment-service
+Content-Type: application/json
+
+{
+  "reason": "compromise"
+}
+
+> {%
+    client.test("a SET about wimse://trust.example.com/workload/payment-service", () => client.assert(response.status === 200 && response.body.sets.length === 1 && response.body.subject.uri === "wimse://trust.example.com/workload/payment-service"));
+%}
+
+### 4.2 workload-enabled
+POST {{transmitter}}/events/workload-enabled?workload=payment-service
+Content-Type: application/json
+
+{}
+
+> {%
+    client.test("a SET about wimse://trust.example.com/workload/payment-service", () => client.assert(response.status === 200 && response.body.sets.length === 1 && response.body.subject.uri === "wimse://trust.example.com/workload/payment-service"));
+%}
+
+### 4.3 workload-degraded
+POST {{transmitter}}/events/workload-degraded?workload=payment-service
+Content-Type: application/json
+
+{
+  "trust_level": "restricted",
+  "previous_trust_level": "full",
+  "reason": "anomaly_detected"
+}
+
+> {%
+    client.test("a SET about wimse://trust.example.com/workload/payment-service", () => client.assert(response.status === 200 && response.body.sets.length === 1 && response.body.subject.uri === "wimse://trust.example.com/workload/payment-service"));
+%}
+
+### 4.4 workload-restored
+POST {{transmitter}}/events/workload-restored?workload=payment-service
+Content-Type: application/json
+
+{
+  "previous_trust_level": "restricted",
+  "reason": "remediated"
+}
+
+> {%
+    client.test("a SET about wimse://trust.example.com/workload/payment-service", () => client.assert(response.status === 200 && response.body.sets.length === 1 && response.body.subject.uri === "wimse://trust.example.com/workload/payment-service"));
+%}
+
+### 4.5 workload-purged
+POST {{transmitter}}/events/workload-purged?workload=payment-service
+Content-Type: application/json
+
+{}
+
+> {%
+    client.test("a SET about wimse://trust.example.com/workload/payment-service", () => client.assert(response.status === 200 && response.body.sets.length === 1 && response.body.subject.uri === "wimse://trust.example.com/workload/payment-service"));
+%}
+
+# ==============================================================================
+# 5 Trust anchors and federation: about a trust domain as a whole
+# ==============================================================================
+
+### 5.1 trust-anchor-added
+POST {{transmitter}}/events/trust-anchor-added
+Content-Type: application/json
+
+{
+  "anchor_type": "jwks",
+  "trust_domain": "trust.example.com",
+  "jwks_uri": "https://authority.example.com/.well-known/jwks.json",
+  "key_id": "kid:ecdsa-2026",
+  "key_details": {
+    "kty": "EC",
+    "alg": "ES256",
+    "use": "sig",
+    "crv": "P-256"
+  },
+  "effective_at": 1700000000,
+  "reason": "additional_key"
+}
+
+> {%
+    client.test("a SET about wimse://trust.example.com", () => client.assert(response.status === 200 && response.body.sets.length === 1 && response.body.subject.uri === "wimse://trust.example.com"));
+%}
+
+### 5.2 trust-anchor-rotated
+POST {{transmitter}}/events/trust-anchor-rotated
+Content-Type: application/json
+
+{
+  "anchor_type": "jwks",
+  "trust_domain": "trust.example.com",
+  "previous_key_id": "kid:signing-2024-q4",
+  "new_key_id": "kid:signing-2025-q1",
+  "jwks_uri": "https://authority.example.com/.well-known/jwks.json",
+  "effective_at": 1700000000,
+  "old_material_expiry": 1700604800,
+  "reason": "scheduled_rotation"
+}
+
+> {%
+    client.test("a SET about wimse://trust.example.com", () => client.assert(response.status === 200 && response.body.sets.length === 1 && response.body.subject.uri === "wimse://trust.example.com"));
+%}
+
+### 5.3 trust-anchor-revoked
+POST {{transmitter}}/events/trust-anchor-revoked
+Content-Type: application/json
+
+{
+  "anchor_type": "x509_ca",
+  "trust_domain": "trust.example.com",
+  "key_id": "serial:CA-ROOT-2023-001",
+  "reason": "compromise"
+}
+
+> {%
+    client.test("a SET about wimse://trust.example.com", () => client.assert(response.status === 200 && response.body.sets.length === 1 && response.body.subject.uri === "wimse://trust.example.com"));
+%}
+
+### 5.4 trust-domain-federation-established
+POST {{transmitter}}/events/trust-domain-federation-established
+Content-Type: application/json
+
+{
+  "trust_domain": "newpartner.example.org",
+  "anchor_type": "jwks",
+  "jwks_uri": "https://authority.newpartner.example.org/.well-known/jwks.json",
+  "effective_at": 1700000000,
+  "reason": "onboarding"
+}
+
+> {%
+    client.test("a SET about wimse://newpartner.example.org", () => client.assert(response.status === 200 && response.body.sets.length === 1 && response.body.subject.uri === "wimse://newpartner.example.org"));
+%}
+
+### 5.5 trust-domain-federation-updated
+POST {{transmitter}}/events/trust-domain-federation-updated
+Content-Type: application/json
+
+{
+  "trust_domain": "newpartner.example.org",
+  "reason": "anchor_update",
+  "effective_at": 1700000000
+}
+
+> {%
+    client.test("a SET about wimse://newpartner.example.org", () => client.assert(response.status === 200 && response.body.sets.length === 1 && response.body.subject.uri === "wimse://newpartner.example.org"));
+%}
+
+### 5.6 trust-domain-federation-revoked
+POST {{transmitter}}/events/trust-domain-federation-revoked
+Content-Type: application/json
+
+{
+  "trust_domain": "partner.example.org",
+  "reason": "administrative",
+  "effective_at": 1700604800
+}
+
+> {%
+    client.test("a SET about wimse://partner.example.org", () => client.assert(response.status === 200 && response.body.sets.length === 1 && response.body.subject.uri === "wimse://partner.example.org"));
+%}
+
+# ==============================================================================
+# 6 Policy and posture evaluation
+# ==============================================================================
+
+### 6.1 issuance-policy-changed
+POST {{transmitter}}/events/issuance-policy-changed
+Content-Type: application/json
+
+{
+  "policy_id": "policy:issuance-v3",
+  "effective_at": 1700000000
+}
+
+> {%
+    client.test("a SET about wimse://trust.example.com", () => client.assert(response.status === 200 && response.body.sets.length === 1 && response.body.subject.uri === "wimse://trust.example.com"));
+%}
+
+### 6.2 posture-evaluation-policy-changed
+POST {{transmitter}}/events/posture-evaluation-policy-changed
+Content-Type: application/json
+
+{
+  "policy_id": "policy:posture-eval-v2",
+  "effective_at": 1700000000
+}
+
+> {%
+    client.test("a SET about wimse://trust.example.com", () => client.assert(response.status === 200 && response.body.sets.length === 1 && response.body.subject.uri === "wimse://trust.example.com"));
+%}
+
+### 6.3 validation-policy-changed
+POST {{transmitter}}/events/validation-policy-changed
+Content-Type: application/json
+
+{
+  "policy_id": "policy:validation-v5",
+  "effective_at": 1700000000
+}
+
+> {%
+    client.test("a SET about wimse://trust.example.com", () => client.assert(response.status === 200 && response.body.sets.length === 1 && response.body.subject.uri === "wimse://trust.example.com"));
+%}
+
+### 6.4 posture-evaluation-failed
+POST {{transmitter}}/events/posture-evaluation-failed?workload=payment-service
+Content-Type: application/json
+
+{
+  "evaluation_type": "platform",
+  "reason": "platform_integrity_failed"
+}
+
+> {%
+    client.test("a SET about wimse://trust.example.com/workload/payment-service", () => client.assert(response.status === 200 && response.body.sets.length === 1 && response.body.subject.uri === "wimse://trust.example.com/workload/payment-service"));
+%}
+
+### 6.5 posture-evaluation-succeeded
+POST {{transmitter}}/events/posture-evaluation-succeeded?workload=payment-service
+Content-Type: application/json
+
+{
+  "evaluation_type": "workload"
+}
+
+> {%
+    client.test("a SET about wimse://trust.example.com/workload/payment-service", () => client.assert(response.status === 200 && response.body.sets.length === 1 && response.body.subject.uri === "wimse://trust.example.com/workload/payment-service"));
+%}
+
+# ==============================================================================
+# 7 Runtime posture
+# ==============================================================================
+
+### 7.1 workload-baseline-changed
+POST {{transmitter}}/events/workload-baseline-changed?workload=payment-service
+Content-Type: application/json
+
+{
+  "reason": "migration",
+  "previous_context": {
+    "region": "us-east-1",
+    "platform": "kubernetes"
+  },
+  "current_context": {
+    "region": "eu-west-1",
+    "platform": "kubernetes"
+  },
+  "posture_evaluation_status": "succeeded"
+}
+
+> {%
+    client.test("a SET about wimse://trust.example.com/workload/payment-service", () => client.assert(response.status === 200 && response.body.sets.length === 1 && response.body.subject.uri === "wimse://trust.example.com/workload/payment-service"));
+%}
+
+### 7.2 workload-compromised
+POST {{transmitter}}/events/workload-compromised?workload=payment-service
+Content-Type: application/json
+
+{
+  "detection_method": "runtime-anomaly-detection"
+}
+
+> {%
+    client.test("a SET about wimse://trust.example.com/workload/payment-service", () => client.assert(response.status === 200 && response.body.sets.length === 1 && response.body.subject.uri === "wimse://trust.example.com/workload/payment-service"));
+%}
+
+### 7.3 anomalous-behavior-detected
+POST {{transmitter}}/events/anomalous-behavior-detected?workload=payment-service
+Content-Type: application/json
+
+{
+  "anomaly_type": "unexpected-egress",
+  "severity": "medium"
+}
+
+> {%
+    client.test("a SET about wimse://trust.example.com/workload/payment-service", () => client.assert(response.status === 200 && response.body.sets.length === 1 && response.body.subject.uri === "wimse://trust.example.com/workload/payment-service"));
+%}
+
+# ==============================================================================
+# 8 Supply chain
+# ==============================================================================
+
+### 8.1 workload-provenance-changed
+POST {{transmitter}}/events/workload-provenance-changed?workload=payment-service
+Content-Type: application/json
+
+{
+  "change_type": "revoked",
+  "provenance_uri": "https://provenance.example.com/payment-service/attestation",
+  "reason_admin": {
+    "en": "Build provenance attestation revoked by source repository owner"
+  }
+}
+
+> {%
+    client.test("a SET about wimse://trust.example.com/workload/payment-service", () => client.assert(response.status === 200 && response.body.sets.length === 1 && response.body.subject.uri === "wimse://trust.example.com/workload/payment-service"));
+%}
+
+### 8.2 workload-vulnerability-status-changed
+POST {{transmitter}}/events/workload-vulnerability-status-changed?workload=payment-service
+Content-Type: application/json
+
+{
+  "vulnerability_id": "CVE-2026-12345",
+  "status": "affected",
+  "severity": "critical",
+  "advisory_uri": "https://advisories.example.com/CVE-2026-12345"
+}
+
+> {%
+    client.test("a SET about wimse://trust.example.com/workload/payment-service", () => client.assert(response.status === 200 && response.body.sets.length === 1 && response.body.subject.uri === "wimse://trust.example.com/workload/payment-service"));
+%}
+
+# ==============================================================================
+# 9 The relying party fetches the SETs and acknowledges them
+# ==============================================================================
+
+### 9.1 Fetch what waits for the stream: sets has the SETs by their jti, each a signed JWT
+POST {{poll}}
+Authorization: Bearer {{token}}
+Content-Type: application/json
+
+{}
+
+> {%
+    const jtis = Object.keys(response.body.sets);
+    client.test("SETs are waiting", () => client.assert(jtis.length > 0));
+    // the claims of the first one
+    const claims = JSON.parse(decodeURIComponent(escape(atob(response.body.sets[jtis[0]].split(".")[1].replace(/-/g, "+").replace(/_/g, "/")))));
+    client.log(JSON.stringify(claims, null, 2));
+    client.test("the subject is a workload or a trust domain, as a URI", () => client.assert(claims.sub_id.format === "uri"));
+    client.global.set("jtis", JSON.stringify(jtis));
+%}
+
+### 9.2 Acknowledge them: they are not handed out again
+POST {{poll}}
+Authorization: Bearer {{token}}
+Content-Type: application/json
+
+{
+  "ack": {{jtis}}
+}
+
+### 9.3 What a request without a required member gets: credential-issued needs credential_type
+POST {{transmitter}}/events/credential-issued?workload=payment-service
+Content-Type: application/json
+
+{}
+
+> {%
+    client.test("refused", () => client.assert(response.status === 400));
+%}
