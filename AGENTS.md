@@ -31,8 +31,8 @@ One Go module, `github.com/easyssf/easyssf-go`. Packages, in dependency order:
 
 | Package | Holds | Port of | Depends on |
 |---|---|---|---|
-| `ssf` | The vocabulary: SETs (`EventToken`, the builder `NewSET`), subjects (`Subject`, `SubjectIdentifier`, the builders `IssSub`, `Email`, `Complex`, ...), `DeliveryMethod`, `StreamRequest`, `StreamDelivery`, `StreamConfiguration`, `StreamStatus`, `TransmitterMetadata`, the events of all families (`Event`, `StreamEvent`, `GenericEvent`), the names of the protocol (`protocol.go`, `Profile`, `Version`), over `map[string]any`; the vocabulary of both sides, a transmitter reads strictly with the `Parse...` functions | `easyssf-core` | stdlib |
-| `ssf/eventtypes` | The event type URIs of SSF, CAEP, RISC and SCIM Events, their families (`Family`, with `WISE` for the draft profile of workload events, which has no constants yet), the alias registry and `ResolveName` for the names of a configuration | `easyssf-core::event_types` | stdlib |
+| `ssf` | `Settings` (what receiver and transmitter of an application share: event families and aliases), and the vocabulary: SETs (`EventToken`, the builder `NewSET`), subjects (`Subject`, `SubjectIdentifier`, the builders `IssSub`, `Email`, `Complex`, ...), `DeliveryMethod`, `StreamRequest`, `StreamDelivery`, `StreamConfiguration`, `StreamStatus`, `TransmitterMetadata`, the events of all families (`Event`, `StreamEvent`, `GenericEvent`), the names of the protocol (`protocol.go`, `Profile`, `Version`), over `map[string]any`; the vocabulary of both sides, a transmitter reads strictly with the `Parse...` functions | `easyssf-core` | stdlib |
+| `ssf/eventtypes` | The event type URIs of SSF, CAEP, RISC and SCIM Events, their families (`Family`: four constants and the ones of `RegisterFamily`, for an application or a draft profile such as WISE), the alias registry and `ResolveName` for the names of a configuration | `easyssf-core::event_types` | stdlib |
 | `ssf/caep`, `ssf/risc`, `ssf/scim` | The typed events per family: kinds / operations, common and event-specific claims, the `scim` subject; the builders `caep.NewEvent`, `risc.NewEvent`, `scim.NewEvent` (`caep.NewPayload` for the payload alone) | `easyssf-core::{caep,risc,scim}` | `ssf` |
 | `ssf/signing` | `Signer`: signs the claims of `ssf.NewSET` as a SET with an RSA, ECDSA or Ed25519 key, for tests and small senders; keeps go-jose out of `ssf` | none, Go only | `ssf`, `go-jose/v4` |
 | `receiver` | The receiver: verification, what a receiver demands of a SET (`SETPolicy`, `SETMaxAgePolicy`), de-duplication, push, poll, stream management, typed handlers, revocation, session termination, metrics, `Config`, `Transmitter` and `Receiver` | `easyssf-receiver` incl. `config` and `receiver` | `ssf`, `go-jose/v4` |
@@ -229,7 +229,7 @@ The Java test classes and their Go files, so that the four suites can be compare
 | `AbstractJdbcSsfStoresTests`, `AbstractJdbcSharedReceiversTests` | `receiver/sqlstore/stores_test.go`, `receiver/sqlstore/shared_receivers_test.go` |
 | `SsfJdbcScriptsTests`, `SsfJdbcKeysTests`, `JdbcSsfSchemaProbeTests`, the schema, version and identifier tests of `AbstractJdbcSsfStoresTests` | `receiver/sqlstore/schema_test.go`, `receiver/sqlstore/keys_internal_test.go` |
 | `SsfStreamRequestTests`, `SsfStreamStatusTests`, `SsfEventTests`, `SsfEventTokenTests`, `SsfTransmitterMetadataTests`, `SsfUnicodeTests` | `ssf/stream_test.go`, `ssf/event_test.go`, `ssf/metadata_test.go`, `ssf/unicode_test.go`, `internal/wtf8/wtf8_test.go` |
-| `SsfEventTypesTests` (families), the builder tests of the families | `ssf/eventtypes/family_test.go`, `ssf/{caep,risc,scim}/builder_test.go` |
+| `SsfEventTypesTests` (families), `SsfSettingsTests`, the builder tests of the families | `ssf/eventtypes/family_test.go`, `ssf/settings_test.go`, `ssf/{caep,risc,scim}/builder_test.go` |
 | `SsfTransmitterEndpointsTests`, `SsfTransmitterReceiverTests` | `transmitter/endpoints_test.go`, `transmitter/receiver_test.go` |
 | `SsfStreamRulesTests`, `SsfStreamAdministrationTests`, `SsfSubjectExclusionTests`, `SsfStreamSubjectStoreTests`, `SsfStreamEventFilterTests`, `SsfPushEndpointPolicyTests`, `SsfLocalTransmitterTests`, `SsfSecretStoreTests`, `SsfEventStreamTests` | `transmitter/stream_test.go` |
 | `SsfPushDeliveryTests`, `JdkSsfSetPusherTests`, `SsfIdempotentPublishTests`, `SsfTransactionIdTests`, `SsfMaxSetSizeTests`, `SsfOutboxDrainerTests`, `SsfOutboxBackoffTests` | `transmitter/delivery_test.go` |
@@ -336,6 +336,17 @@ starter, as `receiver.Config` is for the receiver), the SSE profile of the draft
 PostgreSQL and the examples. A SET is queued in a transaction of the caller with an
 `OutboxStore` over that `*sql.Tx`; the dispatcher does not wait for the commit before it wakes
 the drainer (`afterCommit` in Java), the next tick finds the entry.
+
+`eventtypes.Family` is an `int` where Java has a class: the four constants are 1 to 4, a
+registered family is the next number, and the zero value is still no family, so that it stays
+comparable and a key of a map. Families and aliases are under the one lock of the registry, as
+in Java, so that a name cannot become both. Their names are compared with `strings.EqualFold`,
+the names of aliases in `ResolveName` as well, where Java has `equalsIgnoreCase`: the two
+differ for a few letters (the dotted capital I is i for Java only, the Kelvin sign k for both),
+what counts is that a family and an alias are compared in the same way. `ssf.Settings` is a
+struct with the keys of a configuration where Java has `SsfSettings` and the `SsfProperties` of
+the starters; it applies its entries by name, as a Go map has no order. A setting both sides
+share goes there, with a value of `ssf.Setting` when it can be refused.
 
 Not included, on purpose, as in the other ports: an OpenTelemetry `Metrics`
 implementation (a separate module when it comes), session integrations for gorilla/sessions or

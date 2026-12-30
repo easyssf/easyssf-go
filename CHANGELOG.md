@@ -248,12 +248,27 @@ the SETs whose `jti` no store keeps instead of fetching them for good.
   RFC 8417 does not limit the age of a SET, and a transmitter delivers one again with the `iat`
   it had. Where the Java verifier is given a policy it lacks and two age limits are compared for
   that, the Go one is given the policies once, after the customizers.
-- `eventtypes.WISE` is the family of the event types of the Workload Identity Shared Events
-  profile, `https://schemas.openid.net/secevent/wise/event-type/`, so that they can be told from
-  others and named together (`set-validation.event-max-age.wise`). The profile is a draft: there
-  are no constants and no aliases for its event types yet, an application registers the ones it
-  uses with `eventtypes.RegisterAlias`. `eventtypes.Families` has one more, and
-  `eventtypes.FamilyNamed` finds a family by its name.
+- **Families of event types can be registered.** `eventtypes.Family` names the event types of
+  a specification, or of an application, by what their URIs begin with: `SSF`, `CAEP`, `RISC`
+  and `SCIM` are its constants, and `eventtypes.RegisterFamily(name, namespace)` adds one,
+  which is then found like the others (`FamilyOf`, `FamilyNamed`, `Families()`) and named where
+  a configuration names a family (`set-validation.event-max-age.<name>`). That is how the event
+  types of a profile that is still a draft are named together, the Workload Identity Shared
+  Events profile (OpenID WISE) for instance, whose namespace may still change and which
+  easyssf therefore has no constant for: `eventtypes.RegisterFamily("wise",
+  "https://schemas.openid.net/secevent/wise/event-type/")`, with `eventtypes.RegisterAlias` for
+  the event types an application uses. A name or a namespace that another family has is
+  refused, and a name is a family or an alias of an event type and never both, whatever its
+  case: a family called `caepsessionrevoked` would otherwise take the age limit of
+  `CaepSessionRevoked`. An event type is of the family with the longest namespace it is in.
+  `CheckFamily` is the check without the registration, `Family.IsBuiltIn` tells a constant from
+  a registered family, and `FamilyNames` are the names for a message.
+- `ssf.Settings` is what an application settles once for all of easyssf in it, for its receiver
+  and its transmitter alike: so far `EventFamilies` and `EventAliases`, bound from
+  `easyssf.event-families` and `easyssf.event-aliases`. `Apply` registers the families, then
+  the aliases, and a `*ssf.SettingsError` names the setting and the entry that was refused
+  (`Setting`, `Name`, `Value`), so that an application can say it with the key of its
+  configuration. `SsfSettings` of the Java library.
 - `eventtypes.ResolveName` finds the event type a configuration names: a URI, an alias, or an
   alias in another case, as an environment variable or a loader that lowers keys has it, and
   says when a name is no event type. The keys of `easyssf.receiver.event-actions` and of
@@ -275,7 +290,7 @@ the SETs whose `jti` no store keeps instead of fetching them for good.
   certificate in PEM format as a location or as content (`LoadCertificate`,
   `ParseCertificatePEM`); with `algorithm: PS256` that is what Entra documents for its
   certificate credentials. Not yet tried against an Entra tenant.
-- `eventtypes.Family` (SSF, CAEP, RISC, SCIM, and WISE, see above) with `FamilyOf`, `OfFamily`
+- `eventtypes.Family` (SSF, CAEP, RISC, SCIM, and the registered ones, see above) with `FamilyOf`, `OfFamily`
   and `Deliverable`, the event types a stream can deliver, in the order of their specifications.
 - `ssf.NewTransmitterMetadataBuilder` writes the metadata of a transmitter, with a method for
   each member of SSF 1.0, section 7.1; `ssf.ParseTransmitterMetadata` and the lenient
@@ -306,6 +321,12 @@ the SETs whose `jti` no store keeps instead of fetching them for good.
 
 ### Changed
 
+- The aliases of event types are configured at `easyssf.event-aliases`, with `ssf.Settings`,
+  next to `easyssf.event-families` and no longer below `easyssf.receiver`. Aliases are kept
+  once for a process, so the ones of a receiver were the ones of a transmitter in the same
+  application already, and one setting now says so for both. `Config.EventAliases`
+  (`easyssf.receiver.event-aliases`) is deprecated, still works, and is removed in 0.11.0; an
+  alias may be at both with the same URI.
 - What the database stores of a receiver and of a transmitter share is in a package of its own,
   `sqlcore`: `Operations`, `Dialect` and the four dialects, `Error`, `Row`, the `Migrator` and
   what reads migrations from scripts, `Key` and `KeyOfText`. `receiver/sqlstore` hands these on

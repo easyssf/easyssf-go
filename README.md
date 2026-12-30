@@ -72,9 +72,9 @@ sends the status and body it returns (see [Any framework](#any-framework)).
 - Resolves **subjects** (RFC 9493): every simple format, complex subjects, aliases, the `scim`
   format, and the conventions of early SSF drafts and of Keycloak behind explicit modes.
 - Knows the **event types** of SSF, CAEP, RISC and SCIM Events (RFC 9967) by URI and by alias
-  (`CaepSessionRevoked`), and lets you register aliases for vendor specific types. The event
-  types of the Workload Identity Shared Events profile (WISE), a draft, are a family of their
-  own (`eventtypes.WISE`) without constants or aliases yet. The **typed
+  (`CaepSessionRevoked`), and lets you register aliases and families for the event types of
+  your own or of a profile that is still a draft, see
+  [Event types of an application](#event-types-of-an-application). The **typed
   handlers** `CaepHandler`, `RiscHandler` and `ScimHandler` dispatch by kind with typed access
   to the payload (`event.CredentialType()`, `event.Reason()`, `event.Data()`).
 - **Receives pushed SETs** (RFC 8935): checks the transmitter's `Authorization` header in constant
@@ -475,7 +475,7 @@ may be (`iat`); an older one is refused with `invalid_request`:
 set-validation:
   max-age: 24h                               # every SET nothing else is said of
   event-max-age:
-    caep: 1h                                 # a family: caep, risc, scim, wise or ssf
+    caep: 1h                                 # a family: caep, risc, scim, ssf or one of easyssf.event-families
     CaepSessionRevoked: 5m                   # an event type, by alias or URI
     "https://events.example/billing/": 10m   # what the URIs of some event types start with, ending in / or :
 ```
@@ -485,6 +485,44 @@ that before `max-age`; a SET with several events is held to the shortest. A name
 these fails `Config.Validate`, and an alias is found whatever its case is. A transmitter delivers
 a SET again that could not be delivered, with the `iat` it had: the limit has to be longer than
 the transmitter keeps trying, or SETs are lost that way. The age is taken without a clock skew.
+
+### Event types of an application
+
+An event type of an application gets an alias, so that it can be named wherever an event type
+is. The event types of a specification are a family, known by what their URIs begin with:
+`eventtypes.CAEP`, `RISC`, `SCIM` and `SSF`. The event types of an application, or of a
+profile that is still a draft, are named together by a family that is registered, and can then
+be named where a family is, in the age a SET may have for instance. easyssf has no constant
+for a draft, as its namespace may still change; for the Workload Identity Shared Events
+profile (OpenID WISE) that is:
+
+```go
+wise, err := eventtypes.RegisterFamily("wise", "https://schemas.openid.net/secevent/wise/event-type/")
+err = eventtypes.RegisterAlias("AcmeLogin", "https://events.acme.example/login")
+```
+
+`ssf.Settings` takes both from a configuration and registers them, the families first. It is
+what a receiver and a transmitter of one application have in common, so it is bound from
+`easyssf` and not from `easyssf.receiver`, and applied before `receiver.New`:
+
+```yaml
+easyssf:
+  event-families:
+    wise: https://schemas.openid.net/secevent/wise/event-type/
+  event-aliases:
+    AcmeLogin: https://events.acme.example/login
+```
+
+```go
+var settings ssf.Settings                    // bound from easyssf
+if err := settings.Apply(); err != nil {     // a *ssf.SettingsError names the setting and its entry
+```
+
+A name is a family or an alias of an event type, never both, whatever its case, and the name
+of a family has no `:` or `/`: where a configuration takes either, the name tells which one is
+meant. A name or a namespace another family has is refused. Families and aliases are kept once
+for the process. `easyssf.receiver.event-aliases`, where the aliases were before 0.10.0, still
+works, is deprecated and goes with 0.11.0.
 
 What else an application demands, by event type, family or transmitter, is a `receiver.SETPolicy`.
 It is asked about every SET that is verified and refuses one with `receiver.Rejected` and an error
