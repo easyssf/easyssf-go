@@ -39,12 +39,19 @@ func TestTablePrefixThatIsNotANameIsRefused(t *testing.T) {
 func TestMigrationsLeadToTheSchemaOfTheFullScript(t *testing.T) {
 	migrations, err := sqlstore.Migrations(prefix, "")
 	must(t, err)
-	if len(migrations) != 2 || migrations[0].Version != 1 || migrations[1].Version != 2 || !strings.Contains(migrations[1].Statements[0], "GENERATION") {
+	if len(migrations) != 3 || migrations[0].Version != 1 || migrations[1].Version != 2 || !strings.Contains(migrations[1].Statements[0], "GENERATION") ||
+		migrations[2].Version != 3 || !strings.Contains(migrations[2].Statements[0], "OUTBOX_SETTLED") {
 		t.Fatalf("%v", migrations)
 	}
 	// what the first creates is the full script but for what came later
-	full := sqlstore.Statements(prefix)
-	if len(full) != len(migrations[0].Statements) {
+	var full []string
+	for _, statement := range sqlstore.Statements(prefix) {
+		// the index of the third version is a statement of its own
+		if statement != migrations[2].Statements[0] {
+			full = append(full, statement)
+		}
+	}
+	if len(full) != len(migrations[0].Statements) || len(full) != len(sqlstore.Statements(prefix))-1 {
 		t.Fatalf("%d %d", len(full), len(migrations[0].Statements))
 	}
 	for index, statement := range full {
@@ -54,7 +61,7 @@ func TestMigrationsLeadToTheSchemaOfTheFullScript(t *testing.T) {
 	}
 	for _, db := range databases(t) {
 		applied, err := sqlstore.Migrate(ctx, db.ops, prefix)
-		if err != nil || len(applied) != 2 {
+		if err != nil || len(applied) != 3 {
 			t.Fatalf("%s: %v %v", db.name, applied, err)
 		}
 		// each once, also from a node that starts later
@@ -81,7 +88,7 @@ func TestTablesThatAreThereWithoutAVersionTableAreTakenForTheFirstVersion(t *tes
 			t.Fatalf("%s: %q %v", db.name, mismatch, err)
 		}
 		applied, err := sqlstore.Migrate(ctx, db.ops, prefix)
-		if err != nil || len(applied) != 1 || applied[0].Version != 2 {
+		if err != nil || len(applied) != 2 || applied[0].Version != 2 || applied[1].Version != 3 {
 			t.Fatalf("%s: %v %v", db.name, applied, err)
 		}
 	}
@@ -98,7 +105,7 @@ func TestTablesThatAreNotThereAreNamed(t *testing.T) {
 			t.Fatalf("%s: %v", db.name, err)
 		}
 		// created under the prefix of the application, next to the tables of another
-		if applied, err := sqlstore.Prepare(ctx, db.ops, "MY_", true); err != nil || len(applied) != 2 {
+		if applied, err := sqlstore.Prepare(ctx, db.ops, "MY_", true); err != nil || len(applied) != 3 {
 			t.Fatalf("%s: %v %v", db.name, applied, err)
 		}
 		if _, err := sqlstore.Prepare(ctx, db.ops, "MY_", false); err != nil {
@@ -120,7 +127,7 @@ func TestComponentsShareTheVersionTableAndApplyOnlyTheirOwnMigrations(t *testing
 		if err != nil || len(applied) != 0 {
 			t.Fatalf("%s: %v %v", db.name, applied, err)
 		}
-		if applied, err := sqlstore.Migrate(ctx, db.ops, prefix); err != nil || len(applied) != 2 {
+		if applied, err := sqlstore.Migrate(ctx, db.ops, prefix); err != nil || len(applied) != 3 {
 			t.Fatalf("%s: %v %v", db.name, applied, err)
 		}
 		if version, ok, err := other.Version(ctx); err != nil || !ok || version != 1 {

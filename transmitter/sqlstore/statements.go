@@ -93,7 +93,11 @@ func (s statements) outboxSelectByDedupKey() string {
 }
 
 func (s statements) outboxSelectBusyOwners() string {
-	return "SELECT DISTINCT OWNER_KEY FROM " + s.outboxTable() + " WHERE KIND = ? AND CLAIM_TOKEN IS NOT NULL AND CLAIM_TOKEN <> ? AND CLAIMED_UNTIL > ?"
+	// only an entry that waits is claimed, and every statement that changes the status takes
+	// the claim away: saying so lets the database look at the entries that wait alone, and
+	// not at every delivered one of the kind
+	return "SELECT DISTINCT OWNER_KEY FROM " + s.outboxTable() +
+		" WHERE KIND = ? AND STATUS = 'PENDING' AND CLAIM_TOKEN IS NOT NULL AND CLAIM_TOKEN <> ? AND CLAIMED_UNTIL > ?"
 }
 
 func (s statements) outboxSelectDue(issuer bool) string {
