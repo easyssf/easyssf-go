@@ -82,6 +82,9 @@ func TestPushEndpointThatFitsNoPatternIsNotAllowed(t *testing.T) {
 		"https://receiver.example/other", "https://receiver.example/ssf", "https://receiver.example/ssfx/push",
 		"https://receiver.example/ssf/../admin", "https://receiver.example/ssf/%2e%2e/admin", "https://receiver.example/ssf/%2E%2E/admin",
 		"https://receiver.example/ssf/./push",
+		// a dot at the end, and a backslash that some take for a slash
+		"https://receiver.example/ssf/.", "https://receiver.example/ssf/push/.", "https://receiver.example/ssf/..%5cadmin",
+		"https://receiver.example/ssf/%5C..%5Cadmin",
 		// the exact one, changed
 		"https://other.example:8443/push", "https://other.example:8443/push?tenant=2", "https://other.example:8443/push/more?tenant=1",
 		"https://other.example/push?tenant=1"} {

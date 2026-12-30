@@ -302,6 +302,16 @@ func (s Settings) normalized() Settings {
 	return s
 }
 
+// namesAnotherPlace reports whether a path has a segment that a server or a client may read as
+// another place than the path looks like (RFC 3986, section 5.2.4): . and .., wherever they
+// are and also at the end, a dot that is percent-encoded, and a backslash, which some take for
+// a slash, as it is or percent-encoded.
+func namesAnotherPlace(path string) bool {
+	lowerCase := strings.ToLower(path)
+	return strings.Contains(path, "/../") || strings.HasSuffix(path, "/..") || strings.Contains(path, "/./") || strings.HasSuffix(path, "/.") ||
+		strings.Contains(lowerCase, "%2e") || strings.Contains(path, "\\") || strings.Contains(lowerCase, "%5c")
+}
+
 // ValidatePushEndpointPatterns checks patterns for the URLs a transmitter may push to. The
 // endpoint_url of a stream is chosen by its receiver (RFC 8935, section 2), and the transmitter
 // calls it: a pattern says which URLs it is willing to call (SsfPushEndpointPatterns in Java).
@@ -343,8 +353,7 @@ func MatchesPushEndpointPattern(patterns []string, endpoint *url.URL) bool {
 	path := endpoint.EscapedPath()
 	// nothing that names another place than it looks like
 	if endpoint.Scheme == "" || endpoint.Hostname() == "" || endpoint.User != nil || endpoint.Fragment != "" || endpoint.Opaque != "" ||
-		strings.Contains(path, "/../") || strings.HasSuffix(path, "/..") || strings.Contains(path, "/./") ||
-		strings.Contains(strings.ToLower(path), "%2e") || strings.Contains(path, "\\") {
+		namesAnotherPlace(path) {
 		return false
 	}
 	pathAndQuery := path
