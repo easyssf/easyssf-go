@@ -57,6 +57,10 @@ type Config struct {
 	// metadata names none. With default-subjects none a stream then gets the events of the
 	// subjects the application registers for it itself only.
 	SubjectManagementEnabled bool `json:"subject-management-enabled" yaml:"subject-management-enabled" mapstructure:"subject-management-enabled"`
+	// MatchSubjectsByOrigin says whether a uri subject without a path that a receiver added
+	// or removed, such as wimse://trust.example.com, stands for every uri subject under it;
+	// see URIOriginMatcher.
+	MatchSubjectsByOrigin bool `json:"match-subjects-by-origin" yaml:"match-subjects-by-origin" mapstructure:"match-subjects-by-origin"`
 	// AuthorizationSchemes are the spec_urns of the authorization_schemes in the metadata
 	// (SSF 1.0, section 7.1.1), urn:ietf:rfc:6750 by default.
 	AuthorizationSchemes []string `json:"authorization-schemes" yaml:"authorization-schemes" mapstructure:"authorization-schemes"`
@@ -801,7 +805,8 @@ type ConfigOptions struct {
 	// Options are the options of the transmitter: its stores, its pusher, its lock. The
 	// outbox settings and the push endpoint policy of the configuration are put in where the
 	// options name none; with public-push-endpoints-only the policy of the options, or the
-	// standard one, is held to public addresses as well.
+	// standard one, is held to public addresses as well, and with match-subjects-by-origin
+	// the URIOriginMatcher is asked next to the SubjectMatcher of the options.
 	Options Options
 	// Signer signs the SETs; the key of signing.jwk-location or signing.jwk-set-location if
 	// nil, and a key generated for this run, with a warning, if the configuration names none.
@@ -878,6 +883,10 @@ func NewFromConfig(ctx context.Context, config Config, options ConfigOptions) (*
 	}
 	if built.PollSettings == nil {
 		built.PollSettings = new(config.PollSettings())
+	}
+	if config.MatchSubjectsByOrigin {
+		// the matchers of the application, and the one the configuration asks for
+		built.SubjectMatcher = AnySubjectMatcher(built.SubjectMatcher, URIOriginMatcher())
 	}
 	if config.PublicPushEndpointsOnly {
 		policy := built.PushEndpointPolicy

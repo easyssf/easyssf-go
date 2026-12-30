@@ -99,6 +99,16 @@ type DispatcherOptions struct {
 	Clock Clock
 	// NewID makes the jti of a SET and the txn of an event, a random UUID by default.
 	NewID func() string
+	// SubjectMapper says how a receiver knows the subject of an event, and EventMapper what
+	// its payload is for a receiver; as the application published them if nil. Neither is
+	// asked for an event that is dispatched to one stream, an event about the stream itself.
+	SubjectMapper SubjectMapper
+	EventMapper   EventMapper
+	// SubjectMatcher names the subjects that stand for the subject of an event, none if nil.
+	SubjectMatcher SubjectMatcher
+	// ReceiverRegistrations is where a mapper finds the registration of a receiver, nowhere
+	// if nil.
+	ReceiverRegistrations ReceiverRegistrationStore
 	// Profile gives the version of the protocol the receiver of a stream speaks: a SET for a
 	// receiver of ssf.ProfileSSECAEP has the shape of the drafts before SSF 1.0. SSF 1.0 for
 	// every stream if nil.
@@ -200,8 +210,21 @@ func (d *Dispatcher) Publish(ctx context.Context, eventType string, subject *ssf
 	if err != nil {
 		return nil, err
 	}
+	if payload == nil {
+		payload = ssf.Claims{}
+	}
 	jtis := make([]string, 0, len(streams))
 	for _, stream := range streams {
+		// the subject as this receiver knows it, and what the event says besides, as this
+		// receiver gets it
+		subjectID, mapped, suppressed, err := d.mapped(ctx, stream, resolved, subject, payload)
+		if err != nil {
+			return jtis, err
+		}
+		if suppressed != "" {
+			d.options.Metrics.EventSuppressed(d.issuer, stream.Receiver, suppressed)
+			continue
+		}
 		jti := ""
 		if publication.IdempotencyKey != "" {
 			jti = idempotentJTI(stream.StreamID(), resolved, publication.IdempotencyKey)
@@ -216,7 +239,7 @@ func (d *Dispatcher) Publish(ctx context.Context, eventType string, subject *ssf
 				continue
 			}
 		}
-		queued, err := d.enqueue(ctx, stream, resolved, subject.Raw(), payload, txn, jti, 0)
+		queued, err := d.enqueue(ctx, stream, resolved, subjectID, mapped, txn, jti, 0)
 		if err != nil {
 			return jtis, err
 		}
@@ -224,6 +247,39 @@ func (d *Dispatcher) Publish(ctx context.Context, eventType string, subject *ssf
 	}
 	d.log.Debug("event queued", "event", eventtypes.AliasOf(resolved), "streams", len(jtis))
 	return jtis, nil
+}
+
+// mapped is the subject and the payload of an event as the receiver of a stream gets them, or
+// why it gets no SET: the SubjectMapper returned no subject for it, or the EventMapper no
+// payload.
+func (d *Dispatcher) mapped(ctx context.Context, stream *EventStream, eventType string, subject *ssf.Subject, payload ssf.Claims) (
+	subjectID, event ssf.Claims, suppressed SuppressReason, err error) {
+	if d.options.SubjectMapper == nil && d.options.EventMapper == nil {
+		return subject.Raw(), payload, "", nil
+	}
+	var registration func(ctx context.Context) (*ReceiverRegistration, error)
+	if store := d.options.ReceiverRegistrations; store != nil {
+		registration = func(ctx context.Context) (*ReceiverRegistration, error) {
+			return store.FindByName(ctx, d.issuer, stream.Receiver)
+		}
+	}
+	of := NewMappingContext(stream, eventType, subject, registration, d.options.SubjectMapper)
+	if subjectID, err = of.ToReceiver(ctx, subject); err != nil {
+		return nil, nil, "", err
+	}
+	if len(subjectID) == 0 {
+		return nil, nil, SuppressedSubject, nil
+	}
+	event = payload
+	if d.options.EventMapper != nil {
+		if event, err = d.options.EventMapper(ctx, of, payload); err != nil {
+			return nil, nil, "", err
+		}
+		if event == nil {
+			return nil, nil, SuppressedFilter, nil
+		}
+	}
+	return subjectID, event, "", nil
 }
 
 // Dispatch implements StreamDispatch: an event to one stream, whatever its receiver registered
@@ -275,7 +331,12 @@ func (d *Dispatcher) streamsFor(ctx context.Context, eventType string, subject *
 	if d.options.RegisteredSubjectsOnly {
 		kind = Followed
 	}
-	registered, err := d.options.SubjectStore.FindStreams(ctx, d.issuer, MatchingSubjects(subject), kind)
+	matching := MatchingSubjects(subject)
+	// and what the application says stands for the subject
+	if d.options.SubjectMatcher != nil {
+		matching = append(matching, d.options.SubjectMatcher(subject)...)
+	}
+	registered, err := d.options.SubjectStore.FindStreams(ctx, d.issuer, matching, kind)
 	if err != nil {
 		return nil, err
 	}

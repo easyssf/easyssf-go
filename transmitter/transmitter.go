@@ -78,6 +78,16 @@ type Options struct {
 	SecretStore SecretStore
 	// EventFilter says whether an event about a subject is one for a stream at all.
 	EventFilter StreamEventFilter
+	// SubjectMapper says how a receiver knows a subject: every receiver knows it as the
+	// application does if nil.
+	SubjectMapper SubjectMapper
+	// EventMapper says what the payload of an event is for a receiver: what the application
+	// published if nil.
+	EventMapper EventMapper
+	// SubjectMatcher says which subjects a receiver may have added or removed that stand for
+	// the subject of an event, besides that subject itself; none if nil. See URIOriginMatcher
+	// and AnySubjectMatcher.
+	SubjectMatcher SubjectMatcher
 	// Lock keeps the drainers of several nodes apart and the streams from being changed by two
 	// at once; LocalLock by default, which is for one process.
 	Lock Lock
@@ -239,13 +249,15 @@ func New(settings Settings, signer SETSigner, options Options) (*Transmitter, er
 	if t.dispatcher, err = NewDispatcher(settings.Issuer, signer, DispatcherOptions{StreamStore: options.StreamStore, SubjectStore: options.SubjectStore,
 		Delivery: t.delivery, RegisteredSubjectsOnly: settings.DeliversRegisteredSubjectsOnly(), EventFilter: options.EventFilter,
 		MaxSETSize: settings.MaxSETSize, Lock: options.Lock, StatusIndependent: whatever, Metrics: options.Metrics, Clock: options.Clock,
-		Profile: profileOf, Log: options.Log}); err != nil {
+		Profile: profileOf, SubjectMapper: options.SubjectMapper, EventMapper: options.EventMapper, SubjectMatcher: options.SubjectMatcher,
+		ReceiverRegistrations: registrations, Log: options.Log}); err != nil {
 		return nil, err
 	}
 	t.streams = NewStreamService(settings, t.dispatcher, StreamServiceOptions{StreamStore: options.StreamStore, SubjectStore: options.SubjectStore,
 		PollEndpoint: t.pollEndpoint, PushEndpointPolicy: options.PushEndpointPolicy, SecretStore: options.SecretStore, Lock: options.Lock,
 		ReceiverRegistrations: registrations, InactivityTimeoutSeen: t.startInactivityCheck,
-		VerificationListener: options.VerificationListener, Metrics: options.Metrics, Clock: options.Clock, Log: options.Log})
+		VerificationListener: options.VerificationListener, Metrics: options.Metrics, SubjectMapper: options.SubjectMapper, Clock: options.Clock,
+		Log: options.Log})
 	t.polls = NewPollService(settings, t.streams, options.OutboxStore, options.OutboxListener, options.Log)
 	t.polls.StatusIndependent, t.polls.Metrics = whatever, options.Metrics
 	options.Metrics.TransmitterStarted(settings.Issuer, options.OutboxStore)

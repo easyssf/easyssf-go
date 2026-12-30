@@ -73,6 +73,10 @@ type StreamServiceOptions struct {
 	VerificationListener func(ctx context.Context, stream *EventStream)
 	// Metrics is told of a verification request that is refused; NoopMetrics if nil.
 	Metrics Metrics
+	// SubjectMapper takes a subject a receiver names when it adds or removes one back to the
+	// one the application publishes, if it is a SubjectFromReceiverMapper; the subject is
+	// taken as it is otherwise.
+	SubjectMapper SubjectMapper
 	// Clock tells the time.
 	Clock Clock
 	// Log is where the service logs; discarded if nil.
@@ -704,6 +708,27 @@ func checkSubject(subject ssf.Claims) error {
 	return nil
 }
 
+// own is the subject the application publishes events about, for one a receiver names: the
+// streams are asked with that one when an event comes. A subject the receiver has no business
+// with is not found (SSF 1.0, section 8.1.3.2).
+func (s *StreamService) own(ctx context.Context, stream *EventStream, named ssf.Claims) (ssf.Claims, error) {
+	mapper, maps := s.options.SubjectMapper.(SubjectFromReceiverMapper)
+	if !maps {
+		return named, nil
+	}
+	of := NewMappingContext(stream, "", nil, func(ctx context.Context) (*ReceiverRegistration, error) {
+		return s.registration(ctx, stream.Receiver)
+	}, s.options.SubjectMapper)
+	subject, err := mapper.FromReceiver(ctx, of, named)
+	if err != nil {
+		return nil, err
+	}
+	if len(subject) == 0 {
+		return nil, refused(NotFound, "There is no such subject")
+	}
+	return subject, nil
+}
+
 // AddSubject adds a subject to a stream (SSF 1.0, section 8.1.3.2). Where streams get the
 // events of the subjects they follow only (default_subjects NONE), the stream follows the
 // subject from now on. Where they get the events of every subject (ALL), a subject the
@@ -714,6 +739,9 @@ func (s *StreamService) AddSubject(ctx context.Context, receiver, streamID strin
 	}
 	stream, err := s.EventStream(ctx, receiver, streamID)
 	if err != nil {
+		return err
+	}
+	if subject, err = s.own(ctx, stream, subject); err != nil {
 		return err
 	}
 	if s.settings.DeliversRegisteredSubjectsOnly() {
@@ -733,6 +761,9 @@ func (s *StreamService) RemoveSubject(ctx context.Context, receiver, streamID st
 	}
 	stream, err := s.EventStream(ctx, receiver, streamID)
 	if err != nil {
+		return err
+	}
+	if subject, err = s.own(ctx, stream, subject); err != nil {
 		return err
 	}
 	if s.settings.DeliversRegisteredSubjectsOnly() {
