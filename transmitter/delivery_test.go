@@ -1,0 +1,903 @@
+package transmitter_test
+
+import (
+	"context"
+	"errors"
+	"io"
+	"net/http"
+	"net/url"
+	"regexp"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/easyssf/easyssf-go/ssf"
+	"github.com/easyssf/easyssf-go/ssf/eventtypes"
+	"github.com/easyssf/easyssf-go/transmitter"
+)
+
+// SsfPushDeliveryTests
+
+func pushed(t *testing.T) (*fixture, string) {
+	t.Helper()
+	f := newFixture(t)
+	return f, f.createStream(pushDelivery("https://rx.example/push", ""))
+}
+
+func failed(status int) transmitter.PushResult {
+	return transmitter.PushResult{Outcome: transmitter.PushFailed, Status: status, Error: "HTTP 503"}
+}
+
+func TestNothingIsPushedToAPausedStream(t *testing.T) {
+	f, streamID := pushed(t)
+	f.call("POST", "/status", bearer, ssf.Claims{"stream_id": streamID, "status": "paused"})
+	f.publish("CaepSessionRevoked", "alice")
+	if summary := f.push(); summary.Claimed != 0 || len(f.pusher.requests()) != 0 {
+		t.Fatalf("%+v", summary)
+	}
+	f.call("POST", "/status", bearer, ssf.Claims{"stream_id": streamID, "status": "enabled"})
+	if f.push(); len(f.pusher.requests()) != 1 {
+		t.Fatalf("%v", f.pusher.requests())
+	}
+}
+
+func TestNothingIsPushedToADisabledStream(t *testing.T) {
+	f, streamID := pushed(t)
+	f.publish("CaepSessionRevoked", "alice")
+	// the transmitter disables the stream: what waits is dropped, and the event that says so
+	// is the one that is still pushed
+	if _, err := f.transmitter.Streams().SetStatus(ctx, streamID, "disabled", "abuse"); err != nil {
+		t.Fatal(err)
+	}
+	f.publish("CaepSessionRevoked", "bob")
+	f.push()
+	requests := f.pusher.requests()
+	if len(requests) != 1 {
+		t.Fatalf("%d", len(requests))
+	}
+	token, _ := ssf.ParseEventToken(claimsOf(t, requests[0].EncodedSET))
+	if updated := ssf.StreamEventsIn(token); len(updated) != 1 || updated[0].Status() != "disabled" {
+		t.Fatalf("%v", token.Events())
+	}
+}
+
+func TestNothingIsPushedAfterTheStreamWasDeleted(t *testing.T) {
+	f, streamID := pushed(t)
+	f.pusher.answer(failed(503))
+	f.publish("CaepSessionRevoked", "alice")
+	f.push()
+	f.call("DELETE", "/streams?stream_id="+streamID, bearer, nil)
+	f.clock.Advance(time.Hour)
+	if summary := f.push(); summary.Claimed != 0 || len(f.pusher.requests()) != 1 {
+		t.Fatalf("%+v", summary)
+	}
+}
+
+func TestNoAuthorizationIsSentWhenTheReceiverAskedForNone(t *testing.T) {
+	f, _ := pushed(t)
+	f.publish("CaepSessionRevoked", "alice")
+	f.push()
+	if requests := f.pusher.requests(); len(requests) != 1 || requests[0].AuthorizationHeader != "" || requests[0].Issuer != issuer {
+		t.Fatalf("%+v", requests)
+	}
+}
+
+func TestRefusedSetIsNotSentAgain(t *testing.T) {
+	var dead []string
+	f := newFixture(t, func(_ *transmitter.Settings, options *transmitter.Options) {
+		options.OutboxListener.OnDeadLetter = func(entry transmitter.OutboxEntry, cause transmitter.DeadLetterCause, message string) {
+			dead = append(dead, string(cause)+" "+message)
+		}
+	})
+	f.createStream(pushDelivery("https://rx.example/push", ""))
+	f.pusher.answer(transmitter.PushResult{Outcome: transmitter.PushRefused, Status: 400, Error: "invalid_key", Description: "no such key"})
+	jti := f.publish("CaepSessionRevoked", "alice")[0]
+	if summary := f.push(); summary.DeadLettered != 1 {
+		t.Fatalf("%+v", summary)
+	}
+	f.clock.Advance(48 * time.Hour)
+	f.push()
+	letters, _ := f.transmitter.Outbox().DeadLetters(ctx, transmitter.OutboxPush, 10)
+	if len(f.pusher.requests()) != 1 || len(letters) != 1 || letters[0].CorrelationID != jti || letters[0].DeadLetterCause != transmitter.RefusedByHandler ||
+		letters[0].LastError != "HTTP 400 invalid_key: no such key" || letters[0].Attempts != 1 || len(dead) != 1 || !strings.HasPrefix(dead[0], "HANDLER ") {
+		t.Fatalf("%v %v", letters, dead)
+	}
+}
+
+func TestSetThatCouldNotBePushedIsTriedAgainWhenItsBackoffHasPassed(t *testing.T) {
+	f, _ := pushed(t)
+	f.pusher.answer(failed(503))
+	f.publish("CaepSessionRevoked", "alice")
+	if summary := f.push(); summary.Retried != 1 {
+		t.Fatalf("%+v", summary)
+	}
+	if summary := f.push(); summary.Claimed != 0 {
+		t.Fatalf("%+v", summary)
+	}
+	f.clock.Advance(time.Second)
+	if summary := f.push(); summary.Delivered != 1 || len(f.pusher.requests()) != 2 {
+		t.Fatalf("%+v", summary)
+	}
+}
+
+func TestSetIsGivenUpWhenEveryAttemptFailed(t *testing.T) {
+	f, _ := pushed(t)
+	f.pusher.fallback = failed(503)
+	f.publish("CaepSessionRevoked", "alice")
+	for attempt := 1; attempt <= 8; attempt++ {
+		f.push()
+		f.clock.Advance(24 * time.Hour)
+	}
+	// with the default backoff the age an entry may reach comes first for one that fails for
+	// days; here the clock ran faster than that
+	letters, _ := f.transmitter.Outbox().DeadLetters(ctx, transmitter.OutboxPush, 10)
+	if len(letters) != 1 || (letters[0].DeadLetterCause != transmitter.AttemptsExhausted && letters[0].DeadLetterCause != transmitter.PendingMaxAge) {
+		t.Fatalf("%v", letters)
+	}
+	sent := len(f.pusher.requests())
+	f.clock.Advance(time.Hour)
+	if f.push(); len(f.pusher.requests()) != sent {
+		t.Fatal("a SET that was given up is not pushed again")
+	}
+}
+
+func TestReceiverThatAsksForPatienceIsNotCountedAFailedAttempt(t *testing.T) {
+	f, _ := pushed(t)
+	f.pusher.answer(transmitter.PushResult{Outcome: transmitter.PushFailed, Status: 429, Error: "HTTP 429", RetryAfter: time.Minute, AsksToWait: true})
+	f.publish("CaepSessionRevoked", "alice")
+	if summary := f.push(); summary.Deferred != 1 {
+		t.Fatalf("%+v", summary)
+	}
+	waiting, _ := f.transmitter.Outbox().Entries(ctx, transmitter.OutboxPush, transmitter.OutboxPending, 10)
+	if len(waiting) != 1 || waiting[0].Attempts != 0 || waiting[0].NextAttemptAt.Sub(f.clock.Now()) != time.Minute {
+		t.Fatalf("%v", waiting)
+	}
+	f.clock.Advance(59 * time.Second)
+	if f.push(); len(f.pusher.requests()) != 1 {
+		t.Fatal("pushed before the receiver asked for")
+	}
+	f.clock.Advance(time.Second)
+	if summary := f.push(); summary.Delivered != 1 {
+		t.Fatalf("%+v", summary)
+	}
+}
+
+func TestSetThatIsQueuedAnewByItsOperatorIsPushedAtOnce(t *testing.T) {
+	f, _ := pushed(t)
+	f.pusher.answer(transmitter.PushResult{Outcome: transmitter.PushRefused, Status: 400, Error: "invalid_request"})
+	f.publish("CaepSessionRevoked", "alice")
+	f.push()
+	letters, _ := f.transmitter.Outbox().DeadLetters(ctx, transmitter.OutboxPush, 10)
+	entry, _ := f.transmitter.Outbox().Entry(ctx, letters[0].ID)
+	if entry == nil || entry.Status != transmitter.OutboxDeadLetter {
+		t.Fatalf("%v", entry)
+	}
+	queued, err := f.transmitter.Outbox().Retry(ctx, transmitter.OutboxPush, []string{letters[0].ID, "of-nobody"})
+	if err != nil || queued != 1 {
+		t.Fatalf("%d %v", queued, err)
+	}
+	if summary := f.push(); summary.Delivered != 1 || len(f.pusher.requests()) != 2 {
+		t.Fatalf("%+v", summary)
+	}
+	delivered, _ := f.transmitter.Outbox().Entries(ctx, transmitter.OutboxPush, transmitter.OutboxDelivered, 10)
+	if removed, err := f.transmitter.Outbox().Delete(ctx, transmitter.OutboxPush, []string{delivered[0].ID}); err != nil || removed != 1 {
+		t.Fatalf("%d %v", removed, err)
+	}
+}
+
+func TestNothingIsPushedToAnEndpointThePolicyRefusesByThen(t *testing.T) {
+	allowed := true
+	f := newFixture(t, func(_ *transmitter.Settings, options *transmitter.Options) {
+		options.PushEndpointPolicy = transmitter.StandardPushEndpointPolicy().And(
+			func(context.Context, *url.URL, transmitter.Settings, string) string {
+				if !allowed {
+					return "delivery.endpoint_url must not lead into a private network"
+				}
+				return ""
+			})
+	})
+	f.createStream(pushDelivery("https://rx.example/push", ""))
+	f.publish("CaepSessionRevoked", "alice")
+	allowed = false
+	if summary := f.push(); summary.DeadLettered != 1 || len(f.pusher.requests()) != 0 {
+		t.Fatalf("%+v", summary)
+	}
+	letters, _ := f.transmitter.Outbox().DeadLetters(ctx, transmitter.OutboxPush, 10)
+	if !strings.Contains(letters[0].LastError, "not allowed") {
+		t.Fatalf("%v", letters[0].LastError)
+	}
+}
+
+func TestSetQueuedForAStreamThatIsGoneIsOrphaned(t *testing.T) {
+	f, streamID := pushed(t)
+	stream, _ := f.transmitter.Streams().FindEventStream(ctx, streamID)
+	store := f.transmitter.OutboxDelivery().Store()
+	for jti, owner := range map[string]transmitter.OutboxOwner{
+		"gone":           {Kind: transmitter.OutboxPush, Issuer: issuer, Name: "no-such-stream"},
+		"of-another-one": transmitter.OutboxOwnerOf(stream),
+	} {
+		entry := transmitter.NewOutboxEntry(owner, jti, eventtypes.CaepSessionRevoked, "a.b.c")
+		entry.Container = map[string]string{"gone": receiverName, "of-another-one": "somebody-else"}[jti]
+		if _, _, err := store.Enqueue(ctx, entry); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if summary := f.push(); summary.DeadLettered != 2 || len(f.pusher.requests()) != 0 {
+		t.Fatalf("%+v", summary)
+	}
+	letters, _ := f.transmitter.Outbox().DeadLetters(ctx, transmitter.OutboxPush, 10)
+	if letters[0].DeadLetterCause != transmitter.Orphaned || letters[0].Attempts != 0 || letters[0].LastError != "the stream is gone" {
+		t.Fatalf("%v", letters[0])
+	}
+}
+
+func TestStreamThatBecomesPushedGetsWhatWaited(t *testing.T) {
+	f := newFixture(t)
+	streamID := f.createStream(nil)
+	jti := f.publish("CaepSessionRevoked", "alice")[0]
+	change := pushDelivery("https://rx.example/push", "")
+	change["stream_id"] = streamID
+	if answer := f.call("PATCH", "/streams", bearer, change); answer.status != 200 {
+		t.Fatalf("%d %s", answer.status, answer.body)
+	}
+	f.push()
+	if requests := f.pusher.requests(); len(requests) != 1 || claimsOf(t, requests[0].EncodedSET)["jti"] != jti {
+		t.Fatalf("%v", requests)
+	}
+	// and it is not polled any more
+	if answer := f.call("POST", "/poll/"+streamID, bearer, ssf.Claims{}); answer.status != 404 {
+		t.Fatal(answer.status)
+	}
+}
+
+func TestSetOfAPublisherThatReadItsStreamBeforeItWasDisabledIsNotPushedLater(t *testing.T) {
+	f, streamID := pushed(t)
+	asItWas, _ := f.transmitter.Streams().FindEventStream(ctx, streamID)
+	f.call("POST", "/status", bearer, ssf.Claims{"stream_id": streamID, "status": "disabled"})
+	f.call("POST", "/status", bearer, ssf.Claims{"stream_id": streamID, "status": "enabled"})
+	if _, _, err := f.transmitter.OutboxDelivery().Store().Enqueue(ctx, transmitter.NewOutboxEntry(transmitter.OutboxOwnerOf(asItWas), "late", eventtypes.CaepSessionRevoked, "a.b.c")); err != nil {
+		t.Fatal(err)
+	}
+	if summary := f.push(); summary.DeadLettered != 1 || len(f.pusher.requests()) != 0 {
+		t.Fatalf("%+v", summary)
+	}
+	letters, _ := f.transmitter.Outbox().DeadLetters(ctx, transmitter.OutboxPush, 10)
+	if letters[0].LastError != "queued before the stream was disabled" {
+		t.Fatal(letters[0].LastError)
+	}
+}
+
+// JdkSsfSetPusherTests
+
+// answering is a receiver that answers pushes as it is told.
+type answering struct {
+	status  int
+	header  http.Header
+	body    string
+	request *http.Request
+	sent    string
+}
+
+func (a *answering) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	a.request = r
+	body, _ := io.ReadAll(r.Body)
+	a.sent = string(body)
+	for name, values := range a.header {
+		w.Header()[name] = values
+	}
+	w.WriteHeader(a.status)
+	_, _ = w.Write([]byte(a.body))
+}
+
+func TestPusherSendsTheSETAndReadsWhatBecameOfIt(t *testing.T) {
+	rx := &answering{status: 202}
+	pusher := transmitter.NewHTTPSETPusher(&http.Client{Transport: routes{"rx.example": rx}})
+	request := transmitter.PushRequest{Endpoint: mustURL(t, "https://rx.example/push"), AuthorizationHeader: "Bearer of-the-receiver", EncodedSET: "a.b.c"}
+	if result := pusher.Push(ctx, request); result.Outcome != transmitter.PushAccepted || result.Status != 202 || rx.sent != "a.b.c" ||
+		rx.request.Header.Get("Content-Type") != "application/secevent+jwt" || rx.request.Header.Get("Authorization") != "Bearer of-the-receiver" ||
+		rx.request.Header.Get("Accept") != "application/json" || rx.request.Method != http.MethodPost {
+		t.Fatalf("%+v %v", result, rx.request.Header)
+	}
+	// RFC 8935, section 2.3: refused with 400 and a JSON object
+	rx.status, rx.body = 400, `{"err": "invalid_audience", "description": "not for us"}`
+	if result := pusher.Push(ctx, request); result.Outcome != transmitter.PushRefused || result.Error != "invalid_audience" || result.Description != "not for us" {
+		t.Fatalf("%+v", result)
+	}
+	rx.body = "<html>bad request</html>"
+	if result := pusher.Push(ctx, request); result.Outcome != transmitter.PushRefused || result.Error != "invalid_request" {
+		t.Fatalf("%+v", result)
+	}
+	// anything else says nothing about the SET
+	rx.status, rx.header = 503, http.Header{"Retry-After": {"120"}}
+	if result := pusher.Push(ctx, request); result.Outcome != transmitter.PushFailed || !result.AsksToWait || result.RetryAfter != 2*time.Minute {
+		t.Fatalf("%+v", result)
+	}
+	rx.header = http.Header{"Retry-After": {"99999999"}}
+	if result := pusher.Push(ctx, request); result.RetryAfter != 24*time.Hour {
+		t.Fatalf("%+v", result)
+	}
+	rx.status = 500
+	if result := pusher.Push(ctx, request); result.Outcome != transmitter.PushFailed || result.AsksToWait || result.Error != "HTTP 500" {
+		t.Fatalf("%+v", result)
+	}
+	// a redirect is not followed: the SET and its header go to the endpoint and nowhere else
+	rx.status, rx.header = 307, http.Header{"Location": {"https://elsewhere.example/push"}}
+	if result := pusher.Push(ctx, request); result.Outcome != transmitter.PushFailed || result.Status != 307 {
+		t.Fatalf("%+v", result)
+	}
+	// a receiver that cannot be reached is a result, without the URL in it
+	request.Endpoint = mustURL(t, "https://gone.example/push?token=s3cret")
+	if result := pusher.Push(ctx, request); result.Outcome != transmitter.PushFailed || result.Status != 0 || strings.Contains(result.Error, "s3cret") {
+		t.Fatalf("%+v", result)
+	}
+	// and another authorization than the header of the receiver
+	rx.status, rx.header = 202, nil
+	pusher.Authorize = func(_ context.Context, request *http.Request, push transmitter.PushRequest) error {
+		request.Header.Set("Authorization", "Bearer of-the-transmitter-for-"+push.Receiver)
+		return nil
+	}
+	request.Endpoint, request.Receiver = mustURL(t, "https://rx.example/push"), receiverName
+	if result := pusher.Push(ctx, request); result.Outcome != transmitter.PushAccepted || rx.request.Header.Get("Authorization") != "Bearer of-the-transmitter-for-receiver" {
+		t.Fatalf("%+v", result)
+	}
+	pusher.Authorize = func(context.Context, *http.Request, transmitter.PushRequest) error { return errors.New("no token") }
+	if result := pusher.Push(ctx, request); result.Outcome != transmitter.PushFailed || !strings.Contains(result.Error, "no token") {
+		t.Fatalf("%+v", result)
+	}
+}
+
+// SsfIdempotentPublishTests, SsfTransactionIdTests, SsfMaxSetSizeTests
+
+func publishWith(t *testing.T, f *fixture, eventType, user string, publication transmitter.Publication) []string {
+	t.Helper()
+	jtis, err := f.transmitter.PublishWith(ctx, ssf.NewGenericEvent(eventType, nil), ssf.IssSub(issuer, user), publication)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return jtis
+}
+
+func TestEventPublishedTwiceUnderItsKeyIsPushedOnce(t *testing.T) {
+	f, _ := pushed(t)
+	key := transmitter.Publication{IdempotencyKey: "logout-4711"}
+	first := publishWith(t, f, "CaepSessionRevoked", "alice", key)
+	f.push()
+	second := publishWith(t, f, "CaepSessionRevoked", "alice", key)
+	f.push()
+	if len(first) != 1 || first[0] != second[0] || len(f.pusher.requests()) != 1 {
+		t.Fatalf("%v %v %d", first, second, len(f.pusher.requests()))
+	}
+	// the jti is a hash that tells nothing of the key
+	if !regexp.MustCompile(`^[0-9a-f]{64}$`).MatchString(first[0]) || strings.Contains(first[0], "4711") {
+		t.Fatal(first[0])
+	}
+}
+
+func TestEventPublishedTwiceUnderItsKeyIsPolledOnce(t *testing.T) {
+	f := newFixture(t)
+	streamID := f.createStream(nil)
+	key := transmitter.Publication{IdempotencyKey: "logout-4711"}
+	first := publishWith(t, f, "CaepSessionRevoked", "alice", key)
+	if sets, _ := f.poll(streamID, nil); len(sets) != 1 {
+		t.Fatalf("%v", sets)
+	}
+	// also once it was acknowledged, for as long as the outbox keeps the entry
+	f.poll(streamID, ssf.Claims{"ack": first})
+	publishWith(t, f, "CaepSessionRevoked", "alice", key)
+	if sets, _ := f.poll(streamID, nil); len(sets) != 0 {
+		t.Fatalf("%v", sets)
+	}
+}
+
+func TestEveryStreamGetsASetOfItsOwnForOneKey(t *testing.T) {
+	f := newFixture(t)
+	f.createStream(nil)
+	if _, err := f.transmitter.Streams().CreateStream(ctx, "other", ssf.NewStreamRequestBuilder().MustBuild()); err != nil {
+		t.Fatal(err)
+	}
+	key := transmitter.Publication{IdempotencyKey: "logout-4711"}
+	first := publishWith(t, f, "CaepSessionRevoked", "alice", key)
+	second := publishWith(t, f, "CaepSessionRevoked", "alice", key)
+	if len(first) != 2 || first[0] == first[1] || first[0] != second[0] || first[1] != second[1] {
+		t.Fatalf("%v %v", first, second)
+	}
+}
+
+func TestAnotherKeyOrAnotherEventTypeIsAnotherEvent(t *testing.T) {
+	f := newFixture(t)
+	streamID := f.createStream(nil)
+	jtis := map[string]bool{}
+	for _, published := range [][]string{
+		publishWith(t, f, "CaepSessionRevoked", "alice", transmitter.Publication{IdempotencyKey: "one"}),
+		publishWith(t, f, "CaepSessionRevoked", "alice", transmitter.Publication{IdempotencyKey: "two"}),
+		publishWith(t, f, "CaepCredentialChange", "alice", transmitter.Publication{IdempotencyKey: "one"}),
+		// without a key a new SET every time
+		publishWith(t, f, "CaepSessionRevoked", "alice", transmitter.Publication{}),
+		publishWith(t, f, "CaepSessionRevoked", "alice", transmitter.Publication{}),
+	} {
+		jtis[published[0]] = true
+	}
+	if sets, _ := f.poll(streamID, nil); len(jtis) != 5 || len(sets) != 5 {
+		t.Fatalf("%d %d", len(jtis), len(sets))
+	}
+}
+
+func TestSetsOfOneEventShareATransactionAndThoseOfAnotherDoNot(t *testing.T) {
+	f := newFixture(t)
+	first := f.createStream(nil)
+	other, _ := f.transmitter.Streams().CreateStream(ctx, "other", ssf.NewStreamRequestBuilder().MustBuild())
+	txnOf := func(jti string) string {
+		for _, owner := range []string{first, other.StreamID()} {
+			if entry, _ := f.transmitter.OutboxDelivery().Store().Find(ctx, transmitter.OutboxOwner{Kind: transmitter.OutboxPoll, Issuer: issuer, Name: owner}, jti); entry != nil {
+				txn, _ := claimsOf(t, entry.Payload)["txn"].(string)
+				return txn
+			}
+		}
+		t.Fatal(jti)
+		return ""
+	}
+	one := f.publish("CaepSessionRevoked", "alice")
+	two := f.publish("CaepSessionRevoked", "alice")
+	if len(one) != 2 || txnOf(one[0]) == "" || txnOf(one[0]) != txnOf(one[1]) || txnOf(one[0]) == txnOf(two[0]) {
+		t.Fatal("one txn for the SETs of one event")
+	}
+	// the application chooses the transaction: events of one occurrence
+	chosen := transmitter.Publication{TransactionID: "incident-7"}
+	revoked := publishWith(t, f, "CaepSessionRevoked", "alice", chosen)
+	changed := publishWith(t, f, "CaepCredentialChange", "alice", chosen)
+	if txnOf(revoked[0]) != "incident-7" || txnOf(changed[1]) != "incident-7" {
+		t.Fatal("the txn of the application")
+	}
+}
+
+func TestEventThatMakesALargerSetThanAllowedIsRefusedAndNothingIsQueued(t *testing.T) {
+	f := newFixture(t, func(settings *transmitter.Settings, _ *transmitter.Options) { settings.MaxSETSize = 1024 })
+	f.createStream(nil)
+	_, err := f.transmitter.Publish(ctx, ssf.NewGenericEvent("CaepSessionRevoked", ssf.Claims{"note": strings.Repeat("x", 2048)}), ssf.IssSub(issuer, "alice"))
+	if err == nil || !strings.Contains(err.Error(), "MaxSETSize") {
+		t.Fatal(err)
+	}
+	if counts, _ := f.transmitter.Outbox().Counts(ctx, transmitter.OutboxPoll); len(counts) != 0 {
+		t.Fatalf("%v", counts)
+	}
+	if jtis := f.publish("CaepSessionRevoked", "alice"); len(jtis) != 1 {
+		t.Fatalf("%v", jtis)
+	}
+	// the default is what the outbox holds on every database
+	if transmitter.NewSettings(issuer).MaxSETSize != 65535 {
+		t.Fatal(transmitter.NewSettings(issuer).MaxSETSize)
+	}
+}
+
+// SsfOutboxDrainerTests
+
+// scripted is a handler of a kind of its own that answers by the payload of an entry.
+type scripted struct {
+	mu        sync.Mutex
+	delivered []string
+	results   map[string][]transmitter.OutboxResult
+	failing   map[string]bool
+}
+
+func (s *scripted) Kind() string { return "test" }
+
+func (s *scripted) Prepare(_ context.Context, entry transmitter.OutboxEntry) (transmitter.OutboxDelivery, error) {
+	return func(context.Context) (transmitter.OutboxResult, error) {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		s.delivered = append(s.delivered, entry.Owner+"/"+entry.CorrelationID)
+		if s.failing[entry.CorrelationID] {
+			return transmitter.OutboxResult{}, errors.New("the destination is away")
+		}
+		if results := s.results[entry.CorrelationID]; len(results) > 0 {
+			s.results[entry.CorrelationID] = results[1:]
+			return results[0], nil
+		}
+		return transmitter.Delivered(), nil
+	}, nil
+}
+
+func (s *scripted) all() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]string(nil), s.delivered...)
+}
+
+type drained struct {
+	t       *testing.T
+	clock   *testClock
+	store   *transmitter.InMemoryOutboxStore
+	handler *scripted
+	drainer *transmitter.OutboxDrainer
+}
+
+func newDrained(t *testing.T, change func(settings *transmitter.OutboxSettings), listener transmitter.OutboxListener) *drained {
+	t.Helper()
+	clock := newTestClock()
+	d := &drained{t: t, clock: clock, store: transmitter.NewInMemoryOutboxStore(clock.Now),
+		handler: &scripted{results: map[string][]transmitter.OutboxResult{}, failing: map[string]bool{}}}
+	settings := transmitter.DefaultOutboxSettings("test")
+	settings.Interval = 0
+	if change != nil {
+		change(&settings)
+	}
+	drainer, err := transmitter.NewOutboxDrainer(settings, d.store, transmitter.OutboxDrainerOptions{Handler: d.handler, Clock: clock.Now, Listener: listener})
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.drainer = drainer
+	t.Cleanup(func() { drainer.Stop(ctx) })
+	return d
+}
+
+func (d *drained) queue(owner, id string) transmitter.OutboxEntry {
+	d.t.Helper()
+	stored, queued, err := d.store.Enqueue(ctx, transmitter.NewOutboxEntry(transmitter.OutboxOwner{Kind: "test", Issuer: issuer, Name: owner}, id, "event", "payload"))
+	if err != nil || !queued {
+		d.t.Fatalf("%v %v", queued, err)
+	}
+	return *stored
+}
+
+func (d *drained) entry(owner, id string) transmitter.OutboxEntry {
+	d.t.Helper()
+	entry, err := d.store.Find(ctx, transmitter.OutboxOwner{Kind: "test", Issuer: issuer, Name: owner}, id)
+	if err != nil || entry == nil {
+		d.t.Fatalf("%s/%s: %v", owner, id, err)
+	}
+	return *entry
+}
+
+func TestDueEntriesAreDeliveredInTheOrderTheyWereQueued(t *testing.T) {
+	d := newDrained(t, nil, transmitter.OutboxListener{})
+	for _, id := range []string{"1", "2", "3"} {
+		d.queue("a", id)
+	}
+	summary := d.drainer.Tick(ctx)
+	if !summary.Ran || summary.Claimed != 3 || summary.Delivered != 3 || strings.Join(d.handler.all(), " ") != "a/1 a/2 a/3" {
+		t.Fatalf("%+v %v", summary, d.handler.all())
+	}
+	if entry := d.entry("a", "1"); entry.Status != transmitter.OutboxDelivered || entry.Attempts != 1 || entry.SettledAt.IsZero() || entry.ClaimToken != "" {
+		t.Fatalf("%v", entry)
+	}
+	// queueing is idempotent, whatever became of the entry
+	if stored, queued, err := d.store.Enqueue(ctx, transmitter.NewOutboxEntry(transmitter.OutboxOwner{Kind: "other", Issuer: issuer, Name: "a"}, "1", "event", "again")); err != nil || queued ||
+		stored.Payload != "payload" {
+		t.Fatalf("%v %v %v", stored, queued, err)
+	}
+}
+
+func TestFailedEntryIsTriedAgainAfterTheBackoffAndGivenUpAfterTheLastAttempt(t *testing.T) {
+	var scheduled, dead []string
+	d := newDrained(t, func(settings *transmitter.OutboxSettings) {
+		settings.Backoff = transmitter.OutboxBackoff{MaxAttempts: 3, Delays: []time.Duration{time.Second, time.Minute}}
+	}, transmitter.OutboxListener{
+		OnRetryScheduled: func(entry transmitter.OutboxEntry, nextAttemptAt time.Time, failure string) {
+			scheduled = append(scheduled, failure)
+		},
+		OnDeadLetter: func(entry transmitter.OutboxEntry, cause transmitter.DeadLetterCause, message string) {
+			dead = append(dead, string(cause))
+		},
+	})
+	d.queue("a", "1")
+	d.handler.results["1"] = []transmitter.OutboxResult{transmitter.Retry("first"), transmitter.Retry("second"), transmitter.Retry("third")}
+	if summary := d.drainer.Tick(ctx); summary.Retried != 1 || d.entry("a", "1").Attempts != 1 || d.entry("a", "1").LastError != "first" {
+		t.Fatalf("%+v", summary)
+	}
+	if summary := d.drainer.Tick(ctx); summary.Claimed != 0 {
+		t.Fatalf("%+v", summary)
+	}
+	d.clock.Advance(time.Second)
+	if summary := d.drainer.Tick(ctx); summary.Retried != 1 || d.entry("a", "1").NextAttemptAt.Sub(d.clock.Now()) != time.Minute {
+		t.Fatalf("%+v", summary)
+	}
+	d.clock.Advance(time.Minute)
+	summary := d.drainer.Tick(ctx)
+	entry := d.entry("a", "1")
+	if summary.DeadLettered != 1 || entry.Status != transmitter.OutboxDeadLetter || entry.DeadLetterCause != transmitter.AttemptsExhausted || entry.Attempts != 3 ||
+		entry.LastError != "third" || len(scheduled) != 2 || len(dead) != 1 || dead[0] != "ATTEMPTS_EXHAUSTED" {
+		t.Fatalf("%+v %v %v %v", summary, entry, scheduled, dead)
+	}
+}
+
+func TestDeferredEntryCostsNoAttempt(t *testing.T) {
+	d := newDrained(t, nil, transmitter.OutboxListener{})
+	d.queue("a", "1")
+	d.handler.results["1"] = []transmitter.OutboxResult{transmitter.DeferFor(time.Minute, "asked to wait"), transmitter.DeferUntil(d.clock.Now().Add(time.Hour), "again")}
+	if summary := d.drainer.Tick(ctx); summary.Deferred != 1 || d.entry("a", "1").Attempts != 0 || d.entry("a", "1").LastError != "asked to wait" {
+		t.Fatalf("%+v", summary)
+	}
+	d.clock.Advance(time.Minute)
+	d.drainer.Tick(ctx)
+	if entry := d.entry("a", "1"); entry.Attempts != 0 || entry.NextAttemptAt.Sub(d.clock.Now()) != 59*time.Minute {
+		t.Fatalf("%v", entry)
+	}
+}
+
+func TestRefusedAndOrphanedEntriesAreGivenUpAtOnce(t *testing.T) {
+	d := newDrained(t, nil, transmitter.OutboxListener{})
+	d.queue("a", "refused")
+	d.queue("a", "orphaned")
+	d.queue("a", "fine")
+	d.handler.results["refused"] = []transmitter.OutboxResult{transmitter.DeadLetter("no")}
+	d.handler.results["orphaned"] = []transmitter.OutboxResult{transmitter.OrphanedEntry("gone")}
+	// the next entry of the owner is worth trying after both
+	if summary := d.drainer.Tick(ctx); summary.DeadLettered != 2 || summary.Delivered != 1 {
+		t.Fatalf("%+v", summary)
+	}
+	refused, orphaned := d.entry("a", "refused"), d.entry("a", "orphaned")
+	if refused.DeadLetterCause != transmitter.RefusedByHandler || refused.Attempts != 1 || orphaned.DeadLetterCause != transmitter.Orphaned || orphaned.Attempts != 0 {
+		t.Fatalf("%v %v", refused, orphaned)
+	}
+}
+
+func TestDestinationThatFailsIsTriedOncePerTick(t *testing.T) {
+	d := newDrained(t, nil, transmitter.OutboxListener{})
+	for _, id := range []string{"1", "2", "3"} {
+		d.queue("down", id)
+	}
+	d.queue("up", "4")
+	d.handler.failing["1"] = true
+	summary := d.drainer.Tick(ctx)
+	// a handler that fails counts as a failed attempt, and the rest of the owner is handed back
+	if summary.Retried != 1 || summary.Released != 2 || summary.Delivered != 1 || strings.Join(d.handler.all(), " ") != "down/1 up/4" ||
+		d.entry("down", "1").LastError != "the destination is away" || d.entry("down", "2").ClaimToken != "" {
+		t.Fatalf("%+v %v", summary, d.handler.all())
+	}
+}
+
+func TestResultForAnEntryThatWasHeldMeanwhileIsDropped(t *testing.T) {
+	d := newDrained(t, nil, transmitter.OutboxListener{})
+	queued := d.queue("a", "1")
+	owner := queued.OwnedBy()
+	claimed, err := d.store.ClaimDue(ctx, transmitter.OutboxClaim{Kind: "test", Token: "tick", Lease: time.Minute, Limit: 10})
+	if err != nil || len(claimed) != 1 || claimed[0].ClaimToken != "tick" {
+		t.Fatalf("%v %v", claimed, err)
+	}
+	if held, _ := d.store.Hold(ctx, owner, nil); held != 1 {
+		t.Fatal("hold")
+	}
+	if delivered, err := d.store.MarkDelivered(ctx, queued.ID, "tick"); delivered != nil || err != nil {
+		t.Fatalf("%v %v", delivered, err)
+	}
+	if entry := d.entry("a", "1"); entry.Status != transmitter.OutboxHeld {
+		t.Fatalf("%v", entry)
+	}
+	// and released in the order it was queued, due at once
+	d.queue("a", "2")
+	if _, err := d.store.Hold(ctx, owner, nil); err != nil {
+		t.Fatal(err)
+	}
+	d.clock.Advance(time.Minute)
+	if released, _ := d.store.Release(ctx, owner); released != 2 {
+		t.Fatal("release")
+	}
+	if d.drainer.Tick(ctx); strings.Join(d.handler.all(), " ") != "a/1 a/2" {
+		t.Fatalf("%v", d.handler.all())
+	}
+}
+
+func TestTickHandsBackWhatItDoesNotGetToWithinItsBudget(t *testing.T) {
+	var d *drained
+	// time passes with every delivery
+	d = newDrained(t, func(settings *transmitter.OutboxSettings) { settings.TickBudget = time.Second },
+		transmitter.OutboxListener{OnDelivered: func(transmitter.OutboxEntry) { d.clock.Advance(2 * time.Second) }})
+	for _, id := range []string{"1", "2", "3"} {
+		d.queue("a", id)
+	}
+	// the first entry is delivered whatever the budget; then the budget is used up
+	summary := d.drainer.Tick(ctx)
+	if summary.Delivered != 1 || summary.Released != 2 || d.entry("a", "2").Status != transmitter.OutboxPending || d.entry("a", "2").ClaimToken != "" {
+		t.Fatalf("%+v", summary)
+	}
+}
+
+func TestOwnersAreDeliveredToAtTheSameTimeAndEachInOrder(t *testing.T) {
+	d := newDrained(t, func(settings *transmitter.OutboxSettings) { settings.DeliveryConcurrency = 4 }, transmitter.OutboxListener{})
+	for _, owner := range []string{"a", "b", "c"} {
+		for _, id := range []string{"1", "2", "3"} {
+			d.queue(owner, owner+id)
+		}
+	}
+	if summary := d.drainer.Tick(ctx); summary.Delivered != 9 {
+		t.Fatalf("%+v", summary)
+	}
+	position := map[string]int{}
+	for index, delivered := range d.handler.all() {
+		position[delivered] = index
+	}
+	for _, owner := range []string{"a", "b", "c"} {
+		if position[owner+"/"+owner+"1"] > position[owner+"/"+owner+"2"] || position[owner+"/"+owner+"2"] > position[owner+"/"+owner+"3"] {
+			t.Fatalf("%v", d.handler.all())
+		}
+	}
+}
+
+func TestParallelDrainerDeliversAllOfAnOwnerInOrderAndWithoutTheLock(t *testing.T) {
+	lock := &countingLock{}
+	clock := newTestClock()
+	store := transmitter.NewInMemoryOutboxStore(clock.Now)
+	handler := &scripted{results: map[string][]transmitter.OutboxResult{}, failing: map[string]bool{"b1": true}}
+	settings := transmitter.DefaultOutboxSettings("test")
+	settings.Parallel, settings.BatchSize = true, 5
+	drainer, err := transmitter.NewOutboxDrainer(settings, store, transmitter.OutboxDrainerOptions{Handler: handler, Clock: clock.Now, Lock: lock})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, queued := range [][2]string{{"a", "a1"}, {"a", "a2"}, {"b", "b1"}, {"b", "b2"}, {"a", "a3"}, {"a", "a4"}, {"a", "a5"}} {
+		if _, _, err := store.Enqueue(ctx, transmitter.NewOutboxEntry(transmitter.OutboxOwner{Kind: "test", Issuer: issuer, Name: queued[0]}, queued[1], "event", "payload")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	summary := drainer.Tick(ctx)
+	// round after round the oldest of each owner; a destination that fails is tried once, and
+	// the tick stops at its batch size
+	if summary.Claimed != 5 || summary.Delivered != 4 || summary.Retried != 1 || strings.Join(handler.all(), " ") != "a/a1 b/b1 a/a2 a/a3 a/a4" || lock.asked != 0 {
+		t.Fatalf("%+v %v %d", summary, handler.all(), lock.asked)
+	}
+}
+
+// countingLock is a lock that counts how often it is asked for.
+type countingLock struct {
+	asked int
+	taken bool
+}
+
+func (l *countingLock) TryAcquire(context.Context, string, string, time.Duration) (bool, error) {
+	l.asked++
+	return !l.taken, nil
+}
+
+func (l *countingLock) Release(context.Context, string, string) error { return nil }
+
+func TestTickDoesNotRunWhileAnotherDrainerOfTheSameEntriesHasTheLock(t *testing.T) {
+	lock := &countingLock{taken: true}
+	clock := newTestClock()
+	store := transmitter.NewInMemoryOutboxStore(clock.Now)
+	handler := &scripted{}
+	drainer, err := transmitter.NewOutboxDrainer(transmitter.DefaultOutboxSettings("test"), store, transmitter.OutboxDrainerOptions{Handler: handler, Clock: clock.Now, Lock: lock})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := store.Enqueue(ctx, transmitter.NewOutboxEntry(transmitter.OutboxOwner{Kind: "test", Issuer: issuer, Name: "a"}, "1", "event", "payload")); err != nil {
+		t.Fatal(err)
+	}
+	if summary := drainer.Tick(ctx); summary.Ran || lock.asked != 1 || len(handler.all()) != 0 {
+		t.Fatalf("%+v", summary)
+	}
+	lock.taken = false
+	if summary := drainer.Tick(ctx); !summary.Ran || summary.Delivered != 1 {
+		t.Fatalf("%+v", summary)
+	}
+}
+
+func TestEntriesThatWaitedTooLongAreGivenUpAndSettledOnesRemoved(t *testing.T) {
+	d := newDrained(t, func(settings *transmitter.OutboxSettings) {
+		settings.PendingMaxAge, settings.DeliveredRetention, settings.DeadLetterRetention = time.Hour, 10*time.Minute, 24*time.Hour
+	}, transmitter.OutboxListener{})
+	d.queue("a", "delivered")
+	d.drainer.Tick(ctx)
+	d.queue("a", "waits")
+	d.handler.results["waits"] = []transmitter.OutboxResult{transmitter.DeferFor(100*time.Hour, "later")}
+	d.drainer.Tick(ctx)
+	if _, err := d.store.Hold(ctx, transmitter.OutboxOwner{Kind: "test", Issuer: issuer, Name: "b"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	d.clock.Advance(61 * time.Minute)
+	summary := d.drainer.Tick(ctx)
+	if summary.Expired != 1 || summary.Purged != 1 || d.entry("a", "waits").DeadLetterCause != transmitter.PendingMaxAge {
+		t.Fatalf("%+v", summary)
+	}
+	if entry, _ := d.store.Find(ctx, transmitter.OutboxOwner{Kind: "test", Issuer: issuer, Name: "a"}, "delivered"); entry != nil {
+		t.Fatalf("%v", entry)
+	}
+	// a dead letter is kept for its retention from when it was given up
+	d.clock.Advance(23 * time.Hour)
+	if summary := d.drainer.Tick(ctx); summary.Purged != 0 {
+		t.Fatalf("%+v", summary)
+	}
+	d.clock.Advance(2 * time.Hour)
+	if summary := d.drainer.Tick(ctx); summary.Purged != 1 {
+		t.Fatalf("%+v", summary)
+	}
+}
+
+func TestDrainerWithoutAHandlerOnlyKeepsTheOutboxTidy(t *testing.T) {
+	clock := newTestClock()
+	store := transmitter.NewInMemoryOutboxStore(clock.Now)
+	settings := transmitter.DefaultOutboxSettings("test")
+	settings.PendingMaxAge = time.Hour
+	drainer, err := transmitter.NewOutboxDrainer(settings, store, transmitter.OutboxDrainerOptions{Clock: clock.Now})
+	if err != nil {
+		t.Fatal(err)
+	}
+	owner := transmitter.OutboxOwner{Kind: "test", Issuer: issuer, Name: "a"}
+	if _, _, err := store.Enqueue(ctx, transmitter.NewOutboxEntry(owner, "1", "event", "payload")); err != nil {
+		t.Fatal(err)
+	}
+	if summary := drainer.Tick(ctx); summary.Claimed != 0 || summary.Expired != 0 {
+		t.Fatalf("%+v", summary)
+	}
+	clock.Advance(2 * time.Hour)
+	if summary := drainer.Tick(ctx); summary.Expired != 1 {
+		t.Fatalf("%+v", summary)
+	}
+}
+
+func TestDrainerForAnIssuerLeavesTheEntriesOfOthers(t *testing.T) {
+	d := newDrained(t, func(settings *transmitter.OutboxSettings) { settings.Issuer = issuer }, transmitter.OutboxListener{})
+	d.queue("a", "1")
+	if _, _, err := d.store.Enqueue(ctx, transmitter.NewOutboxEntry(transmitter.OutboxOwner{Kind: "test", Issuer: "https://other.example", Name: "a"}, "1", "event", "payload")); err != nil {
+		t.Fatal(err)
+	}
+	if summary := d.drainer.Tick(ctx); summary.Delivered != 1 {
+		t.Fatalf("%+v", summary)
+	}
+	counts, _ := d.store.CountByStatus(ctx, "test", "https://other.example")
+	if counts[transmitter.OutboxPending] != 1 {
+		t.Fatalf("%v", counts)
+	}
+}
+
+func TestWakingRunsATickAndAClosedDrainerStaysAsleep(t *testing.T) {
+	d := newDrained(t, nil, transmitter.OutboxListener{})
+	d.queue("a", "1")
+	d.drainer.Wake()
+	deadline := time.Now().Add(5 * time.Second)
+	for len(d.handler.all()) != 1 {
+		if time.Now().After(deadline) {
+			t.Fatal("a drainer that is woken runs a tick")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	d.drainer.Stop(ctx)
+	d.queue("a", "2")
+	d.drainer.Wake()
+	if summary := d.drainer.Tick(ctx); summary.Ran || len(d.handler.all()) != 1 {
+		t.Fatalf("%+v", summary)
+	}
+}
+
+func TestListenerThatThrowsChangesNothing(t *testing.T) {
+	d := newDrained(t, nil, transmitter.OutboxListener{OnDelivered: func(transmitter.OutboxEntry) { panic("listener") },
+		OnTickEnd: func(transmitter.OutboxTickSummary) { panic("listener") }})
+	d.queue("a", "1")
+	d.queue("a", "2")
+	if summary := d.drainer.Tick(ctx); summary.Delivered != 2 {
+		t.Fatalf("%+v", summary)
+	}
+}
+
+// SsfOutboxBackoffTests
+
+func TestBackoffWithoutAttemptsOrDelaysIsRefused(t *testing.T) {
+	for _, change := range []func(settings *transmitter.OutboxSettings){
+		func(settings *transmitter.OutboxSettings) { settings.Backoff.MaxAttempts = 0 },
+		func(settings *transmitter.OutboxSettings) { settings.Backoff.Delays = nil },
+		func(settings *transmitter.OutboxSettings) { settings.Backoff.Delays = []time.Duration{-time.Second} },
+		func(settings *transmitter.OutboxSettings) { settings.BatchSize = 0 },
+		func(settings *transmitter.OutboxSettings) { settings.Kind = "" },
+		// the tick budget has to be shorter than the lease
+		func(settings *transmitter.OutboxSettings) { settings.TickBudget = settings.ClaimLease },
+	} {
+		settings := transmitter.DefaultOutboxSettings("test")
+		change(&settings)
+		if settings.Validate() == nil {
+			t.Fatalf("%+v", settings)
+		}
+	}
+}
+
+func TestDelaysFollowTheAttemptsAndTheLastOneRepeats(t *testing.T) {
+	backoff := transmitter.OutboxBackoff{MaxAttempts: 5, Delays: []time.Duration{time.Second, time.Minute}}
+	if backoff.DelayAfter(0) != time.Second || backoff.DelayAfter(1) != time.Second || backoff.DelayAfter(2) != time.Minute || backoff.DelayAfter(9) != time.Minute ||
+		backoff.IsExhausted(4) || !backoff.IsExhausted(5) || backoff.MaxRetryDuration() != time.Second+3*time.Minute {
+		t.Fatal(backoff.MaxRetryDuration())
+	}
+	// entries may wait longer than the default backoff takes
+	settings := transmitter.DefaultOutboxSettings(transmitter.OutboxPush)
+	if settings.Backoff.MaxAttempts != 8 || settings.Backoff.MaxRetryDuration() >= settings.PendingMaxAge || settings.Validate() != nil {
+		t.Fatal(settings.Backoff.MaxRetryDuration())
+	}
+}
