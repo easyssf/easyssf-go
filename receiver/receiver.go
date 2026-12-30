@@ -557,9 +557,10 @@ func eventActionHandlers(config Config, o *options, log *slog.Logger) (*SessionT
 		defaults := map[string]string{eventtypes.CaepSessionRevoked: ActionTerminateSession, eventtypes.CaepCredentialChange: ActionLogoutUser}
 		for _, eventType := range eventTypes {
 			if name := resolved[eventType]; sessionActions[name] != nil && actions[name] == nil && defaults[eventType] != name {
-				orDiscard(log).Warn("easyssf.receiver.event-actions maps an event type to an action for the local sessions: there are none here, "+
-					"so the event does nothing. It needs easyssf.receiver.session-termination.enabled and a SessionTerminator "+
-					"(WithSessionTerminator); or map it to log, to an action of the application, or to ignore",
+				orDiscard(log).Warn("easyssf.receiver.event-actions maps an event type to an action for the local sessions, which is not "+
+					"applied: there are none here. It needs easyssf.receiver.session-termination.enabled and a SessionTerminator "+
+					"(WithSessionTerminator); or map it to log, to an action of the application, or to ignore. Other handlers see the "+
+					"event whatever it is mapped to",
 					"event", eventtypes.AliasOf(eventType), "action", name)
 			}
 		}
@@ -575,13 +576,15 @@ func eventActionHandlers(config Config, o *options, log *slog.Logger) (*SessionT
 	return sessions, handler, nil
 }
 
-// logAction is the action log: the event and its subject are logged, nothing changes.
+// logAction is the action log: the event and its subject are logged, and the action does
+// nothing else itself. Other handlers still see the event: token revocation acts on a session
+// revoked event whatever this action is mapped to.
 type logAction struct{ log *slog.Logger }
 
 func (logAction) Name() string { return ActionLog }
 
 func (a logAction) Apply(_ context.Context, event ssf.Event, set *Context) error {
-	a.log.Info("event logged, nothing was changed", "event", ssf.EventAlias(event), "jti", set.EventToken().JTI(),
+	a.log.Info("event logged by the action log", "event", ssf.EventAlias(event), "jti", set.EventToken().JTI(),
 		"transmitter", set.EventToken().Issuer(), "subject", set.SubjectFor(event.EventType()).Raw())
 	return nil
 }

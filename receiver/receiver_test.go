@@ -414,7 +414,7 @@ func TestEventActionsAreAppliedWithoutSessionTermination(t *testing.T) {
 	}
 	// an action for the sessions that cannot be applied is worth a word when the receiver starts:
 	// for what the configuration names, not for what a default says
-	if !strings.Contains(log.String(), "so the event does nothing") || !strings.Contains(log.String(), "event=RiscAccountDisabled action=logout-user") ||
+	if !strings.Contains(log.String(), "which is not applied") || !strings.Contains(log.String(), "event=RiscAccountDisabled action=logout-user") ||
 		strings.Contains(log.String(), "event=CaepSessionRevoked") {
 		t.Fatalf("no warning: %s", log.String())
 	}
