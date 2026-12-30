@@ -138,7 +138,13 @@ func run() error {
 			InitiatingEntity(ssf.InitiatingEntityUser))
 	})
 	mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
-		health := map[string]any{"issuer": tx.Issuer()}
+		// whether the outbox can be reached, which is asked of the database every ten seconds
+		// at most, and what it holds
+		if failure := tx.Health().Failure(r.Context()); failure != nil {
+			answer(w, http.StatusServiceUnavailable, map[string]any{"issuer": tx.Issuer(), "status": "down", "outbox": failure.Error()})
+			return
+		}
+		health := map[string]any{"issuer": tx.Issuer(), "status": "up"}
 		for _, kind := range []string{transmitter.OutboxPush, transmitter.OutboxPoll} {
 			counts, err := tx.Outbox().Counts(r.Context(), kind)
 			if err != nil {
