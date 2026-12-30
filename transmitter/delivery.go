@@ -23,7 +23,28 @@ import (
 // section 8.1.5).
 var statusIndependent = []string{eventtypes.SSFStreamUpdated}
 
-func isStatusIndependent(eventType string) bool { return oneOf(statusIndependent, eventType) }
+// StatusIndependentEventTypes gives the event types a stream gets also while it is paused or
+// disabled: the stream updated event, and a verification event where the registration of its
+// receiver says so (ReceiverRegistration.VerificationRegardlessOfStatus). It is asked for a
+// stream that is not enabled, and for a SET that was queued before its stream was last
+// disabled. Nil is the stream updated event alone.
+type StatusIndependentEventTypes func(ctx context.Context, stream *EventStream) ([]string, error)
+
+func (f StatusIndependentEventTypes) of(ctx context.Context, stream *EventStream) ([]string, error) {
+	if f == nil {
+		return statusIndependent, nil
+	}
+	return f(ctx, stream)
+}
+
+// StatusIndependentEventTypesOf are the event types a stream gets whatever its status: the
+// stream updated event, and the verification event if it is sent regardless of the status.
+func StatusIndependentEventTypesOf(verificationRegardlessOfStatus bool) []string {
+	if verificationRegardlessOfStatus {
+		return []string{eventtypes.SSFStreamUpdated, eventtypes.SSFStreamVerification}
+	}
+	return statusIndependent
+}
 
 // OutboxOwnerOf is who owns the entries of a stream: the stream itself, for the kind that is
 // its delivery method.
@@ -58,6 +79,9 @@ type OutboxSETDeliveryOptions struct {
 	// now, and the rules may have changed. A SET for an endpoint that is refused is given up.
 	// Every endpoint is pushed to if nil.
 	PushEndpointRefusal func(ctx context.Context, stream *EventStream) string
+	// StatusIndependent gives the event types a stream gets also while it is paused or
+	// disabled; the stream updated event if nil.
+	StatusIndependent StatusIndependentEventTypes
 	// SecretStore is where the header a receiver wants on its pushes is kept, asked right
 	// before every push; PlainSecrets by default.
 	SecretStore SecretStore
@@ -84,6 +108,7 @@ type OutboxSETDeliveryOptions struct {
 // for a disabled or deleted one is removed (SSF 1.0, section 8.1.2).
 type OutboxSETDelivery struct {
 	store       OutboxStore
+	whatever    StatusIndependentEventTypes
 	pushDrainer *OutboxDrainer
 	pollDrainer *OutboxDrainer
 	clock       Clock
@@ -117,7 +142,7 @@ func NewOutboxSETDelivery(streamStore StreamStore, options OutboxSETDeliveryOpti
 	if pushSettings.Kind != OutboxPush || pollSettings.Kind != OutboxPoll {
 		return nil, errors.New("the settings of the outbox have to be for the kinds ssf-push and ssf-poll")
 	}
-	delivery := &OutboxSETDelivery{store: options.Store, clock: options.Clock}
+	delivery := &OutboxSETDelivery{store: options.Store, clock: options.Clock, whatever: options.StatusIndependent}
 	drainerOptions := OutboxDrainerOptions{Lock: options.Lock, Listener: options.Listener, Execute: options.Execute, Clock: options.Clock, Log: options.Log}
 	var err error
 	if delivery.pollDrainer, err = NewOutboxDrainer(pollSettings, options.Store, drainerOptions); err != nil {
@@ -129,7 +154,7 @@ func NewOutboxSETDelivery(streamStore StreamStore, options OutboxSETDeliveryOpti
 			pusher = NewHTTPSETPusher(nil)
 		}
 		drainerOptions.Handler = &PushDeliveryHandler{StreamStore: streamStore, Pusher: pusher, PushEndpointRefusal: options.PushEndpointRefusal,
-			SecretStore: options.SecretStore}
+			SecretStore: options.SecretStore, StatusIndependent: options.StatusIndependent}
 		if delivery.pushDrainer, err = NewOutboxDrainer(pushSettings, options.Store, drainerOptions); err != nil {
 			return nil, err
 		}
@@ -170,7 +195,14 @@ func (d *OutboxSETDelivery) PollDrainer() *OutboxDrainer { return d.pollDrainer 
 func (d *OutboxSETDelivery) Deliver(ctx context.Context, stream *EventStream, jti, eventType, encodedSET string, delay time.Duration) (bool, error) {
 	// whether the SET goes out now: the event that tells of a status does whatever the status
 	// is (SSF 1.0, section 8.1.5); anything else waits for a paused stream to be enabled
-	due := stream.IsEnabled() || isStatusIndependent(eventType)
+	due := stream.IsEnabled()
+	if !due {
+		types, err := d.whatever.of(ctx, stream)
+		if err != nil {
+			return false, err
+		}
+		due = oneOf(types, eventType)
+	}
 	if !stream.IsPush() || delay < 0 {
 		delay = 0
 	}
@@ -225,12 +257,19 @@ func (d *OutboxSETDelivery) StreamChanged(ctx context.Context, stream *EventStre
 	if _, err := d.store.ChangeKind(ctx, owner.WithKind(other), owner.Kind); err != nil {
 		return err
 	}
+	var types []string
+	if !stream.IsEnabled() {
+		var err error
+		if types, err = d.whatever.of(ctx, stream); err != nil {
+			return err
+		}
+	}
 	switch {
 	case stream.IsDisabled():
 		// a disabled stream keeps nothing (SSF 1.0, section 8.1.2), but for what tells its
 		// receiver that it is disabled: this is called for every change of the stream, and
 		// that event may not have been fetched yet
-		_, err := d.store.DiscardQueued(ctx, owner, statusIndependent)
+		_, err := d.store.DiscardQueued(ctx, owner, types)
 		return err
 	case stream.IsEnabled():
 		if _, err := d.store.Release(ctx, owner); err != nil {
@@ -242,7 +281,7 @@ func (d *OutboxSETDelivery) StreamChanged(ctx context.Context, stream *EventStre
 		return nil
 	default:
 		// the same for a paused stream: the event that says so stays due
-		_, err := d.store.Hold(ctx, owner, statusIndependent)
+		_, err := d.store.Hold(ctx, owner, types)
 		return err
 	}
 }
@@ -455,6 +494,9 @@ type PushDeliveryHandler struct {
 	// SecretStore is where the header a receiver wants on its pushes is kept; the header is
 	// the one kept with the stream if nil. A push whose header cannot be had is tried again.
 	SecretStore SecretStore
+	// StatusIndependent gives the event types a stream gets also while it is paused or
+	// disabled; the stream updated event if nil.
+	StatusIndependent StatusIndependentEventTypes
 }
 
 // Kind implements OutboxDeliveryHandler.
@@ -469,9 +511,19 @@ func (h *PushDeliveryHandler) Prepare(ctx context.Context, entry OutboxEntry) (O
 	if stream == nil || (entry.Container != "" && entry.Container != stream.Receiver) {
 		return Settled(OrphanedEntry("the stream is gone")), nil
 	}
-	// the event that tells of a status goes to a paused and a disabled stream too
+	// the event that tells of a status goes to a paused and a disabled stream too, and so
+	// does a verification event where the registration of the receiver says so. Which events
+	// those are is asked when it matters only: for a stream that is not enabled, and for a SET
+	// that was queued before its stream was last disabled
 	earlier := isOfAnEarlierGeneration(entry, stream.Metadata.Generation)
-	whatever := (!stream.IsEnabled() || earlier) && isStatusIndependent(entry.Type)
+	whatever := false
+	if !stream.IsEnabled() || earlier {
+		types, err := h.StatusIndependent.of(ctx, stream)
+		if err != nil {
+			return nil, err
+		}
+		whatever = oneOf(types, entry.Type)
+	}
 	aboutStatus := !stream.IsEnabled() && whatever
 	switch {
 	case stream.IsDisabled() && !aboutStatus:
@@ -527,6 +579,10 @@ const maxPollReads = 4
 //
 // It reads the entries of the kind OutboxPoll that OutboxSETDelivery wrote for the stream.
 type PollService struct {
+	// StatusIndependent gives the event types a stream hands out also while it is paused or
+	// disabled; the stream updated event if nil.
+	StatusIndependent StatusIndependentEventTypes
+
 	settings Settings
 	streams  *StreamService
 	store    OutboxStore
@@ -632,19 +688,43 @@ func (p *PollService) Poll(ctx context.Context, receiver, streamID string, reque
 			// pushed to by now: what waited went that way with the change
 			break
 		}
+		// asked when it matters only, and once: it may take a look at the registration of
+		// the receiver
+		var types []string
+		whatever := func(eventType string) (bool, error) {
+			if types == nil {
+				if types, err = p.StatusIndependent.of(ctx, now); err != nil {
+					return false, err
+				}
+			}
+			return oneOf(types, eventType), nil
+		}
 		var earlier []string
 		for _, entry := range pending {
 			// never what was queued for the stream as it was before it was last disabled, by
 			// a publisher that had read it before: that is dropped
-			if isOfAnEarlierGeneration(entry, now.Metadata.Generation) && !isStatusIndependent(entry.Type) {
-				earlier = append(earlier, entry.ID)
-				continue
+			if isOfAnEarlierGeneration(entry, now.Metadata.Generation) {
+				independent, err := whatever(entry.Type)
+				if err != nil {
+					return nil, err
+				}
+				if !independent {
+					earlier = append(earlier, entry.ID)
+					continue
+				}
 			}
 			// a stream that is paused or disabled hands out the event that says so (SSF 1.0,
 			// section 8.1.5) and nothing else; what else waits for it is held
-			if now.IsEnabled() || isStatusIndependent(entry.Type) {
-				sets[entry.CorrelationID] = entry.Payload
+			if !now.IsEnabled() {
+				independent, err := whatever(entry.Type)
+				if err != nil {
+					return nil, err
+				}
+				if !independent {
+					continue
+				}
 			}
+			sets[entry.CorrelationID] = entry.Payload
 		}
 		if len(earlier) == 0 {
 			break

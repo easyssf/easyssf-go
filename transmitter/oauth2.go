@@ -168,9 +168,22 @@ type AccessTokenSource interface {
 // a key (DPoP, RFC 9449, cnf.jkt) with the DPoP scheme and a proof for the request, which a
 // DPoPProofVerifier verifies. A token bound in a way that is not known here is refused, and so
 // is one bound to a key where there is no such verifier.
+//
+// Which receiver the client is says its AccessTokenSource, or its ReceiverRegistration where
+// there is a store of them: it gives the receiver its name and limits what it may do.
 type AccessTokenAuthenticator struct {
 	source   AccessTokenSource
 	settings OAuth2Settings
+	// Registrations is where receivers are registered, nowhere if nil. A receiver that is
+	// registered at the transmitter that is called has at most the access of its
+	// registration. A token whose source names no receiver is one of the receiver that is
+	// registered with its client, under the name of that registration; a client that is not
+	// registered is a receiver of its client identifier, with what its token allows.
+	Registrations ReceiverRegistrationStore
+	// ConfiguredClientsOnly says whether only the clients that are registered as receivers
+	// may call the transmitter, for tokens whose source names no receiver. A token of another
+	// client, with whatever scopes, is then a good token that is not for the transmitter.
+	ConfiguredClientsOnly bool
 	// DPoP verifies the DPoP proof of a request (RFC 9449). Without it, which is the default,
 	// a token that is bound to a key is refused.
 	DPoP DPoPProofVerifier
@@ -218,11 +231,37 @@ func (a *AccessTokenAuthenticator) Authenticate(ctx context.Context, request Aut
 	case accessToken.HasScope(a.settings.ReadScope):
 		access = AccessRead
 	}
-	receiver := accessToken.Receiver
-	if receiver == "" {
-		receiver = accessToken.ClientID
+	registration, err := a.registration(ctx, accessToken, request)
+	if err != nil {
+		// nobody is let in on an answer that did not come
+		orDiscard(a.Log).Warn("Could not read the registration of a receiver", "transmitter", request.Issuer, "error", err)
+		return RejectedCredentials(), nil
 	}
-	return Authenticated(receiver, access), nil
+	if registration == nil {
+		if accessToken.Receiver != "" {
+			return Authenticated(accessToken.Receiver, access), nil
+		}
+		if a.ConfiguredClientsOnly {
+			access = AccessNone
+		}
+		return Authenticated(accessToken.ClientID, access), nil
+	}
+	// the less of what the token and the registration allow
+	return Authenticated(registration.Name, min(access, registration.Access)), nil
+}
+
+// registration is the registration of the receiver the client of the token is: the one of the
+// receiver its source names, or the one with that client at the transmitter that is called. A
+// client identifier is unique for its authorization server only, which is why a source that
+// knows the receiver says so.
+func (a *AccessTokenAuthenticator) registration(ctx context.Context, token *AccessToken, request AuthenticationRequest) (*ReceiverRegistration, error) {
+	if a.Registrations == nil {
+		return nil, nil
+	}
+	if token.Receiver != "" {
+		return a.Registrations.FindByName(ctx, request.Issuer, token.Receiver)
+	}
+	return a.Registrations.FindByClientID(ctx, request.Issuer, token.ClientID)
 }
 
 // isPresentedByItsHolder is RFC 8705, section 3 and RFC 9449, section 7.1: a token that names

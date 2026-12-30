@@ -470,26 +470,42 @@ func (PlainSecrets) Delete(context.Context, SecretContext, string) error { retur
 // quickly, and again right before every push: a host name may lead somewhere else than it did
 // when the stream was created, and the rules may have changed. A SET for an endpoint that is
 // refused then is given up, where whoever operates the transmitter finds it.
-type PushEndpointPolicy func(ctx context.Context, endpoint *url.URL, settings Settings, receiver string) (refusal string)
+type PushEndpointPolicy func(ctx context.Context, endpoint *url.URL, of PushEndpointContext) (refusal string)
+
+// PushEndpointContext is whose push endpoint a PushEndpointPolicy is asked about.
+type PushEndpointContext struct {
+	// Settings are the settings of the transmitter.
+	Settings Settings
+	// Receiver is the name of the receiver the stream is of.
+	Receiver string
+	// Registration is what the transmitter knows of the receiver, nil for one that is not
+	// registered.
+	Registration *ReceiverRegistration
+}
 
 // And is a policy that allows what both allow, and refuses with the reason of the first that
 // refuses.
 func (p PushEndpointPolicy) And(next PushEndpointPolicy) PushEndpointPolicy {
-	return func(ctx context.Context, endpoint *url.URL, settings Settings, receiver string) string {
-		if refusal := p(ctx, endpoint, settings, receiver); refusal != "" {
+	return func(ctx context.Context, endpoint *url.URL, of PushEndpointContext) string {
+		if refusal := p(ctx, endpoint, of); refusal != "" {
 			return refusal
 		}
-		return next(ctx, endpoint, settings, receiver)
+		return next(ctx, endpoint, of)
 	}
 }
 
 // StandardPushEndpointPolicy is the rule of the library: nothing but https (RFC 8935, section
 // 5.1), unless the settings name http URLs the transmitter pushes to
-// (Settings.AllowsPushEndpoint).
+// (Settings.AllowsPushEndpoint), and of those URLs the ones the registration of the receiver
+// allows (ReceiverRegistration.AllowsPushEndpoint), which is every one if it names none.
 func StandardPushEndpointPolicy() PushEndpointPolicy {
-	return func(_ context.Context, endpoint *url.URL, settings Settings, _ string) string {
-		if !settings.AllowsPushEndpoint(endpoint) {
+	return func(_ context.Context, endpoint *url.URL, of PushEndpointContext) string {
+		if !of.Settings.AllowsPushEndpoint(endpoint) {
 			return "delivery.endpoint_url must be an https URL"
+		}
+		// of all the places it could push to, the ones this receiver may name
+		if of.Registration != nil && !of.Registration.AllowsPushEndpoint(endpoint) {
+			return "delivery.endpoint_url is not one this receiver may use"
 		}
 		return ""
 	}
@@ -527,7 +543,7 @@ func PublicAddressesOnly(resolver func(ctx context.Context, host string) []net.I
 			return ips
 		}
 	}
-	return func(ctx context.Context, endpoint *url.URL, _ Settings, _ string) string {
+	return func(ctx context.Context, endpoint *url.URL, _ PushEndpointContext) string {
 		host := endpoint.Hostname()
 		addresses := []net.IP{net.ParseIP(host)}
 		if addresses[0] == nil {

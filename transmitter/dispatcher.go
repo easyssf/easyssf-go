@@ -92,6 +92,9 @@ type DispatcherOptions struct {
 	MaxSETSize int
 	// Lock is the lock the stream service changes the streams under, LocalLock by default.
 	Lock Lock
+	// StatusIndependent gives the event types a stream gets also while it is disabled; the
+	// stream updated event if nil.
+	StatusIndependent StatusIndependentEventTypes
 	// Clock tells the time, for the iat of the SETs.
 	Clock Clock
 	// NewID makes the jti of a SET and the txn of an event, a random UUID by default.
@@ -218,9 +221,16 @@ func (d *Dispatcher) Publish(ctx context.Context, eventType string, subject *ssf
 // and whatever the filter says.
 func (d *Dispatcher) Dispatch(ctx context.Context, stream *EventStream, eventType string, subjectID, payload ssf.Claims, delay time.Duration) (string, error) {
 	resolved := eventtypes.Resolve(eventType)
-	// a disabled stream gets nothing, but for the event that says it was disabled
-	if stream.IsDisabled() && resolved != eventtypes.SSFStreamUpdated {
-		return "", nil
+	// a disabled stream gets nothing, but for the event that says it was disabled and a
+	// verification event that is sent whatever the status
+	if stream.IsDisabled() {
+		types, err := d.options.StatusIndependent.of(ctx, stream)
+		if err != nil {
+			return "", err
+		}
+		if !oneOf(types, resolved) {
+			return "", nil
+		}
 	}
 	return d.enqueue(ctx, stream, resolved, subjectID, payload, d.options.NewID(), "", delay)
 }

@@ -57,6 +57,13 @@ type StreamServiceOptions struct {
 	// PushEndpointPolicy says where the transmitter pushes, StandardPushEndpointPolicy by
 	// default.
 	PushEndpointPolicy PushEndpointPolicy
+	// ReceiverRegistrations is what the transmitter knows of its receivers, nothing by
+	// default.
+	ReceiverRegistrations ReceiverRegistrationStore
+	// InactivityTimeoutSeen is told of the inactivity timeout of a receiver that has one of
+	// its own, when a stream of it is used: for what looks for inactive streams by the clock,
+	// which a transmitter without a timeout for all receivers does not do until then.
+	InactivityTimeoutSeen func(timeout time.Duration)
 	// SecretStore keeps the Authorization header of a push, PlainSecrets by default.
 	SecretStore SecretStore
 	// Lock is the lock the streams are changed under, LocalLock by default.
@@ -115,6 +122,9 @@ func NewStreamService(settings Settings, dispatcher StreamDispatch, options Stre
 	}
 	if options.PushEndpointPolicy == nil {
 		options.PushEndpointPolicy = StandardPushEndpointPolicy()
+	}
+	if options.ReceiverRegistrations == nil {
+		options.ReceiverRegistrations = NewInMemoryReceiverRegistrationStore()
 	}
 	if options.SecretStore == nil {
 		options.SecretStore = PlainSecrets{}
@@ -223,7 +233,10 @@ func (s *StreamService) find(ctx context.Context, receiver, streamID string) (*E
 // was written last at the earliest, so that a receiver that polls every second does not make
 // the store write every second; and not at all without a timeout.
 func (s *StreamService) seen(ctx context.Context, stream *EventStream) error {
-	timeout := s.settings.InactivityTimeout
+	timeout, err := s.inactivityTimeout(ctx, stream.Receiver)
+	if err != nil {
+		return err
+	}
 	if timeout <= 0 {
 		return nil
 	}
@@ -316,10 +329,70 @@ func (s *StreamService) CreateStream(ctx context.Context, receiver string, reque
 	if err != nil {
 		return nil, err
 	}
-	if s.settings.VerifyStreamAfterCreation {
+	verifies := s.settings.VerifyStreamAfterCreation
+	if registration, err := s.registration(ctx, receiver); err != nil {
+		// the stream is there whether this works or not
+		s.log.Warn("Could not read the registration of a receiver", "receiver", receiver, "error", err)
+	} else if registration != nil && registration.VerifyStreamAfterCreation != nil {
+		verifies = *registration.VerifyStreamAfterCreation
+	}
+	if verifies {
 		s.verifyAfterCreation(ctx, stream)
 	}
 	return stream.Configuration, nil
+}
+
+// registration is what the transmitter knows of the receiver, nil for one that is not
+// registered and gets what every receiver gets.
+func (s *StreamService) registration(ctx context.Context, receiver string) (*ReceiverRegistration, error) {
+	return s.options.ReceiverRegistrations.FindByName(ctx, s.settings.Issuer, receiver)
+}
+
+// ReceiverRegistration is what the transmitter knows of a receiver, nil for one that is not
+// registered.
+func (s *StreamService) ReceiverRegistration(ctx context.Context, receiver string) (*ReceiverRegistration, error) {
+	return s.registration(ctx, receiver)
+}
+
+// inactivityTimeout is after how long without activity a stream of the receiver expires: what
+// its registration says, 0 there for never, or what the transmitter says for all receivers; 0
+// for none.
+func (s *StreamService) inactivityTimeout(ctx context.Context, receiver string) (time.Duration, error) {
+	registration, err := s.registration(ctx, receiver)
+	if err != nil {
+		return 0, err
+	}
+	if registration != nil && registration.InactivityTimeout != nil {
+		if own := *registration.InactivityTimeout; own > 0 && s.options.InactivityTimeoutSeen != nil {
+			s.options.InactivityTimeoutSeen(own)
+		}
+		return *registration.InactivityTimeout, nil
+	}
+	return s.settings.InactivityTimeout, nil
+}
+
+// minVerificationInterval is the interval of the receiver if its registration has one, else
+// the one of the transmitter.
+func (s *StreamService) minVerificationInterval(ctx context.Context, receiver string) (time.Duration, error) {
+	registration, err := s.registration(ctx, receiver)
+	if err != nil {
+		return 0, err
+	}
+	if registration != nil && registration.MinVerificationInterval != nil {
+		return *registration.MinVerificationInterval, nil
+	}
+	return s.settings.MinVerificationInterval, nil
+}
+
+// sendsVerification reports whether a verification event is sent to the stream as it is: to a
+// disabled one only if the registration of its receiver says so
+// (ReceiverRegistration.VerificationRegardlessOfStatus).
+func (s *StreamService) sendsVerification(ctx context.Context, stream *EventStream) (bool, error) {
+	if !stream.IsDisabled() {
+		return true, nil
+	}
+	registration, err := s.registration(ctx, stream.Receiver)
+	return registration != nil && registration.VerificationRegardlessOfStatus, err
 }
 
 func (s *StreamService) createLocked(ctx context.Context, receiver string, request *ssf.StreamRequest) (stream *EventStream, err error) {
@@ -338,19 +411,28 @@ func (s *StreamService) createLocked(ctx context.Context, receiver string, reque
 		}
 		request = withAuthorizationHeader(request, reference)
 	}
-	configuration, err := s.configuration(streamID, receiver, request, nil)
+	configuration, err := s.configuration(ctx, streamID, receiver, request, nil)
 	if err != nil {
 		return nil, err
 	}
 	if err := s.checkOtherStreams(ctx, receiver, configuration, true); err != nil {
 		return nil, err
 	}
+	// enabled, unless the registration of the receiver says how its streams start
+	status := ssf.StateEnabled
+	registration, err := s.registration(ctx, receiver)
+	if err != nil {
+		return nil, err
+	}
+	if registration != nil && registration.DefaultStreamStatus != "" {
+		status = registration.DefaultStreamStatus
+	}
 	stream = &EventStream{Receiver: receiver, Configuration: configuration, Request: request,
-		Status: statusOf(streamID, ssf.StateEnabled, ""), Metadata: NewStreamMetadata(s.options.Clock())}
+		Status: statusOf(streamID, status, ""), Metadata: NewStreamMetadata(s.options.Clock())}
 	if err := s.options.StreamStore.Save(ctx, stream); err != nil {
 		return nil, err
 	}
-	s.log.Info("Created stream", "stream", streamID, "receiver", receiver, "delivery", configuration.DeliveryMethodURI())
+	s.log.Info("Created stream", "stream", streamID, "receiver", receiver, "delivery", configuration.DeliveryMethodURI(), "status", string(status))
 	return stream, nil
 }
 
@@ -436,7 +518,7 @@ func (s *StreamService) changeLocked(ctx context.Context, receiver, streamID str
 			supplied = withAuthorizationHeader(supplied, reference)
 		}
 	}
-	configuration, err := s.configuration(stream.StreamID(), receiver, supplied, nil)
+	configuration, err := s.configuration(ctx, stream.StreamID(), receiver, supplied, nil)
 	if err != nil {
 		return nil, of, replaced, reference, err
 	}
@@ -495,7 +577,7 @@ func (s *StreamService) DeleteStream(ctx context.Context, receiver, streamID str
 		return err
 	}
 	for _, other := range others {
-		alone, err := s.configuration(other.StreamID(), receiver, other.Request, nil)
+		alone, err := s.configuration(ctx, other.StreamID(), receiver, other.Request, nil)
 		if err != nil {
 			return err
 		}
@@ -670,7 +752,11 @@ func (s *StreamService) RequestVerification(ctx context.Context, receiver, strea
 	}
 	// a disabled stream gets no verification event, and the request is not counted for the
 	// interval either: nothing was sent that the receiver could ask for too often
-	if stream.IsDisabled() {
+	sends, err := s.sendsVerification(ctx, stream)
+	if err != nil {
+		return err
+	}
+	if !sends {
 		s.log.Debug("SsfStreamVerification: requested for a stream that is disabled and gets none", "stream", streamID)
 		return nil
 	}
@@ -699,7 +785,10 @@ func (s *StreamService) RequestVerification(ctx context.Context, receiver, strea
 // sections 8.1.1 and 8.1.4.2). When it asked last is noted at the stream, where every instance
 // of the application finds it. What the transmitter sends by itself does not count.
 func (s *StreamService) allowVerification(ctx context.Context, receiver, streamID string) (*EventStream, error) {
-	interval := s.settings.MinVerificationInterval
+	interval, err := s.minVerificationInterval(ctx, receiver)
+	if err != nil {
+		return nil, err
+	}
 	if interval <= 0 {
 		return s.EventStream(ctx, receiver, streamID)
 	}
@@ -774,23 +863,28 @@ func (s *StreamService) Delete(ctx context.Context, streamID string) error {
 }
 
 // ExpireInactiveStreams pauses, disables or deletes the streams whose receiver was not seen
-// for the inactivity timeout of the transmitter (SSF 1.0, section 8.1.1, inactivity_timeout),
-// as its settings say. A stream that is paused or disabled for it is told so with a stream
+// for the inactivity timeout of the transmitter, or the one of their receiver where its
+// registration names one (SSF 1.0, section 8.1.1, inactivity_timeout), as its settings say. A stream that is paused or disabled for it is told so with a stream
 // updated event, as the specification asks. A transmitter runs this by itself, every so often;
 // it does nothing without a timeout. It returns the streams it acted on, as they were.
 func (s *StreamService) ExpireInactiveStreams(ctx context.Context) ([]*EventStream, error) {
-	timeout := s.settings.InactivityTimeout
-	if timeout <= 0 {
-		return nil, nil
-	}
 	streams, err := s.options.StreamStore.FindAll(ctx, s.settings.Issuer)
 	if err != nil {
 		return nil, err
 	}
 	now := s.options.Clock()
 	var expired []*EventStream
+	// the timeout of each receiver, read once
+	timeouts := map[string]time.Duration{}
 	for _, stream := range streams {
-		if now.Sub(stream.Metadata.LastActivityAt) < timeout {
+		timeout, known := timeouts[stream.Receiver]
+		if !known {
+			if timeout, err = s.inactivityTimeout(ctx, stream.Receiver); err != nil {
+				return expired, err
+			}
+			timeouts[stream.Receiver] = timeout
+		}
+		if timeout <= 0 || now.Sub(stream.Metadata.LastActivityAt) < timeout {
 			continue
 		}
 		reason := fmt.Sprintf("No activity of the receiver for %d seconds", int64(timeout/time.Second))
@@ -928,11 +1022,11 @@ func (s *StreamService) shareEventTypes(ctx context.Context, receiver string, co
 				deliveredNow[eventType] = true
 			}
 		}
-		if changed, err = s.configuration(configuration.StreamID(), receiver, request, delivered); err != nil {
+		if changed, err = s.configuration(ctx, configuration.StreamID(), receiver, request, delivered); err != nil {
 			return nil, err
 		}
 		// and what it gets: what it asks for and the changed stream does not deliver
-		alone, err := s.configuration(other.StreamID(), receiver, other.Request, nil)
+		alone, err := s.configuration(ctx, other.StreamID(), receiver, other.Request, nil)
 		if err != nil {
 			return nil, err
 		}
@@ -943,7 +1037,7 @@ func (s *StreamService) shareEventTypes(ctx context.Context, receiver string, co
 			}
 		}
 		if !sameList(othersNow, other.Configuration.EventsDelivered()) {
-			if other.Configuration, err = s.configuration(other.StreamID(), receiver, other.Request, othersNow); err != nil {
+			if other.Configuration, err = s.configuration(ctx, other.StreamID(), receiver, other.Request, othersNow); err != nil {
 				return nil, err
 			}
 			other.Metadata = other.Metadata.WithUpdatedAt(s.options.Clock())
@@ -966,11 +1060,24 @@ func (s *StreamService) checkDelivery(ctx context.Context, receiver string, requ
 	if delivery == nil {
 		delivery = ssf.PollDelivery()
 	}
+	registration, err := s.registration(ctx, receiver)
+	if err != nil {
+		return err
+	}
+	// what the transmitter offers, and of that what this receiver may ask for
+	methods := s.settings.DeliveryMethods
+	if registration != nil {
+		methods = registration.DeliveryMethodsOutOf(methods)
+	}
 	method, known := delivery.DeliveryMethod()
+	allowed := false
+	for _, offered := range methods {
+		allowed = allowed || offered == method
+	}
 	// the names of the drafts are for receivers of the drafts, which this transmitter has none of
-	if !known || !s.settings.Offers(method) || delivery.HasLegacyMethod() {
-		offered := make([]string, 0, len(s.settings.DeliveryMethods))
-		for _, method := range s.settings.DeliveryMethods {
+	if !known || !allowed || delivery.HasLegacyMethod() {
+		offered := make([]string, 0, len(methods))
+		for _, method := range methods {
 			offered = append(offered, method.URI())
 		}
 		return refused(InvalidRequest, "delivery.method must be one of %v", offered)
@@ -983,7 +1090,8 @@ func (s *StreamService) checkDelivery(ctx context.Context, receiver string, requ
 		return refused(InvalidRequest, "delivery.endpoint_url must be an https URL")
 	}
 	// where the transmitter is willing to push for this receiver
-	if refusal := s.options.PushEndpointPolicy(ctx, endpoint, s.settings, receiver); refusal != "" {
+	of := PushEndpointContext{Settings: s.settings, Receiver: receiver, Registration: registration}
+	if refusal := s.options.PushEndpointPolicy(ctx, endpoint, of); refusal != "" {
 		return refused(InvalidRequest, "%s", refusal)
 	}
 	return nil
@@ -991,7 +1099,27 @@ func (s *StreamService) checkDelivery(ctx context.Context, receiver string, requ
 
 // configuration is the configuration of a stream as its receiver reads it. delivered are the
 // event types the stream delivers, nil for all it asks for that the transmitter supports.
-func (s *StreamService) configuration(streamID, receiver string, request *ssf.StreamRequest, delivered []string) (*ssf.StreamConfiguration, error) {
+func (s *StreamService) configuration(ctx context.Context, streamID, receiver string, request *ssf.StreamRequest, delivered []string) (*ssf.StreamConfiguration, error) {
+	registration, err := s.registration(ctx, receiver)
+	if err != nil {
+		return nil, err
+	}
+	audience, events := s.settings.Audience(receiver), s.settings.EventsSupported
+	if registration != nil {
+		if len(registration.Audience) > 0 {
+			audience = registration.Audience
+		}
+		// of what the transmitter supports, what this receiver may get
+		events = registration.EventsOutOf(events)
+	}
+	inactivityTimeout, err := s.inactivityTimeout(ctx, receiver)
+	if err != nil {
+		return nil, err
+	}
+	minVerificationInterval, err := s.minVerificationInterval(ctx, receiver)
+	if err != nil {
+		return nil, err
+	}
 	delivery := request.Delivery()
 	if delivery == nil {
 		delivery = ssf.PollDelivery()
@@ -1001,15 +1129,15 @@ func (s *StreamService) configuration(streamID, receiver string, request *ssf.St
 		delivery = delivery.WithEndpointURL(s.options.PollEndpoint(streamID))
 	}
 	builder := ssf.NewStreamConfigurationBuilder(request).StreamID(streamID).Issuer(s.settings.Issuer).
-		Audience(s.settings.Audience(receiver)...).EventsSupported(s.settings.EventsSupported...).Delivery(delivery)
+		Audience(audience...).EventsSupported(events...).Delivery(delivery)
 	if delivered != nil {
 		builder.EventsDelivered(delivered...)
 	}
-	if s.settings.InactivityTimeout > 0 {
-		builder.InactivityTimeout(s.settings.InactivityTimeout)
+	if inactivityTimeout > 0 {
+		builder.InactivityTimeout(inactivityTimeout)
 	}
-	if s.settings.MinVerificationInterval > 0 {
-		builder.MinVerificationInterval(s.settings.MinVerificationInterval)
+	if minVerificationInterval > 0 {
+		builder.MinVerificationInterval(minVerificationInterval)
 	}
 	return builder.Build()
 }

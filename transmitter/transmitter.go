@@ -54,6 +54,10 @@ type Options struct {
 	SubjectStore StreamSubjectStore
 	// OutboxStore is where the SETs wait for delivery.
 	OutboxStore OutboxStore
+	// ReceiverRegistrations is where the registrations of receivers are kept: what a receiver
+	// may have of what the transmitter offers. Give the same store to the authenticator that
+	// knows receivers by it (AccessTokenAuthenticator.Registrations).
+	ReceiverRegistrations ReceiverRegistrationStore
 	// Pusher sends a SET to a push endpoint (RFC 8935).
 	Pusher SETPusher
 	// Delivery takes the place of the outbox as a whole: it sees that the signed SETs reach
@@ -121,6 +125,13 @@ type Transmitter struct {
 	cancel  context.CancelFunc
 	stopped bool
 	running sync.WaitGroup
+
+	// the look for streams whose receiver went quiet, started once
+	checkMu      sync.Mutex
+	checkCtx     context.Context //nolint:containedctx // the context of Start, for what is started later
+	checking     bool
+	checkStopped bool
+	seenTimeout  time.Duration
 }
 
 // New builds a transmitter from its settings, its signer and what it works with. settings are
@@ -146,6 +157,9 @@ func New(settings Settings, signer SETSigner, options Options) (*Transmitter, er
 	if options.OutboxStore == nil {
 		options.OutboxStore = NewInMemoryOutboxStore(options.Clock)
 	}
+	if options.ReceiverRegistrations == nil {
+		options.ReceiverRegistrations = NewInMemoryReceiverRegistrationStore()
+	}
 	if options.PushEndpointPolicy == nil {
 		options.PushEndpointPolicy = StandardPushEndpointPolicy()
 	}
@@ -154,6 +168,16 @@ func New(settings Settings, signer SETSigner, options Options) (*Transmitter, er
 	}
 	if options.Lock == nil {
 		options.Lock = LocalLock()
+	}
+	registrations := options.ReceiverRegistrations
+	// the event types a stream gets whatever its status: the stream updated event, and a
+	// verification event where the registration of its receiver says so
+	whatever := func(ctx context.Context, stream *EventStream) ([]string, error) {
+		registration, err := registrations.FindByName(ctx, settings.Issuer, stream.Receiver)
+		if err != nil {
+			return nil, err
+		}
+		return StatusIndependentEventTypesOf(registration != nil && registration.VerificationRegardlessOfStatus), nil
 	}
 	t := &Transmitter{settings: settings, signer: signer, options: options, log: orDiscard(options.Log), delivery: options.Delivery}
 	if t.delivery == nil {
@@ -170,14 +194,20 @@ func New(settings Settings, signer SETSigner, options Options) (*Transmitter, er
 		policy := options.PushEndpointPolicy
 		outbox, err := NewOutboxSETDelivery(options.StreamStore, OutboxSETDeliveryOptions{Store: options.OutboxStore, Pusher: options.Pusher,
 			PushSettings: &pushSettings, PollSettings: &pollSettings, SecretStore: options.SecretStore, Lock: options.Lock,
-			Listener: options.OutboxListener, Execute: options.Execute, Clock: options.Clock, Log: options.Log,
-			// what the policy says of the endpoint of a stream right before a push
+			Listener: options.OutboxListener, Execute: options.Execute, Clock: options.Clock, Log: options.Log, StatusIndependent: whatever,
+			// what the policy says of the endpoint of a stream right before a push, with the
+			// registration of the receiver as it is then
 			PushEndpointRefusal: func(ctx context.Context, stream *EventStream) string {
 				endpoint := stream.Configuration.DeliveryEndpointURL()
 				if endpoint == nil {
 					return ""
 				}
-				return policy(ctx, endpoint, settings, stream.Receiver)
+				registration, err := registrations.FindByName(ctx, settings.Issuer, stream.Receiver)
+				if err != nil {
+					// nothing is pushed for a receiver nothing can be said of
+					return "the registration of the receiver could not be read"
+				}
+				return policy(ctx, endpoint, PushEndpointContext{Settings: settings, Receiver: stream.Receiver, Registration: registration})
 			}})
 		if err != nil {
 			return nil, err
@@ -189,13 +219,15 @@ func New(settings Settings, signer SETSigner, options Options) (*Transmitter, er
 	var err error
 	if t.dispatcher, err = NewDispatcher(settings.Issuer, signer, DispatcherOptions{StreamStore: options.StreamStore, SubjectStore: options.SubjectStore,
 		Delivery: t.delivery, RegisteredSubjectsOnly: settings.DeliversRegisteredSubjectsOnly(), EventFilter: options.EventFilter,
-		MaxSETSize: settings.MaxSETSize, Lock: options.Lock, Clock: options.Clock, Log: options.Log}); err != nil {
+		MaxSETSize: settings.MaxSETSize, Lock: options.Lock, StatusIndependent: whatever, Clock: options.Clock, Log: options.Log}); err != nil {
 		return nil, err
 	}
 	t.streams = NewStreamService(settings, t.dispatcher, StreamServiceOptions{StreamStore: options.StreamStore, SubjectStore: options.SubjectStore,
 		PollEndpoint: t.pollEndpoint, PushEndpointPolicy: options.PushEndpointPolicy, SecretStore: options.SecretStore, Lock: options.Lock,
+		ReceiverRegistrations: registrations, InactivityTimeoutSeen: t.startInactivityCheck,
 		VerificationListener: options.VerificationListener, Clock: options.Clock, Log: options.Log})
 	t.polls = NewPollService(settings, t.streams, options.OutboxStore, options.OutboxListener, options.Log)
+	t.polls.StatusIndependent = whatever
 	return t, nil
 }
 
@@ -230,6 +262,12 @@ func (t *Transmitter) Metadata() *ssf.TransmitterMetadata {
 
 // JWKSet is the JWK Set receivers verify the SETs with, as JSON.
 func (t *Transmitter) JWKSet(ctx context.Context) ([]byte, error) { return t.signer.JWKSet(ctx) }
+
+// ReceiverRegistration is what the transmitter knows of a receiver, nil for one that is not
+// registered.
+func (t *Transmitter) ReceiverRegistration(ctx context.Context, receiver string) (*ReceiverRegistration, error) {
+	return t.options.ReceiverRegistrations.FindByName(ctx, t.settings.Issuer, receiver)
+}
 
 // Streams is the stream management of this transmitter without HTTP: what a receiver reads
 // and changes of its streams, and what the application itself does with the streams of all
@@ -319,27 +357,65 @@ func (t *Transmitter) Start(ctx context.Context) {
 	if err := t.dispatcher.ReconcileStreams(ctx); err != nil {
 		t.log.Warn("Could not read the streams to see what waits for them", "transmitter", t.settings.Issuer, "error", err)
 	}
-	if timeout := t.settings.InactivityTimeout; timeout > 0 {
-		// every tenth of the inactivity timeout, once a minute at least and once a second at
-		// most
-		interval := min(max(timeout/10, time.Second), time.Minute)
-		t.running.Add(1)
-		go func() {
-			defer t.running.Done()
-			ticker := time.NewTicker(interval)
-			defer ticker.Stop()
-			for {
-				select {
-				case <-ctx.Done():
-					return
-				case <-ticker.C:
-					if _, err := t.streams.ExpireInactiveStreams(ctx); err != nil && ctx.Err() == nil {
-						t.log.Warn("Could not look for inactive streams", "transmitter", t.settings.Issuer, "error", err)
-					}
+	// for all receivers, or for one that is registered with a timeout of its own; a receiver
+	// that is registered later starts the look when its stream is used
+	timeout := t.settings.InactivityTimeout
+	registrations, err := t.options.ReceiverRegistrations.FindAll(ctx, t.settings.Issuer)
+	if err != nil {
+		t.log.Warn("Could not read the registrations of the receivers", "transmitter", t.settings.Issuer, "error", err)
+	}
+	for _, registration := range registrations {
+		if own := registration.InactivityTimeout; own != nil && *own > 0 && (timeout <= 0 || *own < timeout) {
+			timeout = *own
+		}
+	}
+	t.checkMu.Lock()
+	t.checkCtx = ctx
+	if seen := t.seenTimeout; seen > 0 && (timeout <= 0 || seen < timeout) {
+		timeout = seen
+	}
+	t.checkMu.Unlock()
+	t.startInactivityCheck(timeout)
+}
+
+// startInactivityCheck looks for streams whose receiver went quiet, every tenth of the
+// inactivity timeout, once a minute at least and once a second at most; nothing for a
+// transmitter without a timeout. It is started once, and with Start at the earliest.
+func (t *Transmitter) startInactivityCheck(timeout time.Duration) {
+	if timeout <= 0 {
+		return
+	}
+	t.checkMu.Lock()
+	defer t.checkMu.Unlock()
+	if t.checking || t.checkStopped {
+		return
+	}
+	ctx := t.checkCtx
+	if ctx == nil {
+		// not started yet: for Start
+		if t.seenTimeout <= 0 || timeout < t.seenTimeout {
+			t.seenTimeout = timeout
+		}
+		return
+	}
+	t.checking = true
+	interval := min(max(timeout/10, time.Second), time.Minute)
+	t.running.Add(1)
+	go func() {
+		defer t.running.Done()
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				if _, err := t.streams.ExpireInactiveStreams(ctx); err != nil && ctx.Err() == nil {
+					t.log.Warn("Could not look for inactive streams", "transmitter", t.settings.Issuer, "error", err)
 				}
 			}
-		}()
-	}
+		}
+	}()
 }
 
 // Stop stops pushing and what else the transmitter does in the background, and waits for it
@@ -351,6 +427,9 @@ func (t *Transmitter) Stop(ctx context.Context) {
 	cancel := t.cancel
 	t.cancel, t.stopped = nil, true
 	t.mu.Unlock()
+	t.checkMu.Lock()
+	t.checkCtx, t.checkStopped = nil, true
+	t.checkMu.Unlock()
 	if cancel != nil {
 		cancel()
 	}
