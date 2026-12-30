@@ -111,17 +111,6 @@ type SchemaUpgrade struct {
 	Statement string
 }
 
-// ValidTablePrefix reports whether a table prefix consists of letters, digits, '_' and '.'
-// only.
-func ValidTablePrefix(prefix string) bool {
-	for _, c := range prefix {
-		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' || c == '.') {
-			return false
-		}
-	}
-	return true
-}
-
 func prefixed(prefix, table string) string {
 	if !ValidTablePrefix(prefix) {
 		panic("sqlstore: the table prefix may only consist of letters, digits, '_' and '.'")
@@ -481,7 +470,7 @@ func RequireStorableIssuer(ops *Operations, issuer, table string) error {
 		return nil
 	}
 	characters := characterCount(issuer)
-	if characters <= MaxIdentifierLength && countsCharacters(ops.dialect.ProductName) {
+	if characters <= MaxIdentifierLength && countsCharacters(ops.Dialect().ProductName) {
 		return nil
 	}
 	counted := ""
@@ -531,29 +520,6 @@ func PredatesMessage(table string, missing []SchemaUpgrade) string {
 	}
 	return fmt.Sprintf("The table %s of the easyssf receiver predates this release and lacks the column(s) [%s]. Run [%s] or the migration scripts in %s",
 		table, strings.Join(columns, ", "), strings.Join(statements, ", "), MigrationLocation)
-}
-
-// Statements splits a script (SchemaSQL, a migration script) into its statements: the comment
-// lines removed, separated at ';', whitespace normalised. A script holds statements that end
-// with a semicolon and comments on lines of their own that start with "--"; no statement holds
-// a semicolon.
-func Statements(script string) []string {
-	var withoutComments strings.Builder
-	for _, line := range strings.Split(script, "\n") {
-		if strings.HasPrefix(strings.TrimSpace(line), "--") {
-			continue
-		}
-		withoutComments.WriteString(line)
-		withoutComments.WriteString("\n")
-	}
-	var statements []string
-	for _, statement := range strings.Split(withoutComments.String(), ";") {
-		normalised := strings.Join(strings.Fields(statement), " ")
-		if normalised != "" {
-			statements = append(statements, normalised)
-		}
-	}
-	return statements
 }
 
 func columnExists(ctx context.Context, ops *Operations, table, column string) bool {

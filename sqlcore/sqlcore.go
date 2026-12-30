@@ -1,30 +1,16 @@
-// Package sqlstore holds the database stores of the easyssf receiver on database/sql: processed
-// SETs, revocations and the acknowledgements a poller owes, in the three tables the Java, .NET
-// and Rust libraries use (EASYSSF_PROCESSED_SET, EASYSSF_REVOCATION, EASYSSF_POLL_ACK), so that
-// applications of any of the four can share one database. A port of easyssf-receiver-jdbc of
-// the Java library and of easyssf-receiver-sqlx of the Rust port.
+// Package sqlcore is the database code a receiver and a transmitter share, on database/sql:
+// Operations runs statements and reads rows, a Dialect says what differs between databases, the
+// Migrator applies numbered schema migrations and notes them in a version table, and Key makes
+// the key of a row. A port of org.easyssf.core.jdbc of easyssf-core for Java; the stores are in
+// receiver/sqlstore and transmitter/sqlstore, which hand these types on under their own names.
 //
-// The stores are plain SQL: ? placeholders in the order of the arguments, VARCHAR and BIGINT,
-// timestamps as milliseconds since the epoch, no vendor syntax; a result limit is applied by
-// reading no further, never with LIMIT. The Dialect rewrites the placeholders for PostgreSQL,
-// which database/sql does not do, and tells a duplicate key from other failures. SQLite
-// (modernc.org/sqlite, no cgo), PostgreSQL (pgx stdlib), MySQL and MariaDB (go-sql-driver) are
-// known; another database gets a Dialect of its own.
-//
-// The tables keep identifiers: the issuer and the jti of a SET, the id of a session, a subject.
-// These are compared exactly, a jti is case-sensitive (RFC 7519, section 4.1.7). The default
-// collations of MySQL and MariaDB compare without regard to case or accents and would take two
-// of them for one, so the stores refuse such a table (RequireExactIdentifiers); Migrate and the
-// scripts schema-mysql.sql and schema-mariadb.sql change it. The schema has versions: Migrate
-// applies the numbered scripts of migration/ and notes them in EASYSSF_SCHEMA_VERSION.
-//
-//	ops := sqlstore.NewOperations(db, sqlstore.PostgreSQL)
-//	stores := sqlstore.NewStores(ops, config)
-//	if err := stores.PrepareTables(ctx); err != nil { ... }   // checks or migrates the tables, per easyssf.receiver.data
-//	cleanup := stores.Cleanup()                               // purges expired rows every data.cleanup-interval
-//	cleanup.Start(ctx)
-//	rcv, err := receiver.New(config, stores.Options()...)
-package sqlstore
+// The statements of the stores are plain SQL: ? placeholders in the order of the arguments,
+// VARCHAR and BIGINT, timestamps as numbers since the epoch, no vendor syntax unless a store
+// says so; a result limit is applied by reading no further. The Dialect rewrites the
+// placeholders for PostgreSQL, which database/sql does not do, and tells a duplicate key from
+// other failures. SQLite (modernc.org/sqlite, no cgo), PostgreSQL (pgx stdlib), MySQL and
+// MariaDB (go-sql-driver) are known; another database gets a Dialect of its own.
+package sqlcore
 
 import (
 	"context"
@@ -79,6 +65,15 @@ func dollar(n int) string { return "$" + strconv.Itoa(n) }
 
 // sqlState is implemented by the errors of pgx (PgError) and others that carry a SQLSTATE.
 type sqlState interface{ SQLState() string }
+
+// SQLState is the SQLSTATE an error of a driver carries, "" if it tells none: for a store that
+// has to tell a deadlock from another failure.
+func SQLState(err error) string {
+	if err == nil {
+		return ""
+	}
+	return stateOf(err)
+}
 
 func stateOf(err error) string {
 	var withState sqlState
@@ -403,5 +398,3 @@ func (o *Operations) TableExists(ctx context.Context, table string) (bool, error
 }
 
 func millis(t time.Time) int64 { return t.UnixMilli() }
-
-func fromMillis(ms int64) time.Time { return time.UnixMilli(ms).UTC() }

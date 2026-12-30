@@ -1,4 +1,4 @@
-package sqlstore
+package sqlcore
 
 import (
 	"crypto/sha256"
@@ -25,7 +25,7 @@ func Key(parts ...string) string {
 	for _, part := range parts {
 		// the length, in UTF-16 code units as Java counts them, keeps ("ab", "c") apart from
 		// ("a", "bc")
-		text.WriteString(strconv.Itoa(utf16Length(part)))
+		text.WriteString(strconv.Itoa(UTF16Length(part)))
 		text.WriteByte(':')
 		text.WriteString(part)
 	}
@@ -42,11 +42,11 @@ func KeyOfText(text string) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// utf16Length is the length of the text in UTF-16 code units, which is how the Java library
+// UTF16Length is the length of the text in UTF-16 code units, which is how the Java library
 // and the VARCHAR columns of most databases count. A surrogate without its pair, which Go keeps
 // as the three bytes its number would have in UTF-8 (internal/wtf8), counts as the one unit it
 // is in Java; any other byte that is not UTF-8 counts as one.
-func utf16Length(text string) int {
+func UTF16Length(text string) int {
 	length := 0
 	for index := 0; index < len(text); {
 		if _, ok := surrogateAt(text, index); ok {
@@ -65,10 +65,10 @@ func utf16Length(text string) int {
 	return length
 }
 
-// characterCount is the length of the text in characters, code points, as PostgreSQL, MySQL
+// CharacterCount is the length of the text in characters, code points, as PostgreSQL, MySQL
 // and MariaDB count a VARCHAR; a surrogate without its pair and any other byte that is not
 // UTF-8 count as one.
-func characterCount(text string) int {
+func CharacterCount(text string) int {
 	count := 0
 	for index := 0; index < len(text); count++ {
 		if _, ok := surrogateAt(text, index); ok {
@@ -93,11 +93,11 @@ func surrogateAt(text string, index int) (uint16, bool) {
 	return 0xD000 | uint16(text[index+1]&0x3F)<<6 | uint16(text[index+2]&0x3F), true
 }
 
-// utf16Units are the UTF-16 code units of the text. A surrogate without its pair is the unit
+// UTF16Units are the UTF-16 code units of the text. A surrogate without its pair is the unit
 // it is in Java. Any other byte that is not UTF-8 becomes the surrogate U+DC80 to U+DCFF that
 // carries it, without a pair: such text is not Unicode, and two that differ in such a byte stay
 // apart, where the replacement character would make them one.
-func utf16Units(text string) []uint16 {
+func UTF16Units(text string) []uint16 {
 	units := make([]uint16, 0, len(text))
 	for index := 0; index < len(text); {
 		if unit, ok := surrogateAt(text, index); ok {
@@ -116,12 +116,12 @@ func utf16Units(text string) []uint16 {
 	return units
 }
 
-// storable makes text for a person, the description of an error, fit for a database: U+0000,
+// Storable makes text for a person, the description of an error, fit for a database: U+0000,
 // which is Unicode but which PostgreSQL takes in no text column, and every byte that is not
 // UTF-8 become U+FFFD, the replacement character (SsfUnicode.storable in Java, where the text
 // that is not Unicode is a surrogate without its pair). Not for an identifier, which would be
 // another one afterwards.
-func storable(text string) string {
+func Storable(text string) string {
 	if utf8.ValidString(text) && !strings.ContainsRune(text, 0) {
 		return text
 	}
@@ -137,11 +137,11 @@ func storable(text string) string {
 	return replaced.String()
 }
 
-// cut cuts text to at most max UTF-16 code units, as the Java library does. Java cuts between
+// Cut cuts text to at most max UTF-16 code units, as the Java library does. Java cuts between
 // code units and replaces half a surrogate pair that is left by U+FFFD; the result here is the
 // same text: a character outside of the Basic Multilingual Plane that does not fit entirely
 // becomes U+FFFD.
-func cut(text string, maxUnits int) string {
+func Cut(text string, maxUnits int) string {
 	units := 0
 	for index, r := range text {
 		width := 1
