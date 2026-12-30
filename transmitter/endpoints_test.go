@@ -2,6 +2,8 @@ package transmitter_test
 
 import (
 	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -48,6 +50,92 @@ func TestHandlesNothingButTheEndpointsOfAKnownTransmitter(t *testing.T) {
 	for _, target := range []string{"https://other.example/streams", issuer + "/tenants/acme/streams", issuer + "/api/users", issuer + "/"} {
 		if answer := callHandler(t, f.endpoints, "GET", target, bearer, nil); answer.status != 404 {
 			t.Fatalf("%s: %d", target, answer.status)
+		}
+	}
+}
+
+// preflight is the request a browser sends before a page of another origin reads a URL.
+func (f *fixture) preflight(target string) transmitter.EndpointResponse {
+	f.t.Helper()
+	return f.endpoints.Handle(ctx, transmitter.EndpointRequest{Method: "OPTIONS", URL: mustURL(f.t, target), Header: http.Header{
+		"Origin": {"https://console.example"}, "Access-Control-Request-Method": {"GET"}, "Access-Control-Request-Headers": {"x-requested-with"}}})
+}
+
+func corsHeaders(header http.Header) []string {
+	var names []string
+	for name := range header {
+		if strings.HasPrefix(name, "Access-Control-") {
+			names = append(names, name)
+		}
+	}
+	return names
+}
+
+func TestEndpointsThatNeedCredentialsPermitNoOtherOrigin(t *testing.T) {
+	f := newFixture(t)
+	streamID := f.createStream(nil)
+	for _, path := range []string{"/streams", "/status", "/verify", "/subjects/add", "/subjects/remove", "/poll/" + url.PathEscape(streamID)} {
+		preflight := f.preflight(issuer + path)
+		if (preflight.Status != 401 && preflight.Status != 405) || len(corsHeaders(preflight.Header)) != 0 {
+			t.Fatalf("%s: %d %v", path, preflight.Status, preflight.Header)
+		}
+		if f.endpoints.PermitsCrossOrigin(ctx, mustURL(t, issuer+path)) {
+			t.Fatalf("%s is read from another origin", path)
+		}
+	}
+	if read := f.call("GET", "/streams", bearer, nil); read.status != 200 || len(corsHeaders(read.header)) != 0 {
+		t.Fatalf("%d %v", read.status, read.header)
+	}
+	// a transmitter that is not known, and no URL
+	if f.endpoints.PermitsCrossOrigin(ctx, mustURL(t, "https://other.example/jwks")) || f.endpoints.PermitsCrossOrigin(ctx, nil) {
+		t.Fatal("the keys of a transmitter that is not known")
+	}
+}
+
+func TestMetadataAndKeysAreNotReadFromAnotherOriginWhenThatIsTurnedOff(t *testing.T) {
+	f := newFixture(t)
+	f.endpoints.CORSDisabled = true
+	for _, target := range []string{issuer + "/.well-known/ssf-configuration", issuer + "/jwks"} {
+		if f.endpoints.PermitsCrossOrigin(ctx, mustURL(t, target)) {
+			t.Fatal(target)
+		}
+		if preflight := f.preflight(target); preflight.Status != 405 || len(corsHeaders(preflight.Header)) != 0 {
+			t.Fatalf("%s: %d %v", target, preflight.Status, preflight.Header)
+		}
+		if read := callHandler(t, f.endpoints, "GET", target, "", nil); read.status != 200 || len(corsHeaders(read.header)) != 0 {
+			t.Fatalf("%s: %d %v", target, read.status, read.header)
+		}
+	}
+}
+
+func TestMetadataAndKeysAreReadFromAnyOrigin(t *testing.T) {
+	f := newFixture(t)
+	for _, target := range []string{issuer + "/.well-known/ssf-configuration", issuer + "/jwks"} {
+		if !f.endpoints.PermitsCrossOrigin(ctx, mustURL(t, target)) {
+			t.Fatal(target)
+		}
+		read := callHandler(t, f.endpoints, "GET", target, "", nil)
+		if read.status != 200 || read.header.Get("Access-Control-Allow-Origin") != "*" || read.header.Get("Access-Control-Allow-Credentials") != "" {
+			t.Fatalf("%s: %d %v", target, read.status, read.header)
+		}
+		preflight := f.preflight(target)
+		if preflight.Status != 204 || preflight.Body != nil || preflight.Header.Get("Access-Control-Allow-Origin") != "*" ||
+			preflight.Header.Get("Access-Control-Allow-Methods") != "GET" || preflight.Header.Get("Access-Control-Allow-Headers") != "x-requested-with" ||
+			preflight.Header.Get("Vary") != "Access-Control-Request-Headers" || preflight.Header.Get("Access-Control-Allow-Credentials") != "" {
+			t.Fatalf("%s: %d %v", target, preflight.Status, preflight.Header)
+		}
+		// over the http.Handler as well, as a browser sends it
+		request := httptest.NewRequest(http.MethodOptions, target, nil)
+		request.Header.Set("Origin", "https://console.example")
+		request.Header.Set("Access-Control-Request-Method", "GET")
+		recorder := httptest.NewRecorder()
+		f.endpoints.ServeHTTP(recorder, request)
+		if recorder.Code != 204 || recorder.Header().Get("Access-Control-Allow-Origin") != "*" || recorder.Header().Get("Access-Control-Allow-Headers") != "" {
+			t.Fatalf("%s: %d %v", target, recorder.Code, recorder.Header())
+		}
+		// OPTIONS that is no preflight request is a method the document does not have
+		if plain := callHandler(t, f.endpoints, "OPTIONS", target, "", nil); plain.status != 405 {
+			t.Fatalf("%s: %d", target, plain.status)
 		}
 	}
 }

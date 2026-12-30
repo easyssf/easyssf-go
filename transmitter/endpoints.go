@@ -76,6 +76,14 @@ type Endpoints struct {
 	// DefaultMaxRequestSize if 0. A larger one is answered with 413 (RFC 9110, section
 	// 15.5.14).
 	MaxRequestSize int
+	// CORSDisabled says that the metadata and the JWK Set are not to be read from a page of
+	// another origin with Cross-Origin Resource Sharing (Fetch Standard, "CORS protocol"). By
+	// default they are: both are public documents, and OpenID Connect Discovery 1.0, sections
+	// 3 and 4, and the draft of SSF 1.1, section 7.2, recommend it, so that a client in a
+	// browser can read them. They are answered with Access-Control-Allow-Origin: *, and a
+	// preflight request for them is answered. The endpoints a receiver has to authenticate
+	// for never permit it, whatever is set here.
+	CORSDisabled bool
 	// ExternalURL gives the URL of a request as the receiver called it, with scheme and host,
 	// for ServeHTTP. By default the Host header and the request URI of the request: behind a
 	// proxy that rewrites the host this has to read what the proxy says, from headers that
@@ -131,6 +139,22 @@ func MayHandle(path string) bool {
 	}
 	stream := strings.LastIndex(path, "/")
 	return stream > 0 && strings.HasSuffix(path[:stream], PollPath)
+}
+
+// PermitsCrossOrigin reports whether a request from a page of another origin to the URL is
+// permitted (CORSDisabled): it is the metadata or the JWK Set of a transmitter that is known.
+// For whatever serves HTTP and answers preflight requests itself. called is the URL as it was
+// called, with its host.
+func (e *Endpoints) PermitsCrossOrigin(ctx context.Context, called *url.URL) bool {
+	if e.CORSDisabled || called == nil || !MayHandle(called.EscapedPath()) {
+		return false
+	}
+	target, err := e.resolve(ctx, called)
+	if err != nil {
+		orDiscard(e.Log).Error("The transmitter could not find the transmitter", "error", err)
+		return false
+	}
+	return target != nil && (target.metadata || target.endpoint == JWKSPath)
 }
 
 // target is the transmitter a request is for and the endpoint below its issuer, or the
@@ -286,24 +310,22 @@ func (e *Endpoints) Handle(ctx context.Context, request EndpointRequest) Endpoin
 		return EndpointResponse{Status: http.StatusRequestEntityTooLarge}
 	}
 	if target.metadata {
-		if request.Method != http.MethodGet {
-			return methodNotAllowed("GET")
-		}
-		if target.legacy {
-			return jsonResponse(http.StatusOK, transmitter.SSEMetadata())
-		}
-		return jsonResponse(http.StatusOK, transmitter.Metadata().Claims())
+		return e.publicDocument(request, func() EndpointResponse {
+			if target.legacy {
+				return jsonResponse(http.StatusOK, transmitter.SSEMetadata())
+			}
+			return jsonResponse(http.StatusOK, transmitter.Metadata().Claims())
+		})
 	}
 	endpoint := target.endpoint
 	if endpoint == JWKSPath {
-		if request.Method != http.MethodGet {
-			return methodNotAllowed("GET")
-		}
-		keys, err := transmitter.JWKSet(ctx)
-		if err != nil {
-			return e.failed("read the JWK Set", err)
-		}
-		return EndpointResponse{Status: http.StatusOK, Header: jsonHeader(), Body: keys}
+		return e.publicDocument(request, func() EndpointResponse {
+			keys, err := transmitter.JWKSet(ctx)
+			if err != nil {
+				return e.failed("read the JWK Set", err)
+			}
+			return EndpointResponse{Status: http.StatusOK, Header: jsonHeader(), Body: keys}
+		})
 	}
 	poll := strings.HasPrefix(endpoint, PollPath+"/")
 	// RFC 6750, section 2.3: a token in the query is not looked at
@@ -362,6 +384,40 @@ func (e *Endpoints) Handle(ctx context.Context, request EndpointRequest) Endpoin
 		seconds := max(int64((refusal.RetryAfter+999*time.Millisecond)/time.Second), 1)
 		response.Header.Set("Retry-After", strconv.FormatInt(seconds, 10))
 	}
+	return response
+}
+
+// publicDocument answers a request for the metadata or the JWK Set, which anyone may read,
+// also a page of another origin unless CORSDisabled says otherwise: the response permits every
+// origin, as it is the same for all and no credentials are involved, and a preflight request
+// (Fetch Standard, "CORS-preflight request": OPTIONS with Origin and
+// Access-Control-Request-Method) is answered for GET, with the headers it asks for.
+func (e *Endpoints) publicDocument(request EndpointRequest, document func() EndpointResponse) EndpointResponse {
+	read := func() EndpointResponse {
+		if request.Method != http.MethodGet {
+			return methodNotAllowed("GET")
+		}
+		return document()
+	}
+	if e.CORSDisabled {
+		return read()
+	}
+	if request.Method == http.MethodOptions && request.Header.Get("Origin") != "" && request.Header.Get("Access-Control-Request-Method") != "" {
+		header := http.Header{}
+		header.Set("Access-Control-Allow-Origin", "*")
+		header.Set("Access-Control-Allow-Methods", "GET")
+		if requested := request.Header.Values("Access-Control-Request-Headers"); len(requested) > 0 {
+			header.Set("Access-Control-Allow-Headers", strings.Join(requested, ", "))
+			header.Set("Vary", "Access-Control-Request-Headers")
+		}
+		header.Set("Access-Control-Max-Age", "86400")
+		return EndpointResponse{Status: http.StatusNoContent, Header: header}
+	}
+	response := read()
+	if response.Header == nil {
+		response.Header = http.Header{}
+	}
+	response.Header.Set("Access-Control-Allow-Origin", "*")
 	return response
 }
 

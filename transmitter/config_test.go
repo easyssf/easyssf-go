@@ -173,6 +173,20 @@ func TestRequestSizeOfTheConfigurationHoldsForTheEndpoints(t *testing.T) {
 	}
 }
 
+func TestMetadataAndKeysAreReadFromAnotherOriginUnlessTheConfigurationSaysOtherwise(t *testing.T) {
+	for setting, permitted := range map[string]bool{`{}`: true, `{"cors": {"enabled": true}}`: true, `{"cors": {"enabled": false}}`: false} {
+		built, err := transmitter.NewFromConfig(ctx, configured(t, `{"endpoints": `+setting+`, "receivers": {"ops": {"access-token": "t"}}}`), withSigner(t))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { built.Transmitter.Stop(ctx) })
+		keys := callHandler(t, built.Endpoints, "GET", issuer+"/jwks", "", nil)
+		if keys.status != 200 || (keys.header.Get("Access-Control-Allow-Origin") == "*") != permitted || built.Endpoints.PermitsCrossOrigin(ctx, mustURL(t, issuer+"/jwks")) != permitted {
+			t.Fatalf("%s: %d %v", setting, keys.status, keys.header)
+		}
+	}
+}
+
 func TestReportsEveryFailureOfAConfigurationWithItsKey(t *testing.T) {
 	config := configured(t, `{
 		"events-supported": ["CaepSessionRevokd"],

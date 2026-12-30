@@ -302,6 +302,17 @@ type PollOutboxConfig struct {
 type EndpointsConfig struct {
 	// MaxRequestSize is the largest request body the endpoints take.
 	MaxRequestSize ssf.ByteSize `json:"max-request-size" yaml:"max-request-size" mapstructure:"max-request-size"`
+	// CORS is whether a page of another origin may read the metadata and the JWK Set.
+	CORS CORSConfig `json:"cors" yaml:"cors" mapstructure:"cors"`
+}
+
+// CORSConfig is Cross-Origin Resource Sharing for the metadata and the JWK Set, see
+// Endpoints.CORSDisabled.
+type CORSConfig struct {
+	// Enabled is whether the metadata and the JWK Set may be read from a page of another
+	// origin: they are answered with Access-Control-Allow-Origin: *, and a preflight request
+	// for them is answered. The endpoints a receiver authenticates for never permit it.
+	Enabled bool `json:"enabled" yaml:"enabled" mapstructure:"enabled"`
 }
 
 // DefaultConfig is the configuration with the defaults of the Spring Boot starter, to bind
@@ -336,7 +347,7 @@ func DefaultConfig() Config {
 			Poll: PollOutboxConfig{PendingMaxAge: ssf.Duration(7 * 24 * time.Hour), DeliveredRetention: ssf.Duration(poll.DeliveredRetention),
 				DeadLetterRetention: ssf.Duration(14 * 24 * time.Hour), CleanupInterval: ssf.Duration(time.Minute)},
 		},
-		Endpoints: EndpointsConfig{MaxRequestSize: DefaultMaxRequestSize},
+		Endpoints: EndpointsConfig{MaxRequestSize: DefaultMaxRequestSize, CORS: CORSConfig{Enabled: true}},
 	}
 }
 
@@ -955,5 +966,6 @@ func NewFromConfig(ctx context.Context, config Config, options ConfigOptions) (*
 		return nil, err
 	}
 	endpoints.MaxRequestSize = int(config.Endpoints.MaxRequestSize)
+	endpoints.CORSDisabled = !config.Endpoints.CORS.Enabled
 	return &Configured{Transmitter: transmitter, Endpoints: endpoints, Authenticator: authenticator, Receivers: receivers}, nil
 }
