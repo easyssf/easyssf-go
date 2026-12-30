@@ -98,8 +98,15 @@ jobs:
           diff java/easyssf-receiver-jdbc/src/main/resources/org/easyssf/receiver/jdbc/schema.sql receiver/sqlstore/schema.sql
           diff java/easyssf-receiver-jdbc/src/main/resources/org/easyssf/receiver/jdbc/schema-mysql.sql receiver/sqlstore/schema-mysql.sql
           diff java/easyssf-receiver-jdbc/src/main/resources/org/easyssf/receiver/jdbc/schema-mariadb.sql receiver/sqlstore/schema-mariadb.sql
-          diff -r java/easyssf-receiver-jdbc/src/main/resources/org/easyssf/receiver/jdbc/migration receiver/sqlstore/migration
           diff java/easyssf-transmitter-jdbc/src/main/resources/org/easyssf/transmitter/jdbc/schema.sql transmitter/sqlstore/schema.sql
-          for script in transmitter/sqlstore/migration/*.sql; do
-            diff "java/easyssf-transmitter-jdbc/src/main/resources/org/easyssf/transmitter/jdbc/migration/$(basename "$script")" "$script"
+          # the migrations of both sides, but for the variants of Oracle Database and SQL Server, which are not ported
+          for side in receiver transmitter; do
+            java="java/easyssf-$side-jdbc/src/main/resources/org/easyssf/$side/jdbc/migration"
+            for script in "$java"/*.sql; do
+              case "$script" in *.oracle.sql|*.sqlserver.sql) continue ;; esac
+              diff "$script" "$side/sqlstore/migration/$(basename "$script")"
+            done
+            for script in "$side"/sqlstore/migration/*.sql; do
+              diff "$java/$(basename "$script")" "$script"
+            done
           done

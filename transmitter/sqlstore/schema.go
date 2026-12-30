@@ -46,7 +46,7 @@ var SchemaSQL = mustRead("schema.sql")
 
 // the migrations in their order, by the name of their script without the suffix. A new one is
 // added at the end and never changed after its release
-var migrationNames = []string{"V1__baseline", "V2__stream_generation", "V3__outbox_settled_index"}
+var migrationNames = []string{"V1__baseline", "V2__stream_generation", "V3__outbox_settled_index", "V4__outbox_issuer_index"}
 
 const (
 	outbox        = "OUTBOX"

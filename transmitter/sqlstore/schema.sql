@@ -43,6 +43,9 @@ CREATE INDEX EASYSSF_OUTBOX_OWNER ON EASYSSF_OUTBOX (KIND, OWNER_KEY, STATUS, CR
 -- what was settled long enough ago to be removed, which every tick of a drainer asks for
 CREATE INDEX EASYSSF_OUTBOX_SETTLED ON EASYSSF_OUTBOX (KIND, STATUS, SETTLED_AT);
 
+-- what a drainer and the metrics of one transmitter among several ask for: the entries of its issuer
+CREATE INDEX EASYSSF_OUTBOX_ISSUER ON EASYSSF_OUTBOX (KIND, ISSUER_KEY, STATUS, NEXT_ATTEMPT_AT);
+
 CREATE TABLE EASYSSF_LOCK (
     NAME_KEY     CHAR(64)      NOT NULL,
     NAME         VARCHAR(2048) NOT NULL,
