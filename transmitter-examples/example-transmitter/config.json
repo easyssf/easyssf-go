@@ -1,0 +1,19 @@
+{
+  "easyssf": {
+    "transmitter": {
+      "issuer": "${BASE_URL:http://localhost:9003}",
+      "events-supported": ["CaepSessionRevoked", "CaepCredentialChange"],
+      "insecure-push-endpoint-urls": ["${INSECURE_PUSH_URLS:http://*}"],
+      "receivers": {
+        "demo": {
+          "access-token": "${RECEIVER_TOKEN:demo-token}",
+          "events": ["CaepSessionRevoked", "CaepCredentialChange"]
+        }
+      },
+      "outbox": {
+        "max-attempts": 4,
+        "backoff": ["2s", "10s", "1m"]
+      }
+    }
+  }
+}
