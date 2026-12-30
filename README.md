@@ -660,7 +660,7 @@ What it does:
 | `/poll/{stream_id}` | poll delivery |
 
 What a transmitter works with is given to `transmitter.Options`, each with a default for one
-process: `StreamStore`, `StreamSubjectStore` and `OutboxStore` (in memory), `SETPusher` (HTTP),
+process: `StreamStore`, `StreamSubjectStore`, `OutboxStore` and `ReceiverRegistrationStore` (in memory), `SETPusher` (HTTP),
 `PushEndpointPolicy` (https only; `PublicAddressesOnly` keeps it out of its own network),
 `SecretStore` (the `Authorization` header a receiver wants on its pushes, kept with the stream),
 `StreamEventFilter`, `Lock`, `OutboxListener`. `tx.Streams()` is the stream management without
@@ -670,7 +670,7 @@ given up.
 
 Everything is in memory unless the options name other stores. `transmitter/sqlstore` has them
 for a database, in the tables of the Java library (`EASYSSF_STREAM`, `EASYSSF_STREAM_SUBJECT`,
-`EASYSSF_OUTBOX`, `EASYSSF_LOCK`), on SQLite, PostgreSQL, MySQL and MariaDB:
+`EASYSSF_OUTBOX`, `EASYSSF_LOCK`, `EASYSSF_RECEIVER`), on SQLite, PostgreSQL, MySQL and MariaDB:
 
 ```go
 ops := sqlcore.NewOperations(db, sqlcore.PostgreSQL)
@@ -751,12 +751,49 @@ endpoints, err := transmitter.NewEndpointsOf(tx, transmitter.AnyOf(jwts, introsp
   introspection endpoint, or on a loopback address; `OAuth2Settings.InsecureURLPatterns`
   (`http://keycloak:8080/*`) names others, for development. Redirects are not followed.
 
+### What a receiver may have
+
+A receiver need not be registered: one that is not gets what the transmitter offers to
+everybody. A `ReceiverRegistration` says what one receiver may have instead, and is the
+transmitter's to keep: the receiver sees it only in what its stream configuration says.
+
+```go
+receivers := transmitter.NewInMemoryReceiverRegistrationStore()     // or stores.Receivers of transmitter/sqlstore
+auditor := transmitter.NewReceiverRegistration("auditor")           // everything, to be limited
+auditor.ClientID = "audit-client"                                   // the OAuth 2.0 client it is
+auditor.Events = []string{"CaepCredentialChange"}
+auditor.DeliveryMethods = []ssf.DeliveryMethod{ssf.Poll}
+auditor.Access = transmitter.AccessRead
+err := receivers.Save(ctx, settings.Issuer, auditor)
+
+tx, err := transmitter.New(settings, signer, transmitter.Options{ReceiverRegistrations: receivers})
+authenticator.Registrations = receivers                             // an AccessTokenAuthenticator
+```
+
+| Field | What it says for the receiver |
+|---|---|
+| `Events`, `DeliveryMethods` | the event types and delivery methods it may have, of what the transmitter has; `nil` for all, an empty list for none |
+| `Audience` | the `aud` of its SETs, in place of the one the transmitter gives every receiver |
+| `Access` | the most it may do, whatever its credentials allow; the zero value is no access, so start from `NewReceiverRegistration` |
+| `PushEndpointPatterns` | where the transmitter may push its SETs (`https://receiver.example/ssf/*`); checked when a stream is created or moved, and again before every push |
+| `MinVerificationInterval`, `InactivityTimeout` | its own interval between verification requests and its own inactivity timeout, 0 for none; `nil` for the ones of the transmitter |
+| `DefaultStreamStatus` | the status of a stream it creates: `paused` for a receiver whose stream is looked at first, which keeps what is published meanwhile, or `disabled` |
+| `VerifyStreamAfterCreation` | whether its new stream gets a verification event, in place of the setting of the transmitter |
+| `VerificationRegardlessOfStatus` | a verification event also for its paused or disabled stream (SSF 1.0, section 8.1.4, as Keycloak reads it); without it section 8.1.2 holds, as the conformance suite reads it |
+| `ClientID` | the OAuth 2.0 client it is: an `AccessTokenAuthenticator` with `Registrations` finds it by the client of a token |
+| `Attributes` | what the application keeps with it; a `PushEndpointPolicy` gets the registration |
+
+An `AccessTokenAuthenticator` with `Registrations` gives a receiver the less of what its token
+and its registration allow; with `ConfiguredClientsOnly` a client that is not registered is
+known and may do nothing. `Profile` and `TracePropagation` are kept for the registrations that
+are shared with the Java library and change nothing here.
+
 Limits, on purpose for now: one stream per receiver, or one per delivery method
 (`Settings.StreamPerDeliveryMethod`); poll requests are answered at once, also with
 `returnImmediately: false`; pushes go to https URLs only unless `Settings.InsecurePushEndpointPatterns`
 names others, for development; a failed push is tried again by the clock, so SETs may arrive out
-of order after a failure. Not there yet, where the Java library has them: receiver registrations
-and the receivers of a configuration, the profile of the drafts before SSF 1.0, subject and event mappers, metrics and tracing, and
+of order after a failure. Not there yet, where the Java library has them: the receivers
+of a configuration, the profile of the drafts before SSF 1.0, subject and event mappers, metrics and tracing, and
 examples.
 
 ## Examples

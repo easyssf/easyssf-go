@@ -86,6 +86,21 @@ the SETs whose `jti` no store keeps instead of fetching them for good.
 
 ### Added
 
+- **Receiver registrations**: what a transmitter knows of one of its receivers apart from its
+  streams, `SsfReceiverRegistration` of the Java library. A `ReceiverRegistration` says which
+  event types and delivery methods a receiver may have of what the transmitter has, the
+  audience of its SETs, the most it may do (`Access`), where the transmitter may push for it
+  (`PushEndpointPatterns`), an interval between verification requests and an inactivity
+  timeout of its own, the status its new stream has (`DefaultStreamStatus`), whether that
+  stream is verified, and whether a verification event goes to its stream whatever the status
+  (`VerificationRegardlessOfStatus`; SSF 1.0, section 8.1.4 against 8.1.2). They are kept in a
+  `ReceiverRegistrationStore`, given to `Options.ReceiverRegistrations`: in memory, or in the
+  table `EASYSSF_RECEIVER` with `sqlstore.ReceiverRegistrationStore` (`Stores.Receivers`), as
+  the JSON the Java library writes. An `AccessTokenAuthenticator` with `Registrations` gives a
+  receiver the less of what its token and its registration allow, finds it by the client of a
+  token, and with `ConfiguredClientsOnly` lets only registered clients do anything.
+  `Transmitter.ReceiverRegistration` reads the one of a receiver. A receiver that is not
+  registered gets what every receiver gets, as before.
 - **OAuth 2.0 access tokens for the receivers of a transmitter**, the `auth.oauth2` package of
   the Java library in package `transmitter`. `AccessTokenAuthenticator` is a
   `ReceiverAuthenticator` for receivers that are clients of an authorization server: access
@@ -105,7 +120,7 @@ the SETs whose `jti` no store keeps instead of fetching them for good.
   `InsecureURLPatterns` allows it for development. Where the Java library has an abstract
   class with two subclasses, there is one authenticator over an `AccessTokenSource`
   (`IssuerTokens`, `IntrospectedTokens`). `SsfOAuth2Receivers`, which makes the authenticators
-  from the receivers of a configuration, is not ported, as receiver registrations are not.
+  from the receivers of a configuration, is not ported yet.
 
 - The `conformance` module has the transmitter plans of the OpenID conformance suite next to the
   receiver plans: `TransmitterUnderTest`, package `transmitter` with what the suite needs
@@ -126,8 +141,7 @@ the SETs whose `jti` no store keeps instead of fetching them for good.
   next to those of a receiver. `schema.sql` and `migration/*.sql` are the files of the Java
   library byte for byte, without its variants for Oracle Database and SQL Server. Rows are
   found by the SHA-256 keys the Java library makes, the one of a subject included
-  (`SubjectKey`), so that applications of both can share the tables; the table
-  `EASYSSF_RECEIVER` of that schema is created and not used yet.
+  (`SubjectKey`), so that applications of both can share the tables.
 
 - **A minimal transmitter, a first cut**: package `transmitter`, a port of the core of
   `easyssf-transmitter` of the Java library. `transmitter.New(settings, signer, options)` is
@@ -147,8 +161,7 @@ the SETs whose `jti` no store keeps instead of fetching them for good.
   names neither and they answer 404, whatever is sent. `Options.VerificationListener` is told of a verification a
   receiver asked for. Everything is kept in memory
   unless the options name other stores: `StreamStore`, `StreamSubjectStore`, `OutboxStore`,
-  `SecretStore` and `Lock` are the interfaces of the Java library. Not there yet: receiver
-  registrations, the profile of the drafts, mappers, metrics and examples. The API may still change.
+  `SecretStore` and `Lock` are the interfaces of the Java library. Not there yet: the receivers of a configuration, the profile of the drafts, mappers, metrics and examples. The API may still change.
 
 - `sqlstore.Migrator` applies numbered schema migrations and notes them in a version table, by
   component (`receiver`, `transmitter`, `common`): each once, in order, with one of several
