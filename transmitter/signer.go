@@ -1,0 +1,159 @@
+package transmitter
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/rsa"
+	"encoding/json"
+	"errors"
+	"sync"
+
+	"github.com/go-jose/go-jose/v4"
+
+	"github.com/easyssf/easyssf-go/ssf"
+	"github.com/easyssf/easyssf-go/ssf/signing"
+)
+
+// KeySigner is a SETSigner with its keys in memory (NimbusSsfSetSigner in Java): it signs with
+// one key and publishes that one and the ones it signed with before, until they are retired.
+// Safe for concurrent use.
+type KeySigner struct {
+	mu      sync.RWMutex
+	signing *signing.Signer
+	// the public keys that are published besides the one that signs
+	others []jose.JSONWebKey
+}
+
+// NewKeySigner signs with the signer, see signing.NewSigner; it needs a key id, as a receiver
+// finds the key of a SET by it once there are several.
+func NewKeySigner(signer *signing.Signer) (*KeySigner, error) {
+	if signer == nil {
+		return nil, errors.New("signer must not be nil")
+	}
+	if signer.KeyID() == "" {
+		return nil, errors.New("the key of a transmitter needs a key id")
+	}
+	return &KeySigner{signing: signer}, nil
+}
+
+// GenerateKeySigner signs with an RSA key of 2048 bits that is made now, under RS256 and a
+// random key id: for tests and for trying things out, as the key is gone with the process and
+// every start has another.
+func GenerateKeySigner() (*KeySigner, error) {
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		return nil, err
+	}
+	signer, err := signing.NewSigner(key, jose.RS256, newID())
+	if err != nil {
+		return nil, err
+	}
+	return NewKeySigner(signer)
+}
+
+// Sign implements SETSigner.
+func (s *KeySigner) Sign(_ context.Context, claims ssf.Claims) (string, error) {
+	s.mu.RLock()
+	signer := s.signing
+	s.mu.RUnlock()
+	return signer.Sign(claims)
+}
+
+// JWKSet implements SETSigner: the key that signs first, then the others.
+func (s *KeySigner) JWKSet(context.Context) ([]byte, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	keys := signing.JWKSet(s.signing)
+	keys.Keys = append(keys.Keys, s.others...)
+	return json.Marshal(keys)
+}
+
+// KeyID is the key id of the key that signs.
+func (s *KeySigner) KeyID() string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.signing.KeyID()
+}
+
+// PublishedKeyIDs are the key ids of the published keys, the one that signs first.
+func (s *KeySigner) PublishedKeyIDs() []string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	ids := make([]string, 0, 1+len(s.others))
+	ids = append(ids, s.signing.KeyID())
+	for _, other := range s.others {
+		ids = append(ids, other.KeyID)
+	}
+	return ids
+}
+
+// Publish publishes a key ahead of signing with it, so that receivers that cache the JWK Set
+// have it when the first SET signed with it arrives; Rotate starts signing with it.
+func (s *KeySigner) Publish(next *signing.Signer) error {
+	if next == nil || next.KeyID() == "" {
+		return errors.New("the key of a transmitter needs a key id")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if next.KeyID() == s.signing.KeyID() {
+		return errors.New("the key that signs has that key id")
+	}
+	for _, other := range s.others {
+		if other.KeyID == next.KeyID() {
+			return errors.New("a published key has that key id")
+		}
+	}
+	s.others = append(s.others, next.PublicJWK())
+	return nil
+}
+
+// Rotate starts signing with another key. The key that signed until now stays published, see
+// Retire. The new key has a key id that no published key has, unless it is that key, published
+// ahead.
+func (s *KeySigner) Rotate(next *signing.Signer) error {
+	if next == nil || next.KeyID() == "" {
+		return errors.New("the key of a transmitter needs a key id")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if next.KeyID() == s.signing.KeyID() {
+		return errors.New("the key that signs has that key id")
+	}
+	published := next.PublicJWK()
+	others := []jose.JSONWebKey{s.signing.PublicJWK()}
+	for _, other := range s.others {
+		if other.KeyID != next.KeyID() {
+			others = append(others, other)
+			continue
+		}
+		// without the key itself, should it have been published ahead; another key under its
+		// id is refused
+		if !sameKey(other, published) {
+			return errors.New("a published key has that key id")
+		}
+	}
+	s.signing, s.others = next, others
+	return nil
+}
+
+func sameKey(first, second jose.JSONWebKey) bool {
+	one, err := first.Thumbprint(crypto256)
+	other, otherErr := second.Thumbprint(crypto256)
+	return err == nil && otherErr == nil && string(one) == string(other)
+}
+
+// Retire takes a key that does not sign out of the JWK Set: every SET signed with it was
+// delivered or given up, and verified. A SET that is still on its way cannot be verified after
+// that. It reports whether the key was published; false also for the key that signs, which is
+// not taken out.
+func (s *KeySigner) Retire(keyID string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for index, other := range s.others {
+		if other.KeyID == keyID {
+			s.others = append(append([]jose.JSONWebKey(nil), s.others[:index]...), s.others[index+1:]...)
+			return true
+		}
+	}
+	return false
+}
