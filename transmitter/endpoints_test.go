@@ -597,6 +597,15 @@ func TestTransmitterDoesWithoutTheSubjectEndpointsWhereItIsToldTo(t *testing.T) 
 			}
 		}
 	}
+	// and whatever is sent: a body that is too large is not looked at either
+	f.endpoints.MaxRequestSize = 64
+	if answer := f.call("POST", "/subjects/add", "", strings.Repeat("x", 65)); answer.status != 404 {
+		t.Fatalf("%d", answer.status)
+	}
+	if answer := f.call("POST", "/streams", "", strings.Repeat("x", 65)); answer.status != 413 {
+		t.Fatalf("%d", answer.status)
+	}
+	f.endpoints.MaxRequestSize = 0
 	// the application still says whose events a stream gets
 	if len(f.publish("CaepSessionRevoked", "alice")) != 0 {
 		t.Fatal("no subject, no events")

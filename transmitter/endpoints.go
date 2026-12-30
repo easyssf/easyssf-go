@@ -260,10 +260,15 @@ func (e *Endpoints) Handle(ctx context.Context, request EndpointRequest) Endpoin
 	if target == nil {
 		return errorResponse(http.StatusNotFound, "not_found", "There is no such endpoint")
 	}
+	transmitter := target.transmitter
+	if !target.metadata && !transmitter.settings.SubjectManagementEnabled && (target.endpoint == AddSubjectPath || target.endpoint == RemoveSubjectPath) {
+		// not there, as the metadata says, whoever asks and whatever is sent: before the
+		// request is looked at, as for any other path that is no endpoint
+		return errorResponse(http.StatusNotFound, "not_found", "There is no such endpoint")
+	}
 	if len(request.Body) > e.maxRequestSize() {
 		return EndpointResponse{Status: http.StatusRequestEntityTooLarge}
 	}
-	transmitter := target.transmitter
 	if target.metadata {
 		if request.Method != http.MethodGet {
 			return methodNotAllowed("GET")
@@ -280,10 +285,6 @@ func (e *Endpoints) Handle(ctx context.Context, request EndpointRequest) Endpoin
 			return e.failed("read the JWK Set", err)
 		}
 		return EndpointResponse{Status: http.StatusOK, Header: jsonHeader(), Body: keys}
-	}
-	if !transmitter.settings.SubjectManagementEnabled && (endpoint == AddSubjectPath || endpoint == RemoveSubjectPath) {
-		// not there, as the metadata says, whoever asks
-		return errorResponse(http.StatusNotFound, "not_found", "There is no such endpoint")
 	}
 	poll := strings.HasPrefix(endpoint, PollPath+"/")
 	// RFC 6750, section 2.3: a token in the query is not looked at
