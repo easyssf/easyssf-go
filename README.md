@@ -788,12 +788,49 @@ and its registration allow; with `ConfiguredClientsOnly` a client that is not re
 known and may do nothing. `Profile` and `TracePropagation` are kept for the registrations that
 are shared with the Java library and change nothing here.
 
+### The receivers of a configuration
+
+An application that names its receivers in its configuration reads each into a
+`ReceiverSettings`: what is registered of it, and how it is known when it calls. The rules are
+then the ones of the Java library, wherever the configuration comes from.
+
+```go
+partner := transmitter.NewReceiverRegistration("partner")
+partner.Events = []string{"CaepSessionRevoked"}
+receivers := []transmitter.ReceiverSettings{
+    {Registration: transmitter.NewReceiverRegistration("ops"), AccessToken: opsToken},       // a fixed token
+    {Registration: partner, ClientID: "ssf-client",                                          // a client of another
+        AuthorizationServer: "https://login.partner.example"},                               // authorization server
+}
+err := transmitter.RegisterReceivers(ctx, registrations, settings, receivers)
+fixed, err := transmitter.FixedTokenAuthenticators(receivers, false)
+clients, err := transmitter.OAuth2ReceiverAuthenticators(receivers, transmitter.OAuth2ReceiversOptions{
+    Settings: transmitter.DefaultOAuth2Settings(), Registrations: registrations})
+endpoints, err := transmitter.NewEndpointsOf(tx, transmitter.AnyOf(append(fixed, clients...)...))
+```
+
+| A receiver with | is known |
+|---|---|
+| `AccessToken` | by that token, with the access of its registration |
+| `AuthorizationServer` | as the client `ClientID` (its name if empty) of that authorization server: by JWTs verified with the keys at `JWKSetURI` or the ones its metadata names, or, with `Introspection`, by what its introspection endpoint says |
+| neither | as a client of the authorization server the application is, or of an authenticator the application adds: its registration has its client, and `FixedTokenAuthenticators` refuses it unless told that clients are known |
+
+What cannot be is refused before the first request, with a `*ReceiverSettingsError` that names
+the receiver, the `ReceiverSetting` and, where it may be shown, the value: no access, a token
+and a client at once, the same client twice, a JWK Set URI or an introspection endpoint
+without TLS (unless `OAuth2Settings.InsecureURLPatterns` allows it), an issuer whose metadata
+has no place, two introspection endpoints for one authorization server, or two authorization
+servers to introspect at, where an opaque token of the one would be shown to the other. Its
+`String` is the setting in kebab-case (`introspection.client-secret`), for the key of a
+configuration. `ReceiverSettings` and `ReceiverIntrospection` print without their token and
+secret.
+
 Limits, on purpose for now: one stream per receiver, or one per delivery method
 (`Settings.StreamPerDeliveryMethod`); poll requests are answered at once, also with
 `returnImmediately: false`; pushes go to https URLs only unless `Settings.InsecurePushEndpointPatterns`
 names others, for development; a failed push is tried again by the clock, so SETs may arrive out
-of order after a failure. Not there yet, where the Java library has them: the receivers
-of a configuration, the profile of the drafts before SSF 1.0, subject and event mappers, metrics and tracing, and
+of order after a failure. Not there yet, where the Java library has them: a configuration
+to bind as the receiver has with `Config`, the profile of the drafts before SSF 1.0, subject and event mappers, metrics and tracing, and
 examples.
 
 ## Examples

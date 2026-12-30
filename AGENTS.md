@@ -36,7 +36,7 @@ One Go module, `github.com/easyssf/easyssf-go`. Packages, in dependency order:
 | `ssf/caep`, `ssf/risc`, `ssf/scim` | The typed events per family: kinds / operations, common and event-specific claims, the `scim` subject; the builders `caep.NewEvent`, `risc.NewEvent`, `scim.NewEvent` (`caep.NewPayload` for the payload alone) | `easyssf-core::{caep,risc,scim}` | `ssf` |
 | `ssf/signing` | `Signer`: signs the claims of `ssf.NewSET` as a SET with an RSA, ECDSA or Ed25519 key, for tests and small senders; keeps go-jose out of `ssf` | none, Go only | `ssf`, `go-jose/v4` |
 | `receiver` | The receiver: verification, what a receiver demands of a SET (`SETPolicy`, `SETMaxAgePolicy`), de-duplication, push, poll, stream management, typed handlers, revocation, session termination, metrics, `Config`, `Transmitter` and `Receiver` | `easyssf-receiver` incl. `config` and `receiver` | `ssf`, `go-jose/v4` |
-| `transmitter` | A minimal transmitter: `Settings`, `Transmitter` and `Transmitters`, `StreamService`, `Dispatcher`, the outbox (`OutboxStore`, `OutboxDrainer`, `OutboxSETDelivery`, `PushDeliveryHandler`, `PollService`), `SETPusher`, `KeySigner`, `ReceiverRegistration` and `ReceiverRegistrationStore`, `ReceiverAuthenticator`, OAuth 2.0 for receivers (`AccessTokenAuthenticator`, `IssuerTokens`, `IntrospectedTokens`, `JWTAccessTokenVerifier`, `JWTDPoPProofVerifier`, `OAuth2Settings`), `Endpoints` (an `http.Handler`); in memory unless given other stores | the core of `easyssf-transmitter` and its `auth.oauth2` | `ssf`, `ssf/signing`, `go-jose/v4` |
+| `transmitter` | A minimal transmitter: `Settings`, `Transmitter` and `Transmitters`, `StreamService`, `Dispatcher`, the outbox (`OutboxStore`, `OutboxDrainer`, `OutboxSETDelivery`, `PushDeliveryHandler`, `PollService`), `SETPusher`, `KeySigner`, `ReceiverRegistration` and `ReceiverRegistrationStore`, `ReceiverSettings` (the receivers of a configuration), `ReceiverAuthenticator`, OAuth 2.0 for receivers (`AccessTokenAuthenticator`, `IssuerTokens`, `IntrospectedTokens`, `JWTAccessTokenVerifier`, `JWTDPoPProofVerifier`, `OAuth2Settings`), `Endpoints` (an `http.Handler`); in memory unless given other stores | the core of `easyssf-transmitter` and its `auth.oauth2` | `ssf`, `ssf/signing`, `go-jose/v4` |
 | `sqlcore` | What the database stores of both sides share: `Operations`, `Dialect`, `Error`, `Row`, the `Migrator` with `MigrationsFromScripts`, `Key`; no stores | `easyssf-core::jdbc` | stdlib |
 | `transmitter/sqlstore` | The tables of the transmitter shared with Java: `StreamStore`, `StreamSubjectStore`, `OutboxStore`, `Lock`, `ReceiverRegistrationStore`, `Stores`, the schema and its migrations (`schema.go`), the statements (`statements.go`) | `easyssf-transmitter-jdbc` | `transmitter`, `sqlcore` |
 | `ssftest` | `TestTransmitter`: signs SETs, serves metadata and JWK Set, issues tokens, emulates stream management and the poll endpoint, in-process over an `http.RoundTripper` | `easyssf-test` | `ssf`, `go-jose/v4` |
@@ -236,6 +236,7 @@ The Java test classes and their Go files, so that the four suites can be compare
 | `SsfTransmittersTests`, `SsfTransmitterSettingsTests`, `SsfSetSignerRotationTests`, `SsfSetRoundTripTests`, `SsfReceiverAuthenticatorTests`, `SsfReceiverAccessTests` | `transmitter/transmitters_test.go` |
 | `IssuerSsfReceiverAuthenticatorTests`, `NimbusSsfAccessTokenVerifierTests`, `NimbusSsfDpopProofVerifierTests`, `IntrospectionSsfReceiverAuthenticatorTests`, the issuer tests of `SsfOAuth2ReceiversTests` | `transmitter/oauth2_test.go`, `oauth2_jwt_test.go`, `dpop_test.go`, `introspection_test.go` |
 | `SsfReceiverRegistrationStoreTests`, the registration tests of `SsfReceiverAccessTests`, `SsfStreamRulesTests` and the OAuth 2.0 tests | `transmitter/registration_test.go` |
+| `SsfReceiverSettingsTests`, `SsfOAuth2ReceiversTests` | `transmitter/receiversettings_test.go` |
 | `JdbcSsfOutboxStoreTests`, `JdbcSsfStreamStoresTests`, `JdbcSsfTransmitterTests`, `SsfTransmitterJdbcStatementsTests` | `transmitter/sqlstore/stores_test.go`, `schema_test.go`, `transmitter_test.go` |
 | `ConformanceSuiteModulesTests`, `ConformanceRunLocalTransmitterTests`, the four plan tests | `conformance/modules_test.go`, `conformance/run_test.go`, `conformance/plans_test.go` |
 | `AbstractTransmitterConformanceTest`, `SpringTransmitterConformanceTest`, the four transmitter plan tests | `conformance/transmitter.go`, `conformance/transmitter_test.go`, `conformance/transmitter_plans_test.go` |
@@ -318,8 +319,18 @@ enumerations, and Java refuses a row without a profile. `PushEndpointPolicy` tak
 status are a `StatusIndependentEventTypes` function, asked for a stream that is not enabled
 only, as in Java.
 
-Not ported yet: `SsfReceiverSettings` and `SsfOAuth2Receivers` (the authenticators
-from the receivers of a configuration), the SSE profile of the drafts, trace propagation, `SsfSubjectMapper`, `SsfEventMapper`,
+`ReceiverSettings` is a struct with exported fields where Java has a builder, and a text that
+is blank is one that is not set, as the Java builder has it. `SsfReceiverSettings.register`,
+`validate` and `fixedTokenAuthenticators` are the functions `RegisterReceivers`,
+`ValidateReceivers` and `FixedTokenAuthenticators`, `SsfOAuth2Receivers.authenticators` is
+`OAuth2ReceiverAuthenticators` with an options struct, all in `receiversettings.go`.
+`ReceiverSetting` has two values Java has not, `ReceiverSettingName` and
+`ReceiverSettingRegistration`: what a Java builder refuses when a registration is built is
+found here when the receivers are checked. A transmitter speaks SSF 1.0 only, so
+`ValidateReceivers` refuses every other profile and does not look at its `Settings` yet.
+
+Not ported yet: a configuration to bind (the `SsfTransmitterProperties` of the Spring Boot
+starter, as `receiver.Config` is for the receiver), the SSE profile of the drafts, trace propagation, `SsfSubjectMapper`, `SsfEventMapper`,
 `SsfSubjectMatcher`, `SsfPushAuthorizer` beyond `HTTPSETPusher.Authorize`,
 `SsfTransmitterAuthorizer`, metrics, observations, long polling, the transmitter plans on
 PostgreSQL and the examples. A SET is queued in a transaction of the caller with an

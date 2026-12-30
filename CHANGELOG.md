@@ -101,6 +101,17 @@ the SETs whose `jti` no store keeps instead of fetching them for good.
   token, and with `ConfiguredClientsOnly` lets only registered clients do anything.
   `Transmitter.ReceiverRegistration` reads the one of a receiver. A receiver that is not
   registered gets what every receiver gets, as before.
+- **The receivers of a configuration**: `ReceiverSettings` is a receiver as a configuration
+  names it, what is registered of it and how it is known: by a fixed access token, as a client
+  of the authorization server the application is, or as a client of another authorization
+  server (`AuthorizationServer`, with `JWKSetURI` or `Introspection`); `SsfReceiverSettings`
+  and `SsfOAuth2Receivers` of the Java library. `RegisterReceivers` registers them
+  (`ValidateReceivers` only checks them), `FixedTokenAuthenticators` knows the ones with a
+  token, and `OAuth2ReceiverAuthenticators` puts together what knows the clients of other
+  authorization servers, one authenticator for the JWTs that are verified here and one for
+  the authorization server that is asked. What a configuration may not say is refused when
+  they are put together and not with the first token, with a `*ReceiverSettingsError` that
+  names the receiver and the `ReceiverSetting`.
 - **OAuth 2.0 access tokens for the receivers of a transmitter**, the `auth.oauth2` package of
   the Java library in package `transmitter`. `AccessTokenAuthenticator` is a
   `ReceiverAuthenticator` for receivers that are clients of an authorization server: access
