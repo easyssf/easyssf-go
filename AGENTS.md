@@ -9,7 +9,8 @@ not obvious from the code: what the repository is, how it relates to the Java or
 Go building blocks for the OpenID Shared Signals Framework (SSF 1.0) with CAEP, RISC and SCIM
 Events (RFC 9967): a **receiver** library on `net/http`, database stores on `database/sql`, and
 an in-process test transmitter. The code sits in the authentication path of its users, so
-correctness of verification beats convenience everywhere. Receiver only, no transmitter.
+correctness of verification beats convenience everywhere. A receiver, and since the branch
+`poc/transmitter` a first cut of a transmitter, the core of the Java one, in memory.
 Apache-2.0. Status: released as 0.9.0; `Unreleased` follows what easyssf 0.10.0 for Java changed
 in `easyssf-core`, `easyssf-receiver` and `easyssf-receiver-jdbc`, and the transmitter the Java
 library gained comes with 0.11.0 (branch `poc/transmitter`). The version
@@ -35,6 +36,7 @@ One Go module, `github.com/easyssf/easyssf-go`. Packages, in dependency order:
 | `ssf/caep`, `ssf/risc`, `ssf/scim` | The typed events per family: kinds / operations, common and event-specific claims, the `scim` subject; the builders `caep.NewEvent`, `risc.NewEvent`, `scim.NewEvent` (`caep.NewPayload` for the payload alone) | `easyssf-core::{caep,risc,scim}` | `ssf` |
 | `ssf/signing` | `Signer`: signs the claims of `ssf.NewSET` as a SET with an RSA, ECDSA or Ed25519 key, for tests and small senders; keeps go-jose out of `ssf` | none, Go only | `ssf`, `go-jose/v4` |
 | `receiver` | The receiver: verification, what a receiver demands of a SET (`SETPolicy`, `SETMaxAgePolicy`), de-duplication, push, poll, stream management, typed handlers, revocation, session termination, metrics, `Config`, `Transmitter` and `Receiver` | `easyssf-receiver` incl. `config` and `receiver` | `ssf`, `go-jose/v4` |
+| `transmitter` | A minimal transmitter: `Settings`, `Transmitter` and `Transmitters`, `StreamService`, `Dispatcher`, the outbox (`OutboxStore`, `OutboxDrainer`, `OutboxSETDelivery`, `PushDeliveryHandler`, `PollService`), `SETPusher`, `KeySigner`, `ReceiverAuthenticator`, `Endpoints` (an `http.Handler`); everything in memory | the core of `easyssf-transmitter` | `ssf`, `ssf/signing`, `go-jose/v4` |
 | `ssftest` | `TestTransmitter`: signs SETs, serves metadata and JWK Set, issues tokens, emulates stream management and the poll endpoint, in-process over an `http.RoundTripper` | `easyssf-test` | `ssf`, `go-jose/v4` |
 | `receiver/sqlstore` | The three tables shared with Java, .NET and Rust, on `database/sql`, with the `SQLite`, `PostgreSQL`, `MySQL` and `MariaDB` dialects, the version table and the migrator shared with Java (`migrator.go`), every statement in `StoreStatements` | `easyssf-receiver-sqlx`, `easyssf-receiver-jdbc`, `easyssf-core::jdbc` | `receiver` |
 | `conformance` (module `github.com/easyssf/easyssf-go/conformance`, `replace`d to `../`) | The OpenID conformance suite started with testcontainers-go, the receiver under test that plays the scenarios, the four plan tests (`EASYSSF_CONFORMANCE_TESTS=true`) and `cmd/cts` for manual runs | `easyssf-test-conformance`, `easyssf-receiver-spring-boot-conformance-tests` | `receiver`, `ssftest`, testcontainers-go |
@@ -49,8 +51,9 @@ body, as the plain-Rust section of the Rust README describes. Session integratio
 (gorilla/sessions, scs) may get sub-modules later so that their dependencies stay out of the
 main module.
 
-New protocol behaviour goes into `receiver`, new vocabulary into `ssf`, database code into
-`receiver/sqlstore`.
+New protocol behaviour of a receiver goes into `receiver`, of a transmitter into `transmitter`,
+new vocabulary into `ssf`, database code into `receiver/sqlstore`. `receiver` and `transmitter`
+do not import each other; the tests of `transmitter` run the receiver against it.
 
 ## Build and test
 
@@ -219,6 +222,10 @@ The Java test classes and their Go files, so that the four suites can be compare
 | `SsfJdbcScriptsTests`, `SsfJdbcKeysTests`, `JdbcSsfSchemaProbeTests`, the schema, version and identifier tests of `AbstractJdbcSsfStoresTests` | `receiver/sqlstore/schema_test.go`, `receiver/sqlstore/keys_internal_test.go` |
 | `SsfStreamRequestTests`, `SsfStreamStatusTests`, `SsfEventTests`, `SsfEventTokenTests`, `SsfTransmitterMetadataTests`, `SsfUnicodeTests` | `ssf/stream_test.go`, `ssf/event_test.go`, `ssf/metadata_test.go`, `ssf/unicode_test.go`, `internal/wtf8/wtf8_test.go` |
 | `SsfEventTypesTests` (families), the builder tests of the families | `ssf/eventtypes/family_test.go`, `ssf/{caep,risc,scim}/builder_test.go` |
+| `SsfTransmitterEndpointsTests`, `SsfTransmitterReceiverTests` | `transmitter/endpoints_test.go`, `transmitter/receiver_test.go` |
+| `SsfStreamRulesTests`, `SsfStreamAdministrationTests`, `SsfSubjectExclusionTests`, `SsfStreamSubjectStoreTests`, `SsfStreamEventFilterTests`, `SsfPushEndpointPolicyTests`, `SsfLocalTransmitterTests`, `SsfSecretStoreTests`, `SsfEventStreamTests` | `transmitter/stream_test.go` |
+| `SsfPushDeliveryTests`, `JdkSsfSetPusherTests`, `SsfIdempotentPublishTests`, `SsfTransactionIdTests`, `SsfMaxSetSizeTests`, `SsfOutboxDrainerTests`, `SsfOutboxBackoffTests` | `transmitter/delivery_test.go` |
+| `SsfTransmittersTests`, `SsfTransmitterSettingsTests`, `SsfSetSignerRotationTests`, `SsfSetRoundTripTests`, `SsfReceiverAuthenticatorTests`, `SsfReceiverAccessTests` | `transmitter/transmitters_test.go` |
 | `ConformanceSuiteModulesTests`, `ConformanceRunLocalTransmitterTests`, the four plan tests | `conformance/modules_test.go`, `conformance/run_test.go`, `conformance/plans_test.go` |
 
 Go only, no counterpart in the other ports: `receiver.Authorizer` (every transmitter call goes
@@ -258,7 +265,24 @@ is the Spring `SsfPushEndpoint` with `push.endpoints`: one handler that routes b
 Subject formats that RFC 9493 dropped (`jwt_id`, `saml_assertion_id`) are not supported on
 purpose: nothing in production sends them.
 
-Not included, on purpose, as in the other ports: a transmitter, an OpenTelemetry `Metrics`
+The transmitter is one package, as the receiver is: the Java packages `stream`, `delivery`,
+`outbox`, `auth`, `http`, `set`, `settings`, `registry` are the files `stream.go` and
+`streamservice.go`, `dispatcher.go` and `delivery.go`, `outbox.go` and `drainer.go`, `auth.go`,
+`endpoints.go`, `signer.go`, `settings.go`, `transmitter.go`. Its stores name the issuer in
+every operation, as the Java ones do, so that the tables of `easyssf-transmitter-jdbc` can be
+shared later. Where Java has builders it has options structs (`Options`,
+`StreamServiceOptions`, `OutboxSettings`) and `Settings` with exported fields that `New`
+validates and copies; where Java takes an `Executor`, `Options.Execute` runs the ticks the
+outbox is woken for, which the tests use to push when they say so. Not ported yet:
+`easyssf-transmitter-jdbc`, the `auth.oauth2` package (access tokens, introspection, DPoP),
+`SsfReceiverRegistration` and with it per-receiver limits and the verification event whatever
+the status, the SSE profile of the drafts, `SsfSubjectMapper`, `SsfEventMapper`,
+`SsfSubjectMatcher`, `SsfPushAuthorizer` beyond `HTTPSETPusher.Authorize`,
+`SsfTransmitterAuthorizer`, metrics, observations, long polling, the transmitter plans of the
+conformance suite and the examples. A SET that is queued in a transaction of the caller
+(`afterCommit` in Java) comes with the database stores.
+
+Not included, on purpose, as in the other ports: an OpenTelemetry `Metrics`
 implementation (a separate module when it comes), session integrations for gorilla/sessions or
 scs (`receiver-examples/oidc-client/sessions.go` shows the few lines they need).
 

@@ -86,6 +86,24 @@ the SETs whose `jti` no store keeps instead of fetching them for good.
 
 ### Added
 
+- **A minimal transmitter, a first cut**: package `transmitter`, a port of the core of
+  `easyssf-transmitter` of the Java library. `transmitter.New(settings, signer, options)` is
+  one issuer: it publishes its metadata and JWK Set, lets receivers manage their stream (SSF
+  1.0, section 8.1: create, read, update, replace, delete, status, subjects, verification),
+  and `Publish` gets an event to every stream it is for as a signed SET, pushed (RFC 8935) or
+  polled (RFC 8936) through an outbox with retries, a backoff, `Retry-After` and dead letters.
+  `Endpoints` is the `http.Handler` for all of it, with a `ReceiverAuthenticator` that says who
+  is calling and with what access (`READ`, `MANAGE`); `Transmitters` holds one transmitter per
+  tenant over shared stores. Events are published once under an idempotency key
+  (`PublishWith`), a paused stream keeps its events and a disabled one drops them, a stream
+  whose receiver went quiet expires (`Settings.InactivityTimeout`), and a receiver may have a
+  pushed and a polled stream (`Settings.StreamPerDeliveryMethod`). Everything is kept in memory:
+  `StreamStore`, `StreamSubjectStore`, `OutboxStore`, `SecretStore` and `Lock` are the
+  interfaces of the Java library, for stores on a database that follow. Not there yet: those
+  stores, OAuth 2.0 access tokens, introspection and DPoP for receivers, receiver
+  registrations, the profile of the drafts, mappers, metrics, the transmitter plans of the
+  conformance suite and examples. The API may still change.
+
 - `sqlstore.Migrator` applies numbered schema migrations and notes them in a version table, by
   component (`receiver`, `transmitter`, `common`): each once, in order, with one of several
   nodes that start together doing the work. `sqlstore.Migrate(ctx, ops, prefix)` applies the

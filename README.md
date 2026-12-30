@@ -39,6 +39,7 @@ CHANGELOG says so. Go 1.26 or later, no cgo, Apache-2.0.
 | `ssf` | The vocabulary: SETs, subjects, delivery methods, stream requests and configurations, transmitter metadata, the events of all families (`ssf.Event`), the SET builder; `ssf/eventtypes` the event type URIs with aliases and families; `ssf/caep`, `ssf/risc`, `ssf/scim` the typed events and their builders; `ssf/signing` signs SETs |
 | `receiver` | The receiver: verification, de-duplication with a lease, push and poll, stream management, typed handlers, token revocation, session termination, metrics; `Config` and `Receiver`, which assembles a receiver from it; `PushHandler` (an `http.Handler`) and `RevocationMiddleware` |
 | `receiver/sqlstore` | The three tables shared with Java, .NET and Rust, on `database/sql`: SQLite, PostgreSQL, MySQL and MariaDB, with the versions of their schema |
+| `transmitter` | A minimal transmitter, a first cut: settings, stream management, signed SETs through an outbox, pushed and polled, the endpoints as an `http.Handler`; in memory, see [A transmitter](#a-transmitter) |
 | `ssftest` | `TestTransmitter`: signs SETs, serves metadata and the JWK Set, issues tokens, emulates stream management and the poll endpoint, in-process through an `*http.Client` it hands out, no socket involved |
 | `conformance` (own module) | Runs the OpenID conformance suite's SSF receiver test plans against the receiver, with the suite started by testcontainers-go, see [Conformance](#conformance) |
 
@@ -608,6 +609,72 @@ set, err := signer.Sign(claims)                                   // typ seceven
 its family reads, and refuse an event type of another family:
 `ssf.NewSET(issuer).AddEvent(caep.NewEvent("CaepCredentialChange").CredentialType("password").MustEvent())`.
 
+## A transmitter
+
+Package `transmitter` is a minimal SSF transmitter, a port of the core of `easyssf-transmitter`
+of the Java library. **A first cut**: it is here to use the types of `ssf` from the producing
+side and to be something a receiver can be run against; its API may still change, and it keeps
+everything in memory.
+
+```go
+settings := transmitter.NewSettings("https://idp.example")
+settings.EventsSupported = []string{"CaepSessionRevoked", "CaepCredentialChange"}
+signer, err := transmitter.NewKeySigner(key)        // a *signing.Signer with a key id; GenerateKeySigner() for a test
+tx, err := transmitter.New(settings, signer, transmitter.Options{})
+tx.Start(ctx)                                       // tries failed pushes again, keeps the outbox tidy
+defer tx.Stop(ctx)
+
+receivers, err := transmitter.NewFixedTokenAuthenticator("receiver", accessToken, transmitter.AccessManage)
+endpoints, err := transmitter.NewEndpointsOf(tx, receivers)
+mux.Handle("/", endpoints)                          // or ask transmitter.MayHandle(r.URL.EscapedPath())
+
+// when a session ends
+event, err := caep.NewEvent("CaepSessionRevoked").Event()
+jtis, err := tx.Publish(ctx, event, ssf.IssSub("https://idp.example", userID))
+```
+
+What it does:
+
+- publishes the transmitter metadata (SSF 1.0, section 7) and its JWK Set;
+- lets a receiver create, read, update, replace and delete its stream, read and set its status,
+  add and remove subjects, and ask for a verification event (section 8.1), with `READ`
+  (`ssf.read`) and `MANAGE` (`ssf.manage`) access as the CAEP Interoperability Profile divides it;
+- signs one SET per event and stream (RFC 8417) and delivers it **polled** (RFC 8936) or
+  **pushed** (RFC 8935), through an outbox with retries, a backoff, `Retry-After` and dead
+  letters; a paused stream keeps its events, a disabled one drops them;
+- takes events of any family (`tx.Publish(ctx, event, subject)`), also under an idempotency key
+  or with a `txn` of the application (`tx.PublishWith`);
+- serves several issuers, one per tenant, from shared stores (`transmitter.Transmitters`).
+
+| Endpoint, below the issuer | |
+|---|---|
+| `/.well-known/ssf-configuration` (before the path of the issuer) | transmitter metadata |
+| `/jwks` | JWK Set |
+| `/streams` | stream configuration: `POST`, `GET`, `PATCH`, `PUT`, `DELETE` |
+| `/status` | stream status: `GET`, `POST` |
+| `/subjects:add`, `/subjects:remove` | subjects of a stream |
+| `/verify` | verification request |
+| `/poll/{stream_id}` | poll delivery |
+
+What a transmitter works with is given to `transmitter.Options`, each with a default for one
+process: `StreamStore`, `StreamSubjectStore` and `OutboxStore` (in memory), `SETPusher` (HTTP),
+`PushEndpointPolicy` (https only; `PublicAddressesOnly` keeps it out of its own network),
+`SecretStore` (the `Authorization` header a receiver wants on its pushes, kept with the stream),
+`StreamEventFilter`, `Lock`, `OutboxListener`. `tx.Streams()` is the stream management without
+HTTP, for a receiver and for whoever operates the transmitter (`SetStatus`, `Delete`,
+`SendVerification`, `ExpireInactiveStreams`), and `tx.Outbox()` shows what waits and what was
+given up.
+
+Limits, on purpose for now: one stream per receiver, or one per delivery method
+(`Settings.StreamPerDeliveryMethod`); poll requests are answered at once, also with
+`returnImmediately: false`; a receiver is known by a fixed token, or by a `ReceiverAuthenticator`
+of the application; pushes go to https URLs only unless `Settings.InsecurePushEndpointPatterns`
+names others, for development; a failed push is tried again by the clock, so SETs may arrive out
+of order after a failure. Not there yet, where the Java library has them: stores on a database,
+OAuth 2.0 access tokens, introspection and DPoP for receivers, receiver registrations, the
+profile of the drafts before SSF 1.0, subject and event mappers, metrics and tracing, the
+transmitter plans of the conformance suite, and examples.
+
 ## Examples
 
 [`receiver-examples/`](receiver-examples) holds the ports of the Spring Boot examples: a resource server that rejects
@@ -636,11 +703,8 @@ manual runs against a suite of your own.
 
 ## Not included (yet)
 
-- A transmitter: this is a receiver library. `ssf.NewSET`, the event builders and `ssf/signing`
-  make and sign SETs for tests and small senders, and `ssf` has the vocabulary of both sides
-  (`ssf.ParseStreamRequest`, `ssf.NewStreamConfigurationBuilder`,
-  `ssf.NewTransmitterMetadataBuilder`); the stream management and delivery of a transmitter are
-  not here yet.
+- A transmitter for production: package `transmitter` is a first cut that keeps everything in
+  memory, see [A transmitter](#a-transmitter) for what it leaves out.
 - An OpenTelemetry or Prometheus implementation of `Metrics`; it is a small interface, implement
   it over your meter.
 - Session integrations for gorilla/sessions or scs; `SessionTerminator` and `SubjectMatchesWithin` are
