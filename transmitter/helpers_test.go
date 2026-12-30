@@ -2,6 +2,7 @@ package transmitter_test
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"net/http"
@@ -291,4 +292,10 @@ func (r routes) RoundTrip(request *http.Request) (*http.Response, error) {
 	served.Host = request.URL.Host
 	handler.ServeHTTP(recorder, served)
 	return recorder.Result(), nil
+}
+
+// thumbprintOf is the base64url of the SHA-256 of what a token is bound to.
+func thumbprintOf(data []byte) string {
+	digest := sha256.Sum256(data)
+	return base64.RawURLEncoding.EncodeToString(digest[:])
 }
