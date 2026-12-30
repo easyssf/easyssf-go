@@ -687,13 +687,76 @@ package are the files of the Java library, for an installation with a migration 
 own. An event is queued in a transaction of the application with an outbox store over that
 transaction (`sqlstore.NewOutboxStore(sqlcore.NewOperations(tx, dialect), prefix, nil)`).
 
+### Receivers with OAuth 2.0 access tokens
+
+A receiver is known by a fixed token (`NewFixedTokenAuthenticator`), by a `ReceiverAuthenticator`
+of the application, or by an access token its authorization server issued to its client, as the
+CAEP Interoperability Profile has it. `AnyOf` puts several authenticators in a row.
+
+```go
+oauth := transmitter.DefaultOAuth2Settings()        // scopes ssf.manage and ssf.read, tokens of the client itself only
+
+// tokens that are JWTs (RFC 9068), verified with the keys of their issuer
+jwts, err := transmitter.NewIssuerAuthenticator(
+    map[transmitter.OAuth2Client]string{{Issuer: "https://login.acme.example", ClientID: "ssf-client"}: "acme"},
+    transmitter.JWTAccessTokenVerifiers(httpClient, oauth, nil), oauth)
+
+// opaque tokens, and tokens that are to be refused as soon as they are revoked (RFC 7662)
+introspector, err := transmitter.NewHTTPTokenIntrospector("https://login.globex.example/oauth2/introspect",
+    "transmitter", clientSecret, oauth, transmitter.IntrospectorOptions{})
+introspected, err := transmitter.NewIntrospectionAuthenticator("https://login.globex.example",
+    map[string]string{"ssf-client": "globex"}, introspector, oauth)
+
+endpoints, err := transmitter.NewEndpointsOf(tx, transmitter.AnyOf(jwts, introspected))
+```
+
+- **Who is a receiver** is named, with the issuer of its tokens and its client there: a good
+  token of any other client, or of an issuer nobody named, is refused. The same client
+  identifier at two issuers is two receivers.
+- **What a token allows** follows from its scopes: `ssf.manage` everything, `ssf.read` reading
+  the configuration and the status of streams and polling them (`ManageScope`, `ReadScope`). A
+  good token with neither is known and gets 403.
+- **The token has to be for the transmitter**: its `aud` names the issuer of the transmitter
+  that is called, or one of `OAuth2Settings.Audiences`. Without that every token the client ever
+  got, for whatever API, would open the transmitter.
+- **Only a token of the client itself** is accepted by default (client credentials grant), and
+  not one a user got for the client: `ClientCredentialsOnly`. Authorization servers do not agree
+  on how a token shows that, nor on where the client is named: `ClientTokenClaims` (by default
+  `sub` is the client; Keycloak has
+  `preferred_username = service-account-{client_id:lowercase}` in a JWT and the same as
+  `username` in an introspection response) and `ClientIDClaims` (`client_id`, then `azp`).
+- **A JWT** has to be signed with an RSA or EC key of its issuer, be an access token by its
+  type (`at+jwt`; `JWT` or no type for older authorization servers), name the issuer and have
+  an `exp` that is not reached. The keys are at the JWK Set URI that is named for the issuer
+  (the map given to `JWTAccessTokenVerifiers`), or where its metadata says (OpenID Connect
+  Discovery, RFC 8414), read with the first token and again for a key that is new. An
+  authorization server that cannot be reached is not asked again for ten seconds. A JWT is not
+  checked with its issuer: one that was revoked is good until it expires. Another verification
+  is an `AccessTokenVerifier` of the application.
+- **Introspection** asks the authorization server about every token, as a client with a secret
+  (`client_secret_basic`, `client_secret_post` or `client_secret_jwt`), or keeps an answer for
+  `IntrospectionCacheDuration`, which is also how long a revoked token still works. A token
+  that is a JWT of another issuer is not shown to it. An opaque token does not say whose it is:
+  with two authorization servers to ask, each would be shown the tokens of the other, so
+  introspect at one, and have the others issue JWTs.
+- **A token bound to its holder** is accepted from that holder only: one bound to a client
+  certificate (RFC 8705, `cnf.x5t#S256`) with that certificate in the TLS handshake, one bound
+  to a key (DPoP, RFC 9449, `cnf.jkt`) with the `DPoP` scheme and a proof for the request, which
+  needs a verifier in `authenticator.DPoP`, `transmitter.NewJWTDPoPProofVerifier(nil, nil, 0)`; without it a
+  token bound to a key is refused. A proof is good once, for a minute; the proofs that were
+  used are kept in memory, so several instances need a `DPoPProofStore` they share. The proof
+  names the URL the receiver called: behind a proxy that ends TLS, `Endpoints.ExternalURL` has
+  to say that URL.
+- **Authorization servers are called with TLS**, for their metadata, their keys and their
+  introspection endpoint, or on a loopback address; `OAuth2Settings.InsecureURLPatterns`
+  (`http://keycloak:8080/*`) names others, for development. Redirects are not followed.
+
 Limits, on purpose for now: one stream per receiver, or one per delivery method
 (`Settings.StreamPerDeliveryMethod`); poll requests are answered at once, also with
-`returnImmediately: false`; a receiver is known by a fixed token, or by a `ReceiverAuthenticator`
-of the application; pushes go to https URLs only unless `Settings.InsecurePushEndpointPatterns`
+`returnImmediately: false`; pushes go to https URLs only unless `Settings.InsecurePushEndpointPatterns`
 names others, for development; a failed push is tried again by the clock, so SETs may arrive out
-of order after a failure. Not there yet, where the Java library has them: OAuth 2.0 access tokens, introspection and DPoP for receivers, receiver registrations, the
-profile of the drafts before SSF 1.0, subject and event mappers, metrics and tracing, and
+of order after a failure. Not there yet, where the Java library has them: receiver registrations
+and the receivers of a configuration, the profile of the drafts before SSF 1.0, subject and event mappers, metrics and tracing, and
 examples.
 
 ## Examples

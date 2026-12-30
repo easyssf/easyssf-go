@@ -86,6 +86,27 @@ the SETs whose `jti` no store keeps instead of fetching them for good.
 
 ### Added
 
+- **OAuth 2.0 access tokens for the receivers of a transmitter**, the `auth.oauth2` package of
+  the Java library in package `transmitter`. `AccessTokenAuthenticator` is a
+  `ReceiverAuthenticator` for receivers that are clients of an authorization server: access
+  follows from the scopes (`ssf.manage`, `ssf.read`), the token has to be for the transmitter
+  (`aud`), and by default it has to be one the client got for itself. `NewIssuerAuthenticator`
+  knows receivers by tokens that are JWTs (RFC 9068), verified by an `AccessTokenVerifier` per
+  issuer; `JWTAccessTokenVerifier` is the one of the library, with the keys at a JWK Set URI or
+  where the metadata of the issuer says (`AuthorizationServerJWKSetURI`: OpenID Connect
+  Discovery and RFC 8414). `NewIntrospectionAuthenticator` asks the authorization server
+  about every token (RFC 7662) through a `TokenIntrospector`; `HTTPTokenIntrospector`
+  authenticates with `client_secret_basic`, `client_secret_post` or `client_secret_jwt`, and
+  answers are kept for `OAuth2Settings.IntrospectionCacheDuration`. A token that is bound to
+  its holder is accepted from that holder only: to a client certificate (RFC 8705) with that
+  certificate, to a key (DPoP, RFC 9449) with a proof that `JWTDPoPProofVerifier` verifies and
+  a `DPoPProofStore` remembers, in memory by default. `OAuth2Settings` has what holds for all
+  of them; authorization servers are called with TLS, on a loopback address, or where
+  `InsecureURLPatterns` allows it for development. Where the Java library has an abstract
+  class with two subclasses, there is one authenticator over an `AccessTokenSource`
+  (`IssuerTokens`, `IntrospectedTokens`). `SsfOAuth2Receivers`, which makes the authenticators
+  from the receivers of a configuration, is not ported, as receiver registrations are not.
+
 - The `conformance` module has the transmitter plans of the OpenID conformance suite next to the
   receiver plans: `TransmitterUnderTest`, package `transmitter` with what the suite needs
   (a state without streams for every module, pushes that trust the certificate of the suite,
@@ -123,11 +144,10 @@ the SETs whose `jti` no store keeps instead of fetching them for good.
   remove a subject are `/subjects/add` and `/subjects/remove`, without the colon the examples
   of the specification have, which some clients and proxies send percent-encoded; with
   `Settings.SubjectManagementEnabled = false` a transmitter does without them: its metadata
-  names neither and they answer 404. `Options.VerificationListener` is told of a verification a
+  names neither and they answer 404, whatever is sent. `Options.VerificationListener` is told of a verification a
   receiver asked for. Everything is kept in memory
   unless the options name other stores: `StreamStore`, `StreamSubjectStore`, `OutboxStore`,
-  `SecretStore` and `Lock` are the interfaces of the Java library. Not there yet: OAuth 2.0
-  access tokens, introspection and DPoP for receivers, receiver
+  `SecretStore` and `Lock` are the interfaces of the Java library. Not there yet: receiver
   registrations, the profile of the drafts, mappers, metrics and examples. The API may still change.
 
 - `sqlstore.Migrator` applies numbered schema migrations and notes them in a version table, by

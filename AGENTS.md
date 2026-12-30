@@ -36,7 +36,7 @@ One Go module, `github.com/easyssf/easyssf-go`. Packages, in dependency order:
 | `ssf/caep`, `ssf/risc`, `ssf/scim` | The typed events per family: kinds / operations, common and event-specific claims, the `scim` subject; the builders `caep.NewEvent`, `risc.NewEvent`, `scim.NewEvent` (`caep.NewPayload` for the payload alone) | `easyssf-core::{caep,risc,scim}` | `ssf` |
 | `ssf/signing` | `Signer`: signs the claims of `ssf.NewSET` as a SET with an RSA, ECDSA or Ed25519 key, for tests and small senders; keeps go-jose out of `ssf` | none, Go only | `ssf`, `go-jose/v4` |
 | `receiver` | The receiver: verification, what a receiver demands of a SET (`SETPolicy`, `SETMaxAgePolicy`), de-duplication, push, poll, stream management, typed handlers, revocation, session termination, metrics, `Config`, `Transmitter` and `Receiver` | `easyssf-receiver` incl. `config` and `receiver` | `ssf`, `go-jose/v4` |
-| `transmitter` | A minimal transmitter: `Settings`, `Transmitter` and `Transmitters`, `StreamService`, `Dispatcher`, the outbox (`OutboxStore`, `OutboxDrainer`, `OutboxSETDelivery`, `PushDeliveryHandler`, `PollService`), `SETPusher`, `KeySigner`, `ReceiverAuthenticator`, `Endpoints` (an `http.Handler`); in memory unless given other stores | the core of `easyssf-transmitter` | `ssf`, `ssf/signing`, `go-jose/v4` |
+| `transmitter` | A minimal transmitter: `Settings`, `Transmitter` and `Transmitters`, `StreamService`, `Dispatcher`, the outbox (`OutboxStore`, `OutboxDrainer`, `OutboxSETDelivery`, `PushDeliveryHandler`, `PollService`), `SETPusher`, `KeySigner`, `ReceiverAuthenticator`, OAuth 2.0 for receivers (`AccessTokenAuthenticator`, `IssuerTokens`, `IntrospectedTokens`, `JWTAccessTokenVerifier`, `JWTDPoPProofVerifier`, `OAuth2Settings`), `Endpoints` (an `http.Handler`); in memory unless given other stores | the core of `easyssf-transmitter` and its `auth.oauth2` | `ssf`, `ssf/signing`, `go-jose/v4` |
 | `sqlcore` | What the database stores of both sides share: `Operations`, `Dialect`, `Error`, `Row`, the `Migrator` with `MigrationsFromScripts`, `Key`; no stores | `easyssf-core::jdbc` | stdlib |
 | `transmitter/sqlstore` | The tables of the transmitter shared with Java: `StreamStore`, `StreamSubjectStore`, `OutboxStore`, `Lock`, `Stores`, the schema and its migrations (`schema.go`), the statements (`statements.go`) | `easyssf-transmitter-jdbc` | `transmitter`, `sqlcore` |
 | `ssftest` | `TestTransmitter`: signs SETs, serves metadata and JWK Set, issues tokens, emulates stream management and the poll endpoint, in-process over an `http.RoundTripper` | `easyssf-test` | `ssf`, `go-jose/v4` |
@@ -234,6 +234,7 @@ The Java test classes and their Go files, so that the four suites can be compare
 | `SsfStreamRulesTests`, `SsfStreamAdministrationTests`, `SsfSubjectExclusionTests`, `SsfStreamSubjectStoreTests`, `SsfStreamEventFilterTests`, `SsfPushEndpointPolicyTests`, `SsfLocalTransmitterTests`, `SsfSecretStoreTests`, `SsfEventStreamTests` | `transmitter/stream_test.go` |
 | `SsfPushDeliveryTests`, `JdkSsfSetPusherTests`, `SsfIdempotentPublishTests`, `SsfTransactionIdTests`, `SsfMaxSetSizeTests`, `SsfOutboxDrainerTests`, `SsfOutboxBackoffTests` | `transmitter/delivery_test.go` |
 | `SsfTransmittersTests`, `SsfTransmitterSettingsTests`, `SsfSetSignerRotationTests`, `SsfSetRoundTripTests`, `SsfReceiverAuthenticatorTests`, `SsfReceiverAccessTests` | `transmitter/transmitters_test.go` |
+| `IssuerSsfReceiverAuthenticatorTests`, `NimbusSsfAccessTokenVerifierTests`, `NimbusSsfDpopProofVerifierTests`, `IntrospectionSsfReceiverAuthenticatorTests`, the issuer tests of `SsfOAuth2ReceiversTests` | `transmitter/oauth2_test.go`, `oauth2_jwt_test.go`, `dpop_test.go`, `introspection_test.go` |
 | `JdbcSsfOutboxStoreTests`, `JdbcSsfStreamStoresTests`, `JdbcSsfTransmitterTests`, `SsfTransmitterJdbcStatementsTests` | `transmitter/sqlstore/stores_test.go`, `schema_test.go`, `transmitter_test.go` |
 | `ConformanceSuiteModulesTests`, `ConformanceRunLocalTransmitterTests`, the four plan tests | `conformance/modules_test.go`, `conformance/run_test.go`, `conformance/plans_test.go` |
 | `AbstractTransmitterConformanceTest`, `SpringTransmitterConformanceTest`, the four transmitter plan tests | `conformance/transmitter.go`, `conformance/transmitter_test.go`, `conformance/transmitter_plans_test.go` |
@@ -278,7 +279,15 @@ purpose: nothing in production sends them.
 The transmitter is one package, as the receiver is: the Java packages `stream`, `delivery`,
 `outbox`, `auth`, `http`, `set`, `settings`, `registry` are the files `stream.go` and
 `streamservice.go`, `dispatcher.go` and `delivery.go`, `outbox.go` and `drainer.go`, `auth.go`,
-`endpoints.go`, `signer.go`, `settings.go`, `transmitter.go`. Its stores name the issuer in
+`endpoints.go`, `signer.go`, `settings.go`, `transmitter.go`; `auth.oauth2` is `oauth2.go`,
+`oauth2_jwt.go` (the verifier and the metadata of an authorization server), `introspection.go`
+and `dpop.go`. Where Java has the abstract `AccessTokenSsfReceiverAuthenticator` with a
+subclass per kind of token, Go has one `AccessTokenAuthenticator` over an `AccessTokenSource`
+(`IssuerTokens`, `IntrospectedTokens`), and `OAuth2Settings` is given to the constructors
+where Java has setters: an authenticator does not change after it was made, the tests make a
+new one. The JWT verifier keeps the keys of an issuer itself (five minutes, read again for an
+unknown `kid` every 30 seconds at most), as Nimbus does for Java, and does not use the JWK Set
+cache of `receiver`, which it must not import. Its stores name the issuer in
 every operation, as the Java ones do, so that the tables of `easyssf-transmitter-jdbc` can be
 shared later. Where Java has builders it has options structs (`Options`,
 `StreamServiceOptions`, `OutboxSettings`) and `Settings` with exported fields that `New`
@@ -297,8 +306,8 @@ its JSON with sorted names and without the HTML escaping of `encoding/json`, whi
 Nimbus writes; names are sorted by bytes, where Java sorts by UTF-16 code units, which differs
 for names outside of the Basic Multilingual Plane only.
 
-Not ported yet: `JdbcSsfReceiverRegistrationStore`, the `auth.oauth2` package (access tokens, introspection, DPoP),
-`SsfReceiverRegistration` and with it per-receiver limits and the verification event whatever
+Not ported yet: `JdbcSsfReceiverRegistrationStore`, `SsfOAuth2Receivers` (the authenticators
+from the receivers of a configuration), `SsfReceiverRegistration` and with it per-receiver limits and the verification event whatever
 the status, the SSE profile of the drafts, `SsfSubjectMapper`, `SsfEventMapper`,
 `SsfSubjectMatcher`, `SsfPushAuthorizer` beyond `HTTPSETPusher.Authorize`,
 `SsfTransmitterAuthorizer`, metrics, observations, long polling, the transmitter plans on
