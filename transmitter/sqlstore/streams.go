@@ -356,6 +356,8 @@ type Stores struct {
 	Outbox *OutboxStore
 	// Lock is the lock the nodes share.
 	Lock *Lock
+	// Receivers keeps the registrations of the receivers.
+	Receivers *ReceiverRegistrationStore
 }
 
 // NewStores are the stores of a transmitter in the tables with the prefix,
@@ -364,11 +366,12 @@ type Stores struct {
 // not looked at: see Prepare.
 func NewStores(ops *sqlcore.Operations, prefix string, clock transmitter.Clock) *Stores {
 	return &Stores{Streams: NewStreamStore(ops, prefix), Subjects: NewStreamSubjectStore(ops, prefix), Outbox: NewOutboxStore(ops, prefix, clock),
-		Lock: NewLock(ops, prefix, clock)}
+		Lock: NewLock(ops, prefix, clock), Receivers: NewReceiverRegistrationStore(ops, prefix)}
 }
 
 // Options are the given options of a transmitter with these stores in them.
 func (s *Stores) Options(options transmitter.Options) transmitter.Options {
 	options.StreamStore, options.SubjectStore, options.OutboxStore, options.Lock = s.Streams, s.Subjects, s.Outbox, s.Lock
+	options.ReceiverRegistrations = s.Receivers
 	return options
 }

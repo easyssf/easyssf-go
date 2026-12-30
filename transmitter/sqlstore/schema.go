@@ -1,8 +1,8 @@
 // Package sqlstore holds the database stores of the easyssf transmitter on database/sql: the
-// streams, the subjects registered with them, the outbox and the lock, in the tables of
-// easyssf-transmitter-jdbc of the Java library (EASYSSF_STREAM, EASYSSF_STREAM_SUBJECT,
-// EASYSSF_OUTBOX, EASYSSF_LOCK), so that applications of both can share one database. The
-// table EASYSSF_RECEIVER of that schema is created as well and not used yet.
+// streams, the subjects registered with them, the outbox, the lock and the registrations of
+// receivers, in the tables of easyssf-transmitter-jdbc of the Java library (EASYSSF_STREAM,
+// EASYSSF_STREAM_SUBJECT, EASYSSF_OUTBOX, EASYSSF_LOCK, EASYSSF_RECEIVER), so that
+// applications of both can share one database.
 //
 // Everything that is looked up is looked up by a column ending in _KEY, the SHA-256 of what it
 // stands for in lower-case hex (sqlcore.Key): an issuer is a URL of any length, and the default

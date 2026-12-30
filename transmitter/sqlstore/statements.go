@@ -61,10 +61,11 @@ func (s statements) insertIgnoringDuplicates(table string, columns, keyColumns [
 	return insert
 }
 
-func (s statements) outboxTable() string  { return OutboxTable(s.prefix) }
-func (s statements) streamTable() string  { return StreamTable(s.prefix) }
-func (s statements) subjectTable() string { return StreamSubjectTable(s.prefix) }
-func (s statements) lockTable() string    { return LockTable(s.prefix) }
+func (s statements) outboxTable() string   { return OutboxTable(s.prefix) }
+func (s statements) streamTable() string   { return StreamTable(s.prefix) }
+func (s statements) subjectTable() string  { return StreamSubjectTable(s.prefix) }
+func (s statements) lockTable() string     { return LockTable(s.prefix) }
+func (s statements) receiverTable() string { return ReceiverTable(s.prefix) }
 
 func (s statements) outboxSettle(changes string) string {
 	return "UPDATE " + s.outboxTable() + " SET " + changes + ", " + outboxUnclaimed + " WHERE ID = ? AND CLAIM_TOKEN = ? AND STATUS = 'PENDING'"
@@ -260,6 +261,36 @@ func (s statements) streamTouch() string {
 
 func (s statements) streamDelete() string {
 	return "DELETE FROM " + s.streamTable() + " WHERE ISSUER_KEY = ? AND STREAM_ID = ?"
+}
+
+// ---- the receivers
+
+// receiverColumns are the columns of the receiver table, in the order receiverInsert sets
+// them.
+var receiverColumns = []string{"ISSUER_KEY", "NAME_KEY", "ISSUER", "NAME", "CLIENT_KEY", "REGISTRATION"}
+
+func (s statements) receiverSelectByName() string {
+	return "SELECT REGISTRATION FROM " + s.receiverTable() + " WHERE ISSUER_KEY = ? AND NAME_KEY = ?"
+}
+
+func (s statements) receiverSelectByClient() string {
+	return "SELECT REGISTRATION FROM " + s.receiverTable() + " WHERE ISSUER_KEY = ? AND CLIENT_KEY = ?"
+}
+
+func (s statements) receiverSelectAll() string {
+	return "SELECT REGISTRATION FROM " + s.receiverTable() + " WHERE ISSUER_KEY = ? ORDER BY NAME"
+}
+
+func (s statements) receiverUpdate() string {
+	return "UPDATE " + s.receiverTable() + " SET CLIENT_KEY = ?, REGISTRATION = ? WHERE ISSUER_KEY = ? AND NAME_KEY = ?"
+}
+
+func (s statements) receiverInsert() string {
+	return s.insertIgnoringDuplicates(s.receiverTable(), receiverColumns, []string{"ISSUER_KEY", "NAME_KEY"})
+}
+
+func (s statements) receiverDelete() string {
+	return "DELETE FROM " + s.receiverTable() + " WHERE ISSUER_KEY = ? AND NAME_KEY = ?"
 }
 
 // ---- the subjects of the streams
