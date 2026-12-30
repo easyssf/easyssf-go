@@ -175,14 +175,19 @@ func Families() []Family {
 	return families
 }
 
-// FamilyNames are the names of the families as a configuration writes them, in lower case,
-// for a message that says which there are.
+// FamilyNames are the names of the families as a configuration writes them, for a message
+// that says which there are: in lower case where that is a name the family is found by
+// (FamilyNamed), and as it was registered otherwise, as lower case is not the same name for
+// every letter.
 func FamilyNames() []string {
 	registry.RLock()
 	defer registry.RUnlock()
 	names := make([]string, len(registry.families))
 	for i, known := range registry.families {
-		names[i] = strings.ToLower(known.name)
+		names[i] = known.name
+		if lowerCase := strings.ToLower(known.name); familyNamed(lowerCase) == Family(i+1) {
+			names[i] = lowerCase
+		}
 	}
 	return names
 }

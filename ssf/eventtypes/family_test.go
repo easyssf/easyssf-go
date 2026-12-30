@@ -231,6 +231,31 @@ func TestANameIsAFamilyOrAnAliasAlsoWhereItsCaseIsNotTheOneOfLatinLetters(t *tes
 	}
 }
 
+func TestNamesOfTheFamiliesAreOnesTheyAreFoundBy(t *testing.T) {
+	// lower case of the dotted capital I is i, which is no name this family is found by
+	dotted, err := RegisterFamily("D\u0130SK", "urn:family:disk:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.EqualFold(strings.ToLower("D\u0130SK"), "D\u0130SK") {
+		t.Fatal("lower case of the dotted capital I is the same name")
+	}
+	names := FamilyNames()
+	for _, expected := range []string{"caep", "ssf", "D\u0130SK"} {
+		if !slices.Contains(names, expected) {
+			t.Fatalf("%q is missing in %v", expected, names)
+		}
+	}
+	for _, name := range names {
+		if FamilyNamed(name) == 0 {
+			t.Fatalf("no family is found by %q", name)
+		}
+	}
+	if FamilyNamed("D\u0130SK") != dotted {
+		t.Fatal("the family is not found by its name")
+	}
+}
+
 func TestNameOfAConfigurationThatIsNoEventTypeIsToldFromOne(t *testing.T) {
 	for _, name := range []string{"CaepSessionRevokd", "not a uri", ""} {
 		if uri, ok := ResolveName(name); ok || uri != "" {
