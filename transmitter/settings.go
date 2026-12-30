@@ -107,6 +107,14 @@ type Settings struct {
 	// InactivityAction is what becomes of a stream whose receiver was not seen for the
 	// InactivityTimeout; it is paused by default.
 	InactivityAction InactivityAction
+	// SubjectManagementEnabled says whether receivers add subjects to their streams and remove
+	// them: the Add Subject and the Remove Subject Endpoint, which SSF 1.0, section 7.1 has as
+	// optional. On with NewSettings. A transmitter that delivers the events of all subjects and
+	// has no use for the two leaves them out: its metadata does not name them and they are not
+	// there (404). Subjects that were registered before stay in effect, and the application
+	// still manages them itself (StreamService.AddSubject): with DefaultSubjectsNone it is the
+	// only one that says whose events a stream gets, and a stream gets none until it does.
+	SubjectManagementEnabled bool
 	// InsecurePushEndpointPatterns say to which URLs the transmitter pushes without TLS. By
 	// default to none: a SET is pushed over https and nothing else (RFC 8935, section 5.1), also
 	// by a transmitter on the machine of a developer. The patterns are for development, where
@@ -130,6 +138,7 @@ func NewSettings(issuer string) Settings {
 		MinVerificationInterval:        time.Minute,
 		VerifyStreamAfterCreationDelay: 1500 * time.Millisecond,
 		InactivityAction:               InactivityPause,
+		SubjectManagementEnabled:       true,
 	}
 }
 

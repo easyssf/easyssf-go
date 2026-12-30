@@ -28,11 +28,14 @@ const (
 	// StatusPath is the status endpoint (SSF 1.0, section 8.1.2), below the issuer.
 	StatusPath = "/status"
 	// AddSubjectPath is the endpoint to add a subject (SSF 1.0, section 8.1.3.2), below the
-	// issuer.
-	AddSubjectPath = "/subjects:add"
+	// issuer. The specification does not say where it is: a receiver has it from the metadata
+	// (add_subject_endpoint, section 7.1). Its examples have a colon in the path
+	// (/subjects:add), which this one has not: some HTTP clients and proxies send a colon
+	// percent-encoded, and a path without one is the same for all of them.
+	AddSubjectPath = "/subjects/add"
 	// RemoveSubjectPath is the endpoint to remove a subject (SSF 1.0, section 8.1.3.3), below
-	// the issuer.
-	RemoveSubjectPath = "/subjects:remove"
+	// the issuer, see AddSubjectPath.
+	RemoveSubjectPath = "/subjects/remove"
 	// VerificationPath is the verification endpoint (SSF 1.0, section 8.1.4.2), below the
 	// issuer.
 	VerificationPath = "/verify"
@@ -210,10 +213,15 @@ func (t *Transmitter) Metadata() *ssf.TransmitterMetadata {
 		endpoint, _ := url.Parse(t.settings.Issuer + path)
 		return endpoint
 	}
-	return ssf.NewTransmitterMetadataBuilder(t.settings.Issuer).SpecVersion(ssf.Version1_0).JWKSURI(at(JWKSPath)).
+	metadata := ssf.NewTransmitterMetadataBuilder(t.settings.Issuer).SpecVersion(ssf.Version1_0).JWKSURI(at(JWKSPath)).
 		DeliveryMethodsSupported(t.settings.DeliveryMethods...).ConfigurationEndpoint(at(ConfigurationPath)).StatusEndpoint(at(StatusPath)).
-		AddSubjectEndpoint(at(AddSubjectPath)).RemoveSubjectEndpoint(at(RemoveSubjectPath)).VerificationEndpoint(at(VerificationPath)).
-		AuthorizationSchemes(t.settings.AuthorizationSchemes...).DefaultSubjects(t.settings.DefaultSubjects).MustBuild()
+		VerificationEndpoint(at(VerificationPath)).AuthorizationSchemes(t.settings.AuthorizationSchemes...).DefaultSubjects(t.settings.DefaultSubjects)
+	// both are optional (SSF 1.0, section 7.1): a transmitter whose receivers do not manage
+	// subjects names neither
+	if t.settings.SubjectManagementEnabled {
+		metadata.AddSubjectEndpoint(at(AddSubjectPath)).RemoveSubjectEndpoint(at(RemoveSubjectPath))
+	}
+	return metadata.MustBuild()
 }
 
 // JWKSet is the JWK Set receivers verify the SETs with, as JSON.

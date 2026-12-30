@@ -66,7 +66,7 @@ type EndpointResponse struct {
 //	| /jwks                                                          | JWK Set                      |
 //	| /streams                                                       | GET, POST, PATCH, PUT, DELETE |
 //	| /status                                                        | GET, POST                    |
-//	| /subjects:add, /subjects:remove                                | POST                         |
+//	| /subjects/add, /subjects/remove                                | POST                         |
 //	| /verify                                                        | POST                         |
 //	| /poll/{stream_id}                                              | POST                         |
 type Endpoints struct {
@@ -123,33 +123,12 @@ func MayHandle(path string) bool {
 		return rest == "" || strings.HasPrefix(rest, "/")
 	}
 	for _, endpoint := range endpointPaths {
-		if endpointLength(path, endpoint) > 0 {
+		if strings.HasSuffix(path, endpoint) {
 			return true
 		}
 	}
 	stream := strings.LastIndex(path, "/")
 	return stream > 0 && strings.HasSuffix(path[:stream], PollPath)
-}
-
-// endpointLength is how long the path ends with the endpoint, as it was sent; zero if it does
-// not. The endpoints for the subjects of a stream have a colon in their name (/subjects:add,
-// SSF 1.0, section 8.1.3), which some HTTP clients send percent-encoded (/subjects%3Aadd): the
-// same path (RFC 3986, section 3.3 allows the colon there as it is), so it is read as one. In
-// the name of an endpoint only: the path of an issuer and the identifier of a stream are
-// compared as they were sent, also where one of them has a colon, so that two issuers that
-// differ in how it is written stay two.
-func endpointLength(path, endpoint string) int {
-	if strings.HasSuffix(path, endpoint) {
-		return len(endpoint)
-	}
-	if strings.Contains(endpoint, ":") {
-		for _, colon := range []string{"%3A", "%3a"} {
-			if encoded := strings.ReplaceAll(endpoint, ":", colon); strings.HasSuffix(path, encoded) {
-				return len(encoded)
-			}
-		}
-	}
-	return 0
 }
 
 // target is the transmitter a request is for and the endpoint below its issuer, or the
@@ -176,8 +155,11 @@ func (e *Endpoints) resolve(ctx context.Context, called *url.URL) (*target, erro
 		return e.targetOf(ctx, called, issuerPath, "", true)
 	}
 	for _, endpoint := range endpointPaths {
-		if length := endpointLength(path, endpoint); length > 0 {
-			return e.targetOf(ctx, called, path[:len(path)-length], endpoint, false)
+		// as it was sent: the path of an issuer is compared with what is in front of the
+		// endpoint without decoding it, so that two issuers that differ in how a character is
+		// written stay two
+		if issuerPath, ok := strings.CutSuffix(path, endpoint); ok {
+			return e.targetOf(ctx, called, issuerPath, endpoint, false)
 		}
 	}
 	// a poll endpoint: the identifier of the stream is the last segment
@@ -298,6 +280,10 @@ func (e *Endpoints) Handle(ctx context.Context, request EndpointRequest) Endpoin
 			return e.failed("read the JWK Set", err)
 		}
 		return EndpointResponse{Status: http.StatusOK, Header: jsonHeader(), Body: keys}
+	}
+	if !transmitter.settings.SubjectManagementEnabled && (endpoint == AddSubjectPath || endpoint == RemoveSubjectPath) {
+		// not there, as the metadata says, whoever asks
+		return errorResponse(http.StatusNotFound, "not_found", "There is no such endpoint")
 	}
 	poll := strings.HasPrefix(endpoint, PollPath+"/")
 	// RFC 6750, section 2.3: a token in the query is not looked at

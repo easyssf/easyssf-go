@@ -489,7 +489,7 @@ func TestReadAccessReadsConfigurationAndStatusAndPolls(t *testing.T) {
 	// read access does not change anything
 	for _, changes := range []response{call("POST", "/streams", "Bearer read-only", ssf.Claims{}), call("PATCH", "/streams", "Bearer read-only", ssf.Claims{"stream_id": streamID}),
 		call("DELETE", "/streams?stream_id="+streamID, "Bearer read-only", nil), call("POST", "/status", "Bearer read-only", ssf.Claims{"stream_id": streamID, "status": "paused"}),
-		call("POST", "/verify", "Bearer read-only", ssf.Claims{"stream_id": streamID}), call("POST", "/subjects:add", "Bearer read-only", ssf.Claims{})} {
+		call("POST", "/verify", "Bearer read-only", ssf.Claims{"stream_id": streamID}), call("POST", "/subjects/add", "Bearer read-only", ssf.Claims{})} {
 		if changes.status != 403 || changes.header.Get("WWW-Authenticate") != `Bearer error="insufficient_scope"` {
 			t.Fatalf("%d %v", changes.status, changes.header)
 		}

@@ -15,12 +15,13 @@ import (
 
 func TestPathThatHasTheShapeOfAnEndpointMayBeHandled(t *testing.T) {
 	for _, path := range []string{"/.well-known/ssf-configuration", "/.well-known/ssf-configuration/tenants/acme", "/jwks", "/tenants/acme/streams",
-		"/status", "/subjects:add", "/subjects%3Aadd", "/subjects%3aremove", "/verify", "/poll/abc", "/tenants/acme/poll/abc"} {
+		"/status", "/subjects/add", "/tenants/acme/subjects/remove", "/verify", "/poll/abc", "/tenants/acme/poll/abc"} {
 		if !transmitter.MayHandle(path) {
 			t.Fatal(path)
 		}
 	}
-	for _, path := range []string{"", "/", "/.well-known/ssf-configurations", "/streams/more", "/poll", "/polls/abc", "/api/users"} {
+	for _, path := range []string{"", "/", "/.well-known/ssf-configurations", "/streams/more", "/poll", "/polls/abc", "/api/users", "/subjects:add",
+		"/subjects%3Aadd"} {
 		if transmitter.MayHandle(path) {
 			t.Fatal(path)
 		}
@@ -59,7 +60,7 @@ func TestMetadataAndKeysNeedNoCredentials(t *testing.T) {
 	}
 	parsed, err := ssf.ParseTransmitterMetadata(metadata.json(t))
 	if err != nil || parsed.Issuer() != issuer || parsed.JWKSURI().String() != issuer+"/jwks" || parsed.ConfigurationEndpoint().String() != issuer+"/streams" ||
-		parsed.StatusEndpoint().String() != issuer+"/status" || parsed.AddSubjectEndpoint().String() != issuer+"/subjects:add" ||
+		parsed.StatusEndpoint().String() != issuer+"/status" || parsed.AddSubjectEndpoint().String() != issuer+"/subjects/add" ||
 		parsed.VerificationEndpoint().String() != issuer+"/verify" || parsed.Version() != ssf.Version1_0 || parsed.DefaultSubjects() != "ALL" ||
 		!parsed.SupportsDeliveryMethod(ssf.Push) || !parsed.SupportsDeliveryMethod(ssf.Poll) {
 		t.Fatalf("%v %v", parsed, err)
@@ -208,8 +209,8 @@ func TestMembersOfTheWrongTypeAreRefused(t *testing.T) {
 		"/streams":         {"stream_id": 7},
 		"/status":          {"stream_id": streamID, "status": true},
 		"/verify":          {"stream_id": streamID, "state": 1},
-		"/subjects:add":    {"stream_id": streamID, "subject": "alice"},
-		"/subjects:remove": {"stream_id": streamID, "subject": map[string]any{}},
+		"/subjects/add":    {"stream_id": streamID, "subject": "alice"},
+		"/subjects/remove": {"stream_id": streamID, "subject": map[string]any{}},
 	} {
 		method := "POST"
 		if target == "/streams" {
@@ -530,7 +531,7 @@ func TestStreamGetsOnlyItsSubjectsWhenThatIsTheDefault(t *testing.T) {
 	if jtis := f.publish("CaepSessionRevoked", "alice"); len(jtis) != 0 {
 		t.Fatalf("%v", jtis)
 	}
-	if answer := f.call("POST", "/subjects:add", bearer, ssf.Claims{"stream_id": streamID, "subject": ssf.IssSub(issuer, "alice")}); answer.status != 200 {
+	if answer := f.call("POST", "/subjects/add", bearer, ssf.Claims{"stream_id": streamID, "subject": ssf.IssSub(issuer, "alice")}); answer.status != 200 {
 		t.Fatalf("%d %s", answer.status, answer.body)
 	}
 	if len(f.publish("CaepSessionRevoked", "alice")) != 1 || len(f.publish("CaepSessionRevoked", "bob")) != 0 {
@@ -541,14 +542,13 @@ func TestStreamGetsOnlyItsSubjectsWhenThatIsTheDefault(t *testing.T) {
 	if err != nil || len(jtis) != 1 {
 		t.Fatalf("%v %v", jtis, err)
 	}
-	// the colon of the endpoint may come percent-encoded
-	if answer := f.call("POST", "/subjects%3Aremove", bearer, ssf.Claims{"stream_id": streamID, "subject": ssf.IssSub(issuer, "alice")}); answer.status != 204 {
+	if answer := f.call("POST", "/subjects/remove", bearer, ssf.Claims{"stream_id": streamID, "subject": ssf.IssSub(issuer, "alice")}); answer.status != 204 {
 		t.Fatalf("%d %s", answer.status, answer.body)
 	}
 	if jtis := f.publish("CaepSessionRevoked", "alice"); len(jtis) != 0 {
 		t.Fatalf("%v", jtis)
 	}
-	if f.call("GET", "/subjects:add", bearer, nil).status != http.StatusMethodNotAllowed {
+	if f.call("GET", "/subjects/add", bearer, nil).status != http.StatusMethodNotAllowed {
 		t.Fatal("method")
 	}
 }
@@ -577,5 +577,34 @@ func TestTransmitterThatStartsPutsRightWhatWaitsForItsStreams(t *testing.T) {
 			t.Fatal("what was held for an enabled stream is released when the transmitter starts")
 		}
 		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func TestTransmitterDoesWithoutTheSubjectEndpointsWhereItIsToldTo(t *testing.T) {
+	f := newFixture(t, func(settings *transmitter.Settings, _ *transmitter.Options) {
+		settings.SubjectManagementEnabled, settings.DefaultSubjects = false, transmitter.DefaultSubjectsNone
+	})
+	// its metadata names neither, and they are not there, whoever asks
+	metadata := f.transmitter.Metadata()
+	if metadata.AddSubjectEndpoint() != nil || metadata.RemoveSubjectEndpoint() != nil || metadata.VerificationEndpoint() == nil {
+		t.Fatalf("%v", metadata.Claims())
+	}
+	streamID := f.createStream(nil)
+	for _, target := range []string{"/subjects/add", "/subjects/remove"} {
+		for _, authorization := range []string{bearer, ""} {
+			if answer := f.call("POST", target, authorization, ssf.Claims{"stream_id": streamID, "subject": ssf.IssSub(issuer, "alice")}); answer.status != 404 {
+				t.Fatalf("%s: %d", target, answer.status)
+			}
+		}
+	}
+	// the application still says whose events a stream gets
+	if len(f.publish("CaepSessionRevoked", "alice")) != 0 {
+		t.Fatal("no subject, no events")
+	}
+	if err := f.transmitter.Streams().AddSubject(ctx, receiverName, streamID, ssf.IssSub(issuer, "alice")); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.publish("CaepSessionRevoked", "alice")) != 1 {
+		t.Fatal("the subject the application registered")
 	}
 }
