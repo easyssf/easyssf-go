@@ -21,10 +21,10 @@ type OutboxBackoff struct {
 	Delays []time.Duration
 }
 
-// DefaultOutboxBackoff is eight attempts within about 31 hours: an outage of a receiver over
+// DefaultOutboxBackoff is nine attempts within about 31 hours: an outage of a receiver over
 // a night and a working day is waited out, a receiver that is gone is given up after that.
 func DefaultOutboxBackoff() OutboxBackoff {
-	return OutboxBackoff{MaxAttempts: 8, Delays: []time.Duration{time.Second, 5 * time.Second, 30 * time.Second, 2 * time.Minute,
+	return OutboxBackoff{MaxAttempts: 9, Delays: []time.Duration{time.Second, 5 * time.Second, 30 * time.Second, 2 * time.Minute,
 		10 * time.Minute, time.Hour, 6 * time.Hour, 24 * time.Hour}}
 }
 

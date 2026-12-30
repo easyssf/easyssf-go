@@ -897,7 +897,22 @@ func TestDelaysFollowTheAttemptsAndTheLastOneRepeats(t *testing.T) {
 	}
 	// entries may wait longer than the default backoff takes
 	settings := transmitter.DefaultOutboxSettings(transmitter.OutboxPush)
-	if settings.Backoff.MaxAttempts != 8 || settings.Backoff.MaxRetryDuration() >= settings.PendingMaxAge || settings.Validate() != nil {
+	if settings.Backoff.MaxRetryDuration() >= settings.PendingMaxAge || settings.Validate() != nil {
 		t.Fatal(settings.Backoff.MaxRetryDuration())
+	}
+}
+
+func TestDefaultBackoffWaitsEveryOneOfItsDelays(t *testing.T) {
+	backoff := transmitter.DefaultOutboxBackoff()
+	// an attempt more than there are delays, or the last delay is never waited
+	if backoff.MaxAttempts != len(backoff.Delays)+1 {
+		t.Fatalf("%d attempts for %d delays", backoff.MaxAttempts, len(backoff.Delays))
+	}
+	var all time.Duration
+	for _, delay := range backoff.Delays {
+		all += delay
+	}
+	if took := backoff.MaxRetryDuration(); took != all || took < 31*time.Hour || took > 32*time.Hour {
+		t.Fatal(took)
 	}
 }
