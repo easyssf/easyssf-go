@@ -32,6 +32,10 @@ jobs:
           - TestSSF10PollPlan
           - TestCaepInterop10PushPlan
           - TestCaepInterop10PollPlan
+          - TestTransmitterSSF10PushPlan
+          - TestTransmitterSSF10PollPlan
+          - TestTransmitterCaepInterop10PushPlan
+          - TestTransmitterCaepInterop10PollPlan
     name: ${{ matrix.plan }}
     steps:
       - uses: actions/checkout@v7
