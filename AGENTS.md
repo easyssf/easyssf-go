@@ -402,6 +402,20 @@ push only where something is traced or a `PushAuthorizer` asks for it
 over `*http.Request`, `*http.Client` and `*http.Response` where Java has its own HTTP types;
 a request is sent again with `request.GetBody`.
 
+`Endpoints.CORSDisabled` is `setCorsEnabled(false)`: a field whose zero value is the default,
+where Java has a setter and `setDefaultCorsEnabled` for the starter, which Go does not need, as
+`NewFromConfig` makes the endpoints itself. `PermitsCrossOrigin` takes a context, as it asks
+the `Resolver`, and is false where that fails. go-jose does not keep the `key_ops` of a JWK:
+`signerOf` reads them from the JSON to refuse a key that does not sign, and a published key
+has none, where Java turns `sign` into `verify`. `KeySigner.Rotate` and `Publish` take a
+`signing.Signer`, a key without a JWK around it, so what Java refuses of a key it rotates to
+is refused here where a key is read. An Ed25519 key signs, which the Java library refuses
+since it makes its signers by the type of the key (Nimbus needs Google Tink for one).
+What Java does for SQL Server, queries that pass over locked rows
+(`SsfJdbcDialect.passingOverLockedRows`, `outboxRead`), has no counterpart: the databases
+with stores here read what was committed, which
+`TestLookThroughTheOutboxDoesNotWaitForATransactionThatQueuedASet` holds them to.
+
 `OutboxHealth` is `SsfOutboxHealth` (`health.go`), `PollResponder` is `SsfPollService`, which
 `Options.Polls` replaces, and `Options.NewID` and `NewTransactionID` are the generators of
 `SsfSetFactory`.

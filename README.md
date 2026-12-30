@@ -722,6 +722,15 @@ What it does:
 | `/verify` | verification request |
 | `/poll/{stream_id}` | poll delivery |
 
+The metadata and the JWK Set are public documents, and a page of another origin may read them:
+they are answered with `Access-Control-Allow-Origin: *`, and a preflight request for them is
+answered (CORS). OpenID Connect Discovery recommends that, and so does the draft of SSF 1.1
+(section 7.2), so that a client in a browser can find a transmitter and verify a SET.
+`endpoints.CORSDisabled = true` turns it off. The other endpoints need a token and never permit
+a request of another origin. A CORS middleware of the application that answers preflight
+requests itself can ask `endpoints.PermitsCrossOrigin(ctx, url)`; one that answers them for
+every path has to leave the endpoints of the transmitter out, or it permits what they do not.
+
 What a transmitter works with is given to `transmitter.Options`, each with a default for one
 process: `StreamStore`, `StreamSubjectStore`, `OutboxStore` and `ReceiverRegistrationStore` (in memory), `SETPusher` (HTTP),
 `PushEndpointPolicy` (https only; `PublicAddressesOnly` keeps it out of its own network),
@@ -971,11 +980,12 @@ mux.Handle("/", built.Endpoints)
 | `receivers.<name>.client-id`, `issuer-uri`, `jwk-set-uri` | | the client it is, and the authorization server whose client it is |
 | `receivers.<name>.introspection.uri`, `client-id`, `client-secret`, `client-authentication-method`, `client-assertion-audience` | | asks that authorization server about every token (RFC 7662) |
 | `receivers.<name>.access`, `events`, `delivery-methods`, `audience`, `push-endpoint-urls`, `min-verification-interval`, `inactivity-timeout`, `default-stream-status`, `verify-stream-after-creation`, `verification-regardless-of-status`, `trace-propagation` | | its registration, see [What a receiver may have](#what-a-receiver-may-have) |
-| `signing.jwk-location`, `signing.jwk-set-location` | | a private JWK, or a JWK Set; without either a key is generated for the run, with a warning |
+| `signing.jwk-location`, `signing.jwk-set-location` | | a private JWK, or a JWK Set; without either a key is generated for the run, with a warning. A key whose `use` is not `sig` or whose `key_ops` do not have `sign` is refused |
 | `oauth2.manage-scope`, `read-scope`, `client-credentials-only`, `audiences`, `client-id-claims`, `client-token-claims`, `introspection-cache-duration`, `insecure-urls` | as `DefaultOAuth2Settings` | what an access token has to be like |
 | `outbox.interval`, `batch-size`, `max-attempts`, `backoff`, `claim-lease`, `per-stream-batch-size`, `delivery-concurrency`, `pending-max-age`, `delivered-retention`, `dead-letter-retention`, `parallel` | as `DefaultOutboxSettings` | how pushed SETs are drained |
 | `outbox.poll.pending-max-age`, `delivered-retention`, `dead-letter-retention`, `cleanup-interval` | `168h`, `1h`, `336h`, `1m` | the SETs that wait to be fetched |
 | `endpoints.max-request-size` | `256KB` | |
+| `endpoints.cors.enabled` | `true` | whether the metadata and the JWK Set may be read from a page of another origin (CORS); the endpoints a receiver authenticates for never permit it |
 
 `Config.Validate` reports every failure at once, each with its key
 (`easyssf.transmitter.receivers.partner.issuer-uri: ...`), as a `*transmitter.ConfigError`; it

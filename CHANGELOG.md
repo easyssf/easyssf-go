@@ -154,6 +154,21 @@ the SETs whose `jti` no store keeps instead of fetching them for good.
   several in one database, one per tenant for instance, counts and claims the entries of its
   own issuer, and no index had the issuer, so every entry of the kind was read for it. `Migrate`
   applies it. As in `easyssf-transmitter-jdbc`.
+- **A page of another origin may read the metadata and the JWK Set** of a transmitter (CORS):
+  they are public documents, answered with `Access-Control-Allow-Origin: *`, and a preflight
+  request for them is answered, so that a client in a browser can find a transmitter and verify
+  a SET. OpenID Connect Discovery recommends that, and so does the draft of SSF 1.1 (section
+  7.2). `Endpoints.CORSDisabled` and `easyssf.transmitter.endpoints.cors.enabled: false` turn it
+  off, and `Endpoints.PermitsCrossOrigin` tells whatever answers preflight requests itself.
+  Stream management and poll delivery need a token and never permit a request of another
+  origin.
+- `NewKeySignerFromJWK` and `NewKeySignerFromJWKSet` refuse to sign with a key that says it is
+  for something else: one whose `use` is not `sig` (RFC 7517, section 4.2), and one whose
+  `key_ops` do not have `sign` (section 4.3). The first private key of a JWK Set is the one
+  that signs, and is refused and not passed over. A published key says nothing of its
+  `key_ops`: the Java library published a key that signs as one that signs, which a receiver
+  that goes by them, Web Crypto for instance, does not verify with, and publishes `verify`
+  now.
 - `transmitter.DefaultOutboxBackoff` has nine attempts where it had eight: one more than it
   has delays, so that the last delay, a day, is waited as well before a SET is given up.
 - A push endpoint whose path ends with a dot segment (`/ssf/.`) or has a backslash that is
@@ -194,7 +209,7 @@ the SETs whose `jti` no store keeps instead of fetching them for good.
   occurrence.
 - **A transmitter from a configuration**: `transmitter.Config` has the keys of the Spring Boot
   starter of the Java library under `easyssf.transmitter`: the settings of the transmitter, its
-  `receivers`, `signing`, `oauth2`, `outbox` and `endpoints.max-request-size`. `DefaultConfig`
+  `receivers`, `signing`, `oauth2`, `outbox` and `endpoints`. `DefaultConfig`
   has the defaults to bind over, `Config.Validate` reports every failure at once with its key
   as a `*transmitter.ConfigError`, and `NewFromConfig` puts together the transmitter, its
   receivers, what authenticates them and the endpoints (`Configured`), with what a
