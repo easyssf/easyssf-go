@@ -532,3 +532,45 @@ func TestPushDeliveryNeedsAnEndpointAlsoUnderTheNameTheDraftsHadForIt(t *testing
 		t.Fatalf("%v %v", polled, err)
 	}
 }
+
+func TestNameOfAnEventFamilyAsksForAllItsEventTypesAndIsNoEventTypeFromAPeer(t *testing.T) {
+	// what an application asks for
+	request, err := ssf.NewStreamRequestBuilder().EventsRequested("risc", "CaepSessionRevoked").Build()
+	if err != nil {
+		t.Fatal(err)
+	}
+	requested, _ := request.EventsRequested()
+	risc := eventtypes.OfFamily(eventtypes.RISC)
+	if len(requested) != len(risc)+1 || !reflect.DeepEqual(requested[:len(risc)], risc) || requested[len(risc)] != eventtypes.CaepSessionRevoked {
+		t.Fatalf("%v", requested)
+	}
+	if polled, _ := ssf.PollRequest([]string{"risc", "CaepSessionRevoked"}, "").EventsRequested(); !reflect.DeepEqual(polled, requested) {
+		t.Fatalf("%v", polled)
+	}
+	// what a peer sent is event types: the name of a family is not expanded
+	claims := ssf.Claims{"delivery": ssf.Claims{"method": ssf.PollURI}, "events_requested": []any{"risc", "CaepSessionRevoked"}}
+	sent := []string{"risc", eventtypes.CaepSessionRevoked}
+	parsed, err := ssf.ParseStreamRequest(claims)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if events, _ := parsed.EventsRequested(); !reflect.DeepEqual(events, sent) {
+		t.Fatalf("%v", events)
+	}
+	if events, _ := ssf.StreamRequestFrom(claims).EventsRequested(); !reflect.DeepEqual(events, sent) {
+		t.Fatalf("%v", events)
+	}
+}
+
+func TestFamilyWithoutEventTypesIsAnErrorOfTheBuilderAndAsksForNoneOtherwise(t *testing.T) {
+	if _, err := eventtypes.RegisterFamily("stream-empty", "urn:example:stream-empty:"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ssf.NewStreamRequestBuilder().EventsRequested("stream-empty", "CaepSessionRevoked").Build(); err == nil || !strings.Contains(err.Error(), "stream-empty") {
+		t.Fatalf("%v", err)
+	}
+	if events, named := ssf.PollRequest([]string{"stream-empty", "CaepSessionRevoked"}, "").EventsRequested(); !named ||
+		!reflect.DeepEqual(events, []string{eventtypes.CaepSessionRevoked}) {
+		t.Fatalf("%v", events)
+	}
+}

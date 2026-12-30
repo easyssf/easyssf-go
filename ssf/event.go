@@ -1,6 +1,9 @@
 package ssf
 
 import (
+	"errors"
+	"fmt"
+	"strings"
 	"time"
 
 	"github.com/easyssf/easyssf-go/ssf/eventtypes"
@@ -98,6 +101,124 @@ func NewGenericEvent(eventType string, payload Claims) *GenericEvent {
 		payload = Claims{}
 	}
 	return &GenericEvent{eventType: eventtypes.Resolve(eventType), payload: payload}
+}
+
+// GenericEventBuilder builds a GenericEvent, an event of a type easyssf has no model of, member
+// by member. Besides Member for any member it has the members CAEP 1.0, section 2 defines for
+// all its events, which other profiles take over for theirs: when the event happened, who
+// caused it, and why, for administrators and for users.
+//
+//	event, err := ssf.NewGenericEventBuilder("WiseWorkloadDisabled").
+//		EventTimestamp(time.Now()).
+//		InitiatingEntity(ssf.InitiatingEntityPolicy).
+//		ReasonAdmin("en", "Workload decommissioned").
+//		Member("credential_type", "wit").
+//		Build()
+type GenericEventBuilder struct {
+	eventType string
+	payload   Claims
+	err       error
+}
+
+// NewGenericEventBuilder starts an event of the given type, as URI or as an alias that is
+// registered. An empty type is an error of Build.
+func NewGenericEventBuilder(eventType string) *GenericEventBuilder {
+	b := &GenericEventBuilder{eventType: eventtypes.Resolve(eventType), payload: Claims{}}
+	if strings.TrimSpace(eventType) == "" {
+		b.err = errors.New("eventType must not be empty")
+	}
+	return b
+}
+
+// EventTimestamp sets event_timestamp, when the event happened, which is written in seconds
+// since the epoch.
+func (b *GenericEventBuilder) EventTimestamp(at time.Time) *GenericEventBuilder {
+	return b.Member("event_timestamp", ToEventTimestamp(at))
+}
+
+// InitiatingEntity sets initiating_entity, who invoked the event; "" takes it out.
+func (b *GenericEventBuilder) InitiatingEntity(entity InitiatingEntity) *GenericEventBuilder {
+	if entity == "" {
+		return b.Member(InitiatingEntityClaim, nil)
+	}
+	return b.Member(InitiatingEntityClaim, string(entity))
+}
+
+// ReasonAdmin adds the reason for administrators in a language (reason_admin), a BCP 47 tag
+// such as "en"; call it once per language.
+func (b *GenericEventBuilder) ReasonAdmin(language, reason string) *GenericEventBuilder {
+	return b.localized("reason_admin", language, reason)
+}
+
+// ReasonUser adds the reason for display to the end user in a language (reason_user); call it
+// once per language.
+func (b *GenericEventBuilder) ReasonUser(language, reason string) *GenericEventBuilder {
+	return b.localized("reason_user", language, reason)
+}
+
+// Member sets a member of the event. value is as JSON has it: a string, a number, a boolean, a
+// list or a map of these; nil takes the member out. An empty name is an error of Build.
+func (b *GenericEventBuilder) Member(name string, value any) *GenericEventBuilder {
+	switch {
+	case strings.TrimSpace(name) == "":
+		b.err = errors.Join(b.err, errors.New("the name of a member must not be empty"))
+	case value == nil:
+		delete(b.payload, name)
+	default:
+		b.payload[name] = value
+	}
+	return b
+}
+
+// Members sets members of the event by their names, added to the ones given before; nil for
+// none.
+func (b *GenericEventBuilder) Members(members map[string]any) *GenericEventBuilder {
+	for _, name := range sortedKeys(members) {
+		b.Member(name, members[name])
+	}
+	return b
+}
+
+// localized adds a language to the reasons that are there. A map a caller gave with Member is
+// the caller's: the builder adds to a copy.
+func (b *GenericEventBuilder) localized(name, language, reason string) *GenericEventBuilder {
+	if strings.TrimSpace(language) == "" || strings.TrimSpace(reason) == "" {
+		b.err = errors.Join(b.err, fmt.Errorf("%s: the language and the reason must not be empty", name))
+		return b
+	}
+	byLanguage := map[string]any{}
+	switch given := b.payload[name].(type) {
+	case map[string]any:
+		for tag, text := range given {
+			byLanguage[tag] = text
+		}
+	case map[string]string:
+		for tag, text := range given {
+			byLanguage[tag] = text
+		}
+	}
+	byLanguage[language] = reason
+	b.payload[name] = byLanguage
+	return b
+}
+
+// Build returns the event; an error if the event type, the name of a member, or the language
+// or the text of a reason was empty.
+func (b *GenericEventBuilder) Build() (*GenericEvent, error) {
+	if b.err != nil {
+		return nil, b.err
+	}
+	return &GenericEvent{eventType: b.eventType, payload: copyClaims(b.payload)}, nil
+}
+
+// MustBuild returns the event; it panics where Build returns an error. For tests and programs
+// whose events are fixed.
+func (b *GenericEventBuilder) MustBuild() *GenericEvent {
+	event, err := b.Build()
+	if err != nil {
+		panic(err)
+	}
+	return event
 }
 
 // GenericEventsIn are all events of a SET, whatever their type, in the order of their event type

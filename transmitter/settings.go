@@ -55,7 +55,8 @@ type Settings struct {
 	// 1.0, section 7.1), http on a loopback address only; its endpoints are below it. Without a
 	// slash at its end.
 	Issuer string
-	// EventsSupported are the event types the transmitter can send (alias or URI), the
+	// EventsSupported are the event types the transmitter can send (alias or URI, or the name
+	// of an event family for all its event types, see eventtypes.ResolveAll), the
 	// events_supported of its streams. By default eventtypes.Deliverable: every CAEP, RISC and
 	// SCIM event type easyssf has a constant for. An event type of the application, one with an
 	// alias of eventtypes.RegisterAlias included, is offered when it is named here.
@@ -165,6 +166,8 @@ func (s Settings) Validate() error {
 	}
 	if len(s.EventsSupported) == 0 {
 		fail("EventsSupported must not be empty")
+	} else if _, err := eventtypes.ResolveAll(s.EventsSupported); err != nil {
+		fail("EventsSupported: %v", err)
 	}
 	if len(s.DeliveryMethods) == 0 {
 		fail("DeliveryMethods must not be empty")
@@ -258,13 +261,23 @@ func (s Settings) Offers(method ssf.DeliveryMethod) bool {
 
 // Supports reports whether the transmitter can send events of the type (alias or URI).
 func (s Settings) Supports(eventType string) bool {
-	resolved := eventtypes.Resolve(eventType)
-	for _, supported := range s.EventsSupported {
-		if eventtypes.Resolve(supported) == resolved {
-			return true
+	return oneOf(listedEventTypes(s.EventsSupported), eventtypes.Resolve(eventType))
+}
+
+// listedEventTypes are the event types a setting lists, as URIs, each once: an alias, a URI,
+// or the name of an event family for all its event types (eventtypes.ResolveAll). A family
+// without event types, which Validate refuses, is none.
+func listedEventTypes(names []string) []string {
+	if uris, err := eventtypes.ResolveAll(names); err == nil {
+		return uris
+	}
+	uris := make([]string, 0, len(names))
+	for _, name := range names {
+		if uri := eventtypes.Resolve(name); eventtypes.FamilyNamed(name) == 0 && !oneOf(uris, uri) {
+			uris = append(uris, uri)
 		}
 	}
-	return false
+	return uris
 }
 
 // AllowsPushEndpoint reports whether the transmitter pushes to a URL: to an https URL, and to
@@ -282,15 +295,7 @@ func (s Settings) AllowsPushEndpoint(endpoint *url.URL) bool {
 // normalized are the settings as a transmitter reads them: the event types as URIs, without
 // duplicates, and its own copies of the lists.
 func (s Settings) normalized() Settings {
-	events := make([]string, 0, len(s.EventsSupported))
-	seen := map[string]bool{}
-	for _, eventType := range s.EventsSupported {
-		if uri := eventtypes.Resolve(eventType); !seen[uri] {
-			seen[uri] = true
-			events = append(events, uri)
-		}
-	}
-	s.EventsSupported = events
+	s.EventsSupported = listedEventTypes(s.EventsSupported)
 	s.DeliveryMethods = append([]ssf.DeliveryMethod(nil), s.DeliveryMethods...)
 	if len(s.Profiles) == 0 {
 		s.Profiles = []ssf.Profile{ssf.ProfileSSF1_0}

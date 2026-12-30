@@ -248,7 +248,9 @@ type StreamConfig struct {
 	Management string `json:"management" yaml:"management" mapstructure:"management"`
 	// ID is the stream to look up, if the transmitter assigned one out of band.
 	ID string `json:"id" yaml:"id" mapstructure:"id"`
-	// EventsRequested are the event types to request (alias or URI).
+	// EventsRequested are the event types to request: by alias or URI, and the name of an event
+	// family for all its event types (caep, risc, scim, or one of the EventFamilies of
+	// ssf.Settings with its event-types), see eventtypes.ResolveAll.
 	EventsRequested []string `json:"events-requested" yaml:"events-requested" mapstructure:"events-requested"`
 	// Description is the description of the stream.
 	Description string `json:"description" yaml:"description" mapstructure:"description"`
@@ -992,6 +994,9 @@ func (t *TransmitterConfig) Validate(name string) []string {
 				}
 			}
 		}
+	}
+	if _, err := eventtypes.ResolveAll(t.Stream.EventsRequested); err != nil {
+		failures = append(failures, prefix+"stream.events-requested: "+err.Error())
 	}
 	delivery, _ := t.Delivery()
 	if t.Stream.Management == StreamManagementReceiver && delivery == ssf.Push && t.Push.DeliveryEndpointURL == "" {

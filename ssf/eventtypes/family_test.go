@@ -288,3 +288,127 @@ func TestNameOfAConfigurationIsFoundWhateverItsCaseIs(t *testing.T) {
 		t.Fatal(uri)
 	}
 }
+
+func TestEventTypesOfAFamilyGetTheAliasesTheOnesOfTheSpecificationsHave(t *testing.T) {
+	aliasOf := func(family Family, name string) string {
+		t.Helper()
+		alias, err := family.AliasOf(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return alias
+	}
+	// as the built-in ones are named
+	if aliasOf(CAEP, "session-revoked") != "CaepSessionRevoked" || aliasOf(SCIM, "prov:create:full") != "ScimProvCreateFull" ||
+		Resolve(aliasOf(RISC, "account-disabled")) != RiscAccountDisabled {
+		t.Fatal("the aliases of the specifications")
+	}
+	family, err := RegisterFamily("fleet-ops", "https://events.fleet.example/v1/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := family.RegisterEventTypes("vehicle-parked", "vehicle:moved"); err != nil {
+		t.Fatal(err)
+	}
+	parked := "https://events.fleet.example/v1/vehicle-parked"
+	if uri, err := family.EventType("vehicle-parked"); err != nil || uri != parked {
+		t.Fatalf("%q %v", uri, err)
+	}
+	if aliasOf(family, "vehicle-parked") != "FleetOpsVehicleParked" || Resolve("FleetOpsVehicleParked") != parked ||
+		Resolve("FleetOpsVehicleMoved") != "https://events.fleet.example/v1/vehicle:moved" {
+		t.Fatal("the aliases of the family")
+	}
+	if !reflect.DeepEqual(OfFamily(family), []string{parked, "https://events.fleet.example/v1/vehicle:moved"}) {
+		t.Fatalf("%v", OfFamily(family))
+	}
+	// once more is the same, also with the separator in front and as the whole URI
+	if err := family.RegisterEventTypes("vehicle-parked", "/vehicle-parked", parked); err != nil {
+		t.Fatal(err)
+	}
+	if uri, _ := family.EventType("/vehicle-parked"); uri != parked || aliasOf(family, parked) != "FleetOpsVehicleParked" || len(OfFamily(family)) != 2 {
+		t.Fatalf("%q %v", uri, OfFamily(family))
+	}
+	// an event type of another namespace is none of this family
+	if err := family.RegisterEventTypes("https://events.other.example/v1/vehicle-parked"); err == nil || !strings.Contains(err.Error(), "fleet-ops") {
+		t.Fatalf("%v", err)
+	}
+	for _, name := range []string{"/", "with space", " ", "urn:other:thing", "URN:other:thing"} {
+		if family.RegisterEventTypes(name) == nil {
+			t.Errorf("%q is an event type of the family", name)
+		}
+	}
+	// and no family has none
+	var none Family
+	if none.RegisterEventTypes("thing") == nil {
+		t.Fatal("no family has an event type")
+	}
+	if _, err := none.EventType("thing"); err == nil {
+		t.Fatal("no family has an event type")
+	}
+}
+
+func TestNameOfAFamilyStandsForItsEventTypesWhereSeveralAreListed(t *testing.T) {
+	family, err := RegisterFamily("listed", "urn:example:listed:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := family.RegisterEventTypes("one", "two"); err != nil {
+		t.Fatal(err)
+	}
+	resolved, err := ResolveAll([]string{"CaepSessionRevoked", "LISTED", "urn:other:thing", "ListedOne"})
+	if err != nil || !reflect.DeepEqual(resolved, []string{CaepSessionRevoked, "urn:example:listed:one", "urn:example:listed:two", "urn:other:thing"}) {
+		t.Fatalf("%v %v", resolved, err)
+	}
+	// a family of a specification is the event types easyssf has a constant for
+	if resolved, err := ResolveAll([]string{"caep"}); err != nil || !reflect.DeepEqual(resolved, OfFamily(CAEP)) {
+		t.Fatalf("%v %v", resolved, err)
+	}
+	// a family nobody named event types of would be a list of nothing
+	if _, err := RegisterFamily("listed-empty", "urn:example:listed-empty:"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ResolveAll([]string{"listed-empty"}); err == nil || !strings.Contains(err.Error(), "listed-empty") {
+		t.Fatalf("%v", err)
+	}
+	if resolved, err := ResolveAll(nil); err != nil || len(resolved) != 0 || family.String() != "listed" {
+		t.Fatalf("%v %v", resolved, err)
+	}
+}
+
+func TestFamilyAliasesResolveBackToTheBuiltInEventTypes(t *testing.T) {
+	for _, family := range Families() {
+		if !family.IsBuiltIn() {
+			continue
+		}
+		for _, uri := range OfFamily(family) {
+			if alias, err := family.AliasOf(uri); err != nil || Resolve(alias) != uri {
+				t.Errorf("%s: %q %v", uri, alias, err)
+			}
+		}
+	}
+	// some aliases spell out more than the URI does
+	if alias, _ := SSF.AliasOf("verification"); alias != "SsfStreamVerification" {
+		t.Fatalf("%q", alias)
+	}
+}
+
+func TestAMalformedEventTypeIsRefusedBeforeItsAliasIsRegistered(t *testing.T) {
+	family, err := RegisterFamily("bad-uri-demo", "https://events.example.org/bad-uri-demo/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if family.RegisterEventTypes("broken%zz") == nil || IsAlias("BadUriDemoBrokenZz") {
+		t.Fatal("an event type that is no URI is registered")
+	}
+	if uri, err := family.EventType("value%20changed"); err != nil || uri != family.Namespace()+"value%20changed" {
+		t.Fatalf("%q %v", uri, err)
+	}
+	// url.Parse does not look at the escapes of a URN
+	urn, err := RegisterFamily("bad-urn-demo", "urn:example:bad-urn-demo:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if urn.RegisterEventTypes("broken%zz") == nil || urn.RegisterEventTypes("cut%2") == nil || IsAlias("BadUrnDemoBrokenZz") {
+		t.Fatal("an event type that is no URN is registered")
+	}
+}

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -422,6 +423,67 @@ func TestEventTypesOfTheApplicationAreNamedByTheirAliases(t *testing.T) {
 	receivers, err := config.ReceiverSettings()
 	if err != nil || receivers[0].Registration.Events[0] != "https://events.acme.example/config-login" {
 		t.Fatalf("%v %v", receivers, err)
+	}
+}
+
+// A family with its event types: each gets an alias, and the name of the family stands for
+// all of them where event types are listed.
+func TestEventTypesOfAFamilyAreSupportedByTheNameOfTheFamily(t *testing.T) {
+	namespace := "https://events.acme.example/transmitter-fleet/"
+	if err := (ssf.Settings{EventFamilies: map[string]ssf.EventFamily{
+		"acme-fleet": {Namespace: namespace, EventTypes: []string{"vehicle-parked", "vehicle-moved"}}}}).Apply(); err != nil {
+		t.Fatal(err)
+	}
+	if eventtypes.Resolve("AcmeFleetVehicleParked") != namespace+"vehicle-parked" {
+		t.Fatal("the alias of an event type of the family")
+	}
+	config := configured(t, `{"events-supported": ["acme-fleet", "CaepSessionRevoked", "acmefleetvehicleparked"],
+		"receivers": {"acme": {"access-token": "secret", "events": ["ACME-FLEET"]}}}`)
+	settings, err := config.Settings()
+	if err != nil || !reflect.DeepEqual(settings.EventsSupported, []string{namespace + "vehicle-moved", namespace + "vehicle-parked", eventtypes.CaepSessionRevoked}) {
+		t.Fatalf("%v %v", settings.EventsSupported, err)
+	}
+	receivers, err := config.ReceiverSettings()
+	if err != nil || !reflect.DeepEqual(receivers[0].Registration.Events, []string{namespace + "vehicle-moved", namespace + "vehicle-parked"}) {
+		t.Fatalf("%v %v", receivers, err)
+	}
+	// the settings and a registration of a program take the name as well
+	programmed := transmitter.NewSettings("https://tx.example")
+	programmed.EventsSupported = []string{"acme-fleet"}
+	if err := programmed.Validate(); err != nil || !programmed.Supports("AcmeFleetVehicleMoved") || programmed.Supports("CaepSessionRevoked") {
+		t.Fatalf("%v", err)
+	}
+	registration := transmitter.NewReceiverRegistration("acme")
+	registration.Events = []string{"acme-fleet"}
+	normalized, err := registration.Normalized()
+	if err != nil || !reflect.DeepEqual(normalized.Events, []string{namespace + "vehicle-moved", namespace + "vehicle-parked"}) {
+		t.Fatalf("%v %v", normalized, err)
+	}
+	if allowed := registration.EventsOutOf([]string{eventtypes.CaepSessionRevoked, namespace + "vehicle-parked"}); !reflect.DeepEqual(allowed, []string{namespace + "vehicle-parked"}) {
+		t.Fatalf("%v", allowed)
+	}
+}
+
+func TestRefusesAFamilyWithoutEventTypesWhereEventTypesAreListed(t *testing.T) {
+	if err := (ssf.Settings{EventFamilies: map[string]ssf.EventFamily{"acme-empty": {Namespace: "https://events.acme.example/transmitter-empty/"}}}).Apply(); err != nil {
+		t.Fatal(err)
+	}
+	_, err := configured(t, `{"events-supported": ["acme-empty"]}`).Settings()
+	assertConfigRefused(t, err, "events-supported", "acme-empty")
+	_, err = configured(t, `{"receivers": {"acme": {"access-token": "secret", "events": ["acme-empty"]}}}`).ReceiverSettings()
+	assertConfigRefused(t, err, "receivers.acme.events", "acme-empty")
+	_, err = configured(t, `{"events-supported": ["NoSuchThing"]}`).Settings()
+	assertConfigRefused(t, err, "events-supported", "'NoSuchThing' is no event type")
+	// and in the settings and a registration of a program
+	programmed := transmitter.NewSettings("https://tx.example")
+	programmed.EventsSupported = []string{"acme-empty"}
+	registration := transmitter.NewReceiverRegistration("acme")
+	registration.Events = []string{"acme-empty"}
+	if err := programmed.Validate(); err == nil || !strings.Contains(err.Error(), "acme-empty") {
+		t.Fatalf("%v", err)
+	}
+	if err := registration.Validate(); err == nil || !strings.Contains(err.Error(), "acme-empty") {
+		t.Fatalf("%v", err)
 	}
 }
 

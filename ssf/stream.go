@@ -372,13 +372,17 @@ type StreamRequest struct {
 // PushRequest asks for a stream the transmitter pushes events to. endpointURL is the push
 // endpoint of the receiver as the transmitter reaches it, authorizationHeader the Authorization
 // header the transmitter has to send ("" for none), eventsRequested the requested event types
-// (alias or URI), description describes the stream ("" for none).
+// (alias or URI, or the name of an event family for all its event types, see
+// eventtypes.ResolveAll), description describes the stream ("" for none). A family without
+// event types that are known by name asks for none: NewStreamRequestBuilder says so with an
+// error.
 func PushRequest(endpointURL *url.URL, authorizationHeader string, eventsRequested []string, description string) *StreamRequest {
 	return factoryRequest(PushDelivery(endpointURL).WithAuthorizationHeader(authorizationHeader), eventsRequested, description)
 }
 
 // PollRequest asks for a stream the receiver polls events from. eventsRequested are the
-// requested event types (alias or URI), description describes the stream ("" for none).
+// requested event types (alias or URI, or the name of an event family, as for PushRequest),
+// description describes the stream ("" for none).
 func PollRequest(eventsRequested []string, description string) *StreamRequest {
 	return factoryRequest(PollDelivery(), eventsRequested, description)
 }
@@ -386,7 +390,7 @@ func PollRequest(eventsRequested []string, description string) *StreamRequest {
 func factoryRequest(delivery *StreamDelivery, eventsRequested []string, description string) *StreamRequest {
 	return &StreamRequest{
 		delivery:        delivery,
-		eventsRequested: resolveDistinct(eventsRequested),
+		eventsRequested: resolveListed(eventsRequested),
 		eventsNamed:     true,
 		description:     description,
 		descriptionSet:  description != "",
@@ -563,10 +567,18 @@ func (b *StreamRequestBuilder) Delivery(delivery *StreamDelivery) *StreamRequest
 	return b
 }
 
-// EventsRequested sets the requested event types (alias or URI). Without arguments the request
-// asks for no events, which is not the same as not saying: leave the method out for that.
+// EventsRequested sets the requested event types: an alias, a URI, or the name of an event
+// family for all its event types that are known by name (caep, or a family the application
+// registered with its event types, see eventtypes.ResolveAll). Without arguments the request
+// asks for no events, which is not the same as not saying: leave the method out for that. A
+// family without event types is an error of Build.
 func (b *StreamRequestBuilder) EventsRequested(eventsRequested ...string) *StreamRequestBuilder {
-	b.request.eventsRequested, b.request.eventsNamed = resolveDistinct(eventsRequested), true
+	resolved, err := eventtypes.ResolveAll(eventsRequested)
+	if err != nil {
+		b.err = errors.Join(b.err, err)
+		return b
+	}
+	b.request.eventsRequested, b.request.eventsNamed = resolved, true
 	return b
 }
 
@@ -592,8 +604,8 @@ func (b *StreamRequestBuilder) Property(name string, value any) *StreamRequestBu
 	return b
 }
 
-// Build returns the request; an error, a *StreamRequestError, if Property was given a name it
-// refuses.
+// Build returns the request; an error if Property was given a name it refuses, a
+// *StreamRequestError, or EventsRequested a family without event types.
 func (b *StreamRequestBuilder) Build() (*StreamRequest, error) {
 	if b.err != nil {
 		return nil, b.err
@@ -952,7 +964,27 @@ func contains(values []string, value string) bool {
 	return false
 }
 
-// resolveDistinct are the event types as URIs, each once, in the order given.
+// resolveListed are the event types an application listed, as URIs, each once: the name of an
+// event family is its event types, and a family that has none known by name is none.
+func resolveListed(eventTypes []string) []string {
+	uris := make([]string, 0, len(eventTypes))
+	for _, eventType := range eventTypes {
+		listed, err := eventtypes.ResolveAll([]string{eventType})
+		if err != nil {
+			continue
+		}
+		for _, uri := range listed {
+			if !contains(uris, uri) {
+				uris = append(uris, uri)
+			}
+		}
+	}
+	return uris
+}
+
+// resolveDistinct are the event types a peer named, as URIs, each once, in the order given: an
+// alias is the event type it stands for, and the name of an event family is no event type.
+// Families are for what an application says.
 func resolveDistinct(eventTypes []string) []string {
 	uris := make([]string, 0, len(eventTypes))
 	for _, eventType := range eventTypes {

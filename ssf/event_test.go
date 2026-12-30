@@ -232,3 +232,65 @@ func TestEventTimestampIsWrittenInSecondsAndReadBack(t *testing.T) {
 		t.Fatalf("%v", read)
 	}
 }
+
+func TestEventWithoutAModelIsBuiltMemberByMember(t *testing.T) {
+	event, err := ssf.NewGenericEventBuilder("urn:example:built:thing-happened").
+		EventTimestamp(time.Unix(1_700_000_000, 999_000_000)).
+		InitiatingEntity(ssf.InitiatingEntityPolicy).
+		ReasonAdmin("en", "Because").
+		ReasonAdmin("de", "Darum").
+		ReasonUser("en", "Sorry").
+		Member("credential_type", "wit").
+		Member("gone", "x").
+		Member("gone", nil).
+		Members(map[string]any{"severity": "high"}).
+		Members(nil).
+		Build()
+	if err != nil {
+		t.Fatal(err)
+	}
+	expected := ssf.Claims{"event_timestamp": int64(1_700_000_000), "initiating_entity": "policy",
+		"reason_admin": map[string]any{"en": "Because", "de": "Darum"}, "reason_user": map[string]any{"en": "Sorry"},
+		"credential_type": "wit", "severity": "high"}
+	if event.EventType() != "urn:example:built:thing-happened" || !reflect.DeepEqual(event.Payload(), expected) {
+		t.Fatalf("%s %v", event.EventType(), event.Payload())
+	}
+	if event.Initiator() != ssf.InitiatingEntityPolicy {
+		t.Fatalf("%q", event.Initiator())
+	}
+	// by an alias as well
+	if err := eventtypes.RegisterAlias("BuiltThingHappened", "urn:example:built:thing-happened"); err != nil {
+		t.Fatal(err)
+	}
+	if ssf.NewGenericEventBuilder("BuiltThingHappened").MustBuild().EventType() != "urn:example:built:thing-happened" {
+		t.Fatal("the event type of an alias")
+	}
+	// and what a builder refuses is an error of Build
+	for name, builder := range map[string]*ssf.GenericEventBuilder{
+		"no event type": ssf.NewGenericEventBuilder(" "),
+		"no name":       ssf.NewGenericEventBuilder("urn:example:built:thing-happened").Member("", "x"),
+		"no language":   ssf.NewGenericEventBuilder("urn:example:built:thing-happened").ReasonAdmin("", "Because"),
+		"no reason":     ssf.NewGenericEventBuilder("urn:example:built:thing-happened").ReasonUser("en", " "),
+	} {
+		if built, err := builder.Build(); err == nil || built != nil {
+			t.Errorf("%s: built", name)
+		}
+	}
+}
+
+func TestAddingALanguageKeepsTheReasonsOfTheCallerUnchanged(t *testing.T) {
+	original := map[string]any{"en": "Hello"}
+	texts := map[string]string{"en": "Done"}
+	event := ssf.NewGenericEventBuilder("urn:example:localized").
+		Members(map[string]any{"reason_user": original, "reason_admin": texts}).
+		ReasonUser("fr", "Bonjour").
+		ReasonAdmin("fr", "Fini").
+		MustBuild()
+	if len(original) != 1 || len(texts) != 1 {
+		t.Fatalf("the maps of the caller: %v %v", original, texts)
+	}
+	if !reflect.DeepEqual(event.Payload()["reason_user"], map[string]any{"en": "Hello", "fr": "Bonjour"}) ||
+		!reflect.DeepEqual(event.Payload()["reason_admin"], map[string]any{"en": "Done", "fr": "Fini"}) {
+		t.Fatalf("%v", event.Payload())
+	}
+}

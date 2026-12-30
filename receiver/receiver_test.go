@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -774,7 +775,7 @@ func TestEventFamilyOfTheConfigurationIsNamedWhereAFamilyIsNamed(t *testing.T) {
 }
 
 func TestEventFamilyWithTheNameOfAnEventTypeIsRefusedAndTakesNoAgeLimit(t *testing.T) {
-	err := ssf.Settings{EventFamilies: map[string]string{"caepsessionrevoked": "urn:example:unrelated:"}}.Apply()
+	err := ssf.Settings{EventFamilies: map[string]ssf.EventFamily{"caepsessionrevoked": {Namespace: "urn:example:unrelated:"}}}.Apply()
 	var refused *ssf.SettingsError
 	if !errors.As(err, &refused) || refused.Setting != ssf.SettingEventFamily || refused.Name != "caepsessionrevoked" {
 		t.Fatal(err)
@@ -792,6 +793,40 @@ func TestEventFamilyWithTheNameOfAnEventTypeIsRefusedAndTakesNoAgeLimit(t *testi
 	}
 }
 
+func TestStreamOfTheReceiverAsksForTheEventTypesOfAFamilyByItsName(t *testing.T) {
+	namespace := "https://events.acme.example/requested/"
+	err := ssf.Settings{EventFamilies: map[string]ssf.EventFamily{
+		"acme-requested": {Namespace: namespace, EventTypes: []string{"thing-happened", "thing-ended"}},
+		"acme-unnamed":   {Namespace: "https://events.acme.example/unnamed/"}}}.Apply()
+	if err != nil {
+		t.Fatal(err)
+	}
+	transmitter := ssftest.New()
+	config := receiver.DefaultConfig()
+	config.TransmitterIssuer = transmitter.Issuer()
+	config.TransmitterAccessToken = ssftest.AccessToken
+	config.Stream.Management = receiver.StreamManagementReceiver
+	config.Stream.EventsRequested = []string{"acme-requested", "CaepSessionRevoked"}
+	config.Push.DeliveryEndpointURL = "https://app.example/ssf/push"
+	config.Push.ExpectedAuthHeader = "Bearer s3cr3t"
+	rcv, err := receiver.New(config, receiver.WithHTTPClient(transmitter.Client))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rcv.Start(ctx)
+	defer rcv.Stop(ctx)
+	ssftest.Eventually(t, 5*time.Second, "the stream", func() bool { return len(transmitter.Streams()) == 1 })
+	requested := ssf.Strings(transmitter.Streams()[0]["events_requested"])
+	if !reflect.DeepEqual(requested, []string{namespace + "thing-ended", namespace + "thing-happened", eventtypes.CaepSessionRevoked}) {
+		t.Fatalf("%v", requested)
+	}
+	// a family nobody named event types of would ask for nothing: the configuration says so
+	config.Stream.EventsRequested = []string{"acme-unnamed"}
+	if err := config.Validate(); err == nil || !strings.Contains(err.Error(), "stream.events-requested") || !strings.Contains(err.Error(), "acme-unnamed") {
+		t.Fatal(err)
+	}
+}
+
 func TestAgeLimitForAFamilyNobodyRegisteredFailsTheValidation(t *testing.T) {
 	config := pushConfig(ssftest.New())
 	config.SetValidation.EventMaxAge = map[string]receiver.Duration{"no-such-family": receiver.D(5 * time.Minute)}
@@ -805,7 +840,7 @@ func TestAgeLimitForAFamilyNobodyRegisteredFailsTheValidation(t *testing.T) {
 // both places with the same URI, and one with the name of a family is refused at either.
 func TestTakesAnEventTypeAliasThatIsAtBothPlacesWithTheSameURI(t *testing.T) {
 	moved := map[string]string{"AcmeMoved": "https://events.acme.example/moved"}
-	if err := (ssf.Settings{EventAliases: moved, EventFamilies: map[string]string{"acme-both": "https://events.acme.example/both/"}}).Apply(); err != nil {
+	if err := (ssf.Settings{EventAliases: moved, EventFamilies: map[string]ssf.EventFamily{"acme-both": {Namespace: "https://events.acme.example/both/"}}}).Apply(); err != nil {
 		t.Fatal(err)
 	}
 	transmitter := ssftest.New()

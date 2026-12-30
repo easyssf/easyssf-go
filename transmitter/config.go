@@ -426,16 +426,30 @@ func profileNamed(name string) (ssf.Profile, bool) {
 	return ssf.ProfileSSF1_0, false
 }
 
-// eventTypesNamed are the URIs of the event types a setting names, and the first name that is
-// none.
-func eventTypesNamed(names []string) ([]string, string) {
-	uris := make([]string, 0, len(names))
+// eventTypesNamed are the URIs of the event types a setting names, each once, and what is wrong
+// with the first name that names none. The name of an event family stands for all its event
+// types that are known by name (eventtypes.ResolveAll).
+func eventTypesNamed(names []string) (uris []string, wrong string) {
+	uris = make([]string, 0, len(names))
 	for _, name := range names {
-		uri, ok := eventtypes.ResolveName(strings.TrimSpace(name))
-		if !ok {
-			return nil, name
+		name = strings.TrimSpace(name)
+		listed := []string{name}
+		if eventtypes.FamilyNamed(name) == 0 {
+			uri, ok := eventtypes.ResolveName(name)
+			if !ok {
+				return nil, fmt.Sprintf("'%s' is no event type: not the URI of one, no alias and no event family", name)
+			}
+			listed[0] = uri
 		}
-		uris = append(uris, uri)
+		listed, err := eventtypes.ResolveAll(listed)
+		if err != nil {
+			return nil, err.Error()
+		}
+		for _, uri := range listed {
+			if !oneOf(uris, uri) {
+				uris = append(uris, uri)
+			}
+		}
 	}
 	return uris, ""
 }
@@ -454,9 +468,9 @@ func (c Config) settings(found *failures) Settings {
 		found.add("issuer", "%v (value: '%s')", err, c.Issuer)
 	}
 	if len(c.EventsSupported) > 0 {
-		uris, unknown := eventTypesNamed(c.EventsSupported)
-		if unknown != "" {
-			found.add("events-supported", "'%s' is no event type: not the URI of one and no alias", unknown)
+		uris, wrong := eventTypesNamed(c.EventsSupported)
+		if wrong != "" {
+			found.add("events-supported", "%s", wrong)
 		} else {
 			settings.EventsSupported = uris
 		}
@@ -624,9 +638,9 @@ func (c Config) receiverSettings(found *failures) []ReceiverSettings {
 			found.add(key+".access", "must be manage or read (value: '%s')", receiver.Access)
 		}
 		if len(receiver.Events) > 0 {
-			uris, unknown := eventTypesNamed(receiver.Events)
-			if unknown != "" {
-				found.add(key+".events", "'%s' is no event type: not the URI of one and no alias", unknown)
+			uris, wrong := eventTypesNamed(receiver.Events)
+			if wrong != "" {
+				found.add(key+".events", "%s", wrong)
 			}
 			registration.Events = uris
 		}

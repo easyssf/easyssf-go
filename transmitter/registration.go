@@ -35,7 +35,8 @@ type ReceiverRegistration struct {
 	// Audience are the audiences of the SETs for the receiver, the aud of its streams; empty
 	// for the ones the transmitter gives every receiver.
 	Audience []string
-	// Events are the event types the receiver may get, as URIs or aliases; nil if it may get
+	// Events are the event types the receiver may get, as URIs or aliases, or the name of an
+	// event family for all its event types (eventtypes.ResolveAll); nil if it may get
 	// all the transmitter supports. An empty list that is not nil is no events at all.
 	Events []string
 	// DeliveryMethods are the delivery methods the receiver may ask for; nil if it may ask for
@@ -117,6 +118,9 @@ func (r *ReceiverRegistration) Validate() error {
 	if err := ValidatePushEndpointPatterns(r.PushEndpointPatterns); err != nil {
 		return err
 	}
+	if _, err := eventtypes.ResolveAll(r.Events); err != nil {
+		return fmt.Errorf("the events a receiver may get: %w", err)
+	}
 	if r.MinVerificationInterval != nil && *r.MinVerificationInterval < 0 {
 		return errors.New("MinVerificationInterval must not be negative")
 	}
@@ -149,12 +153,8 @@ func (r *ReceiverRegistration) Normalized() (*ReceiverRegistration, error) {
 	copied.Audience = append([]string(nil), r.Audience...)
 	copied.PushEndpointPatterns = append([]string(nil), r.PushEndpointPatterns...)
 	if r.Events != nil {
-		copied.Events = make([]string, 0, len(r.Events))
-		for _, event := range r.Events {
-			if uri := eventtypes.Resolve(event); !oneOf(copied.Events, uri) {
-				copied.Events = append(copied.Events, uri)
-			}
-		}
+		// an alias, a URI, or the name of an event family for all its event types
+		copied.Events = listedEventTypes(r.Events)
 	}
 	if r.DeliveryMethods != nil {
 		copied.DeliveryMethods = make([]ssf.DeliveryMethod, 0, len(r.DeliveryMethods))
@@ -204,10 +204,7 @@ func (r *ReceiverRegistration) EventsOutOf(supported []string) []string {
 	if r.Events == nil {
 		return supported
 	}
-	allowed := make([]string, 0, len(r.Events))
-	for _, event := range r.Events {
-		allowed = append(allowed, eventtypes.Resolve(event))
-	}
+	allowed := listedEventTypes(r.Events)
 	events := make([]string, 0, len(supported))
 	for _, event := range supported {
 		if oneOf(allowed, event) {

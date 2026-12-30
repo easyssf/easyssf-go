@@ -12,6 +12,7 @@
 package eventtypes
 
 import (
+	"errors"
 	"fmt"
 	"net/url"
 	"sort"
@@ -163,6 +164,127 @@ func checkFamily(name, namespace string) (Family, error) {
 	return 0, nil
 }
 
+// RegisterEventTypes names event types of the family, each by what follows the namespace in
+// its URI: workload-disabled for
+// https://schemas.openid.net/secevent/wise/event-type/workload-disabled. Each gets the alias
+// the event types of the specifications have, the name of the family and the name of the event
+// type in Pascal case (WiseWorkloadDisabled, see AliasOf), by which it is named wherever an
+// event type is, and all of them together by the name of the family, see ResolveAll.
+//
+// A name is what EventType takes. It fails for the first name that is refused, one whose alias
+// is taken by another event type or is the name of a family for instance; what came before it
+// stays registered, and nothing is registered for the one that is refused.
+func (f Family) RegisterEventTypes(names ...string) error {
+	registry.Lock()
+	defer registry.Unlock()
+	for _, name := range names {
+		alias, uri, err := f.named(name)
+		if err != nil {
+			return err
+		}
+		if err := checkAlias(alias, uri); err != nil {
+			return err
+		}
+		registerAlias(alias, uri)
+	}
+	return nil
+}
+
+// EventType is the URI of an event type of the family by its name, which is what follows the
+// namespace: credential-issued is
+// https://schemas.openid.net/secevent/wise/event-type/credential-issued. The name may begin
+// with the separator the namespace ends with, /credential-issued, and may be the whole URI, if
+// it is one of this family. It fails for a URI of another namespace, for a name that is empty
+// or holds whitespace, and for one that makes no absolute URI.
+func (f Family) EventType(name string) (string, error) {
+	registry.RLock()
+	defer registry.RUnlock()
+	_, uri, err := f.named(name)
+	return uri, err
+}
+
+// AliasOf is the alias of an event type of the family, as the event types of the
+// specifications have theirs: the name of the family and the name of the event type, each word
+// with a capital, without what is between the words. session-revoked of CAEP is
+// CaepSessionRevoked, prov:create:full of SCIM is ScimProvCreateFull. An event type of a
+// specification that has an alias has that one, which may spell out more than its URI does:
+// SsfStreamVerification for verification. The name is what EventType takes.
+func (f Family) AliasOf(name string) (string, error) {
+	registry.RLock()
+	defer registry.RUnlock()
+	alias, _, err := f.named(name)
+	return alias, err
+}
+
+// named are the alias and the URI of an event type of the family, from what a configuration
+// may write for it, with the registry locked by the caller.
+func (f Family) named(eventName string) (alias, uri string, err error) {
+	known := f.known()
+	if known == nil {
+		return "", "", errors.New("no event family")
+	}
+	name := strings.TrimSpace(eventName)
+	if strings.HasPrefix(name, known.namespace) {
+		name = strings.TrimPrefix(name, known.namespace)
+	} else {
+		// a URL or a URN of another namespace; a name may hold a colon itself, as
+		// prov:create:full of SCIM does
+		if strings.Contains(name, "://") || (len(name) >= 4 && strings.EqualFold(name[:4], "urn:")) {
+			return "", "", fmt.Errorf("the event type %s is not one of the family %s, whose event types begin with %s", name, known.name, known.namespace)
+		}
+		// "/credential-issued" below a namespace that ends with "/"
+		name = strings.TrimPrefix(name, known.namespace[len(known.namespace)-1:])
+	}
+	if name == "" || strings.ContainsFunc(name, unicode.IsSpace) {
+		return "", "", fmt.Errorf("the name of an event type must not be empty and not hold whitespace: %q", eventName)
+	}
+	uri = known.namespace + name
+	if !isAbsoluteURI(uri) || !isWellEscaped(uri) {
+		return "", "", fmt.Errorf("the event type of the family %s must be an absolute URI: %s", known.name, uri)
+	}
+	if f.IsBuiltIn() {
+		if alias, ok := registry.aliasByURI[uri]; ok {
+			return alias, uri, nil
+		}
+	}
+	return pascalCase(known.name) + pascalCase(name), uri, nil
+}
+
+// isWellEscaped reports whether every % of a URI begins an escape (RFC 3986, section 2.1),
+// which url.Parse does not look at in a URI without slashes, a URN.
+func isWellEscaped(uri string) bool {
+	for i := 0; i < len(uri); i++ {
+		if uri[i] == '%' {
+			if i+2 >= len(uri) || !isHex(uri[i+1]) || !isHex(uri[i+2]) {
+				return false
+			}
+			i += 2
+		}
+	}
+	return true
+}
+
+func isHex(c byte) bool {
+	return c >= '0' && c <= '9' || c >= 'a' && c <= 'f' || c >= 'A' && c <= 'F'
+}
+
+// pascalCase is a name with a capital for each of its words and without what is between them;
+// a word is letters and digits of ASCII, and one in capitals is a word: CAEP is Caep.
+func pascalCase(name string) string {
+	var pascal strings.Builder
+	for _, word := range strings.FieldsFunc(name, func(r rune) bool {
+		return (r < '0' || r > '9') && (r < 'a' || r > 'z') && (r < 'A' || r > 'Z')
+	}) {
+		rest := word[1:]
+		if word == strings.ToUpper(word) {
+			rest = strings.ToLower(rest)
+		}
+		pascal.WriteString(strings.ToUpper(word[:1]))
+		pascal.WriteString(rest)
+	}
+	return pascal.String()
+}
+
 // Families are the families: those of the specifications in the order SSF, CAEP, RISC, SCIM,
 // then the registered ones in the order they were registered in.
 func Families() []Family {
@@ -241,6 +363,11 @@ func familyNamed(name string) Family {
 func OfFamily(family Family) []string {
 	registry.RLock()
 	defer registry.RUnlock()
+	return ofFamily(family)
+}
+
+// ofFamily is OfFamily with the registry locked by the caller.
+func ofFamily(family Family) []string {
 	if family.known() == nil {
 		return nil
 	}
@@ -402,11 +529,16 @@ func RegisterAlias(alias, uri string) error {
 	if err := checkAlias(alias, uri); err != nil {
 		return err
 	}
+	registerAlias(alias, uri)
+	return nil
+}
+
+// registerAlias keeps an alias that was checked, with the registry locked by the caller.
+func registerAlias(alias, uri string) {
 	registry.uriByAlias[alias] = uri
 	if _, ok := registry.aliasByURI[uri]; !ok {
 		registry.aliasByURI[uri] = alias
 	}
-	return nil
 }
 
 // CheckAlias reports whether RegisterAlias would accept the alias, without registering it: the
@@ -490,6 +622,44 @@ func resolve(aliasOrURI string) string {
 		return uri
 	}
 	return aliasOrURI
+}
+
+// ResolveAll resolves what names event types where several are listed, the event types a
+// stream asks for or a transmitter supports: an alias or a URI is the event type it is, as
+// with Resolve, and the name of an event family, in any case, is all event types of that
+// family that are known by name, see OfFamily. So caep is every CAEP event type easyssf has a
+// constant for, and the name of a family an application registered is the event types it
+// registered for it (Family.RegisterEventTypes).
+//
+// The event type URIs come each once, in the order they were named. It fails if a family is
+// named that has no event types known by name, which would be a list of nothing. What a peer
+// sent is event types and is not read this way.
+func ResolveAll(names []string) ([]string, error) {
+	registry.RLock()
+	defer registry.RUnlock()
+	resolved := make([]string, 0, len(names))
+	seen := make(map[string]bool, len(names))
+	add := func(uri string) {
+		if !seen[uri] {
+			seen[uri] = true
+			resolved = append(resolved, uri)
+		}
+	}
+	for _, name := range names {
+		family := familyNamed(name)
+		if family == 0 {
+			add(resolve(name))
+			continue
+		}
+		ofTheFamily := ofFamily(family)
+		if len(ofTheFamily) == 0 {
+			return nil, fmt.Errorf("the event family %s has no event types that are known by name: register them with the family", family.known().name)
+		}
+		for _, uri := range ofTheFamily {
+			add(uri)
+		}
+	}
+	return resolved, nil
 }
 
 // ResolveName is the event type a configuration names: its URI, its alias, or its alias in
