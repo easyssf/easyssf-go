@@ -940,12 +940,31 @@ Not there, as Go has nothing to bind them to: `profiles`, `match-subjects-by-ori
 registrations of Spring Security, in whose place an introspection names its
 `client-authentication-method` itself.
 
+### Metrics of a transmitter
+
+`Options.Metrics` is told what the transmitter does, to count and time it; `NoopMetrics`, the
+default, records nothing, and an implementation embeds it to record only some of it.
+
+| `transmitter.Metrics` | Told | Meter of the Java library |
+|---|---|---|
+| `EventQueued` | a SET was made for a stream, by receiver, delivery and event type | `easyssf.transmitter.events` |
+| `EventSuppressed` | a stream did not get an event: `stream_disabled`, `event_not_requested`, `subject`, `filter`, `duplicate`, `too_large` | `easyssf.transmitter.events.suppressed` |
+| `Pushed` | a push and how long the receiver took: `delivered`, `refused`, `deferred`, `retry`, or nothing sent: `orphaned`, `not_allowed` | `easyssf.transmitter.push` |
+| `DeadLettered` | a SET was given up, pushed or polled, with its cause | `easyssf.transmitter.dead.letters` |
+| `Polled` | a poll was answered: SETs served, acknowledged and rejected | `easyssf.transmitter.poll.*` |
+| `VerificationRequested`, `VerificationRefused` | a verification event was queued; a request came too soon (429) | `easyssf.transmitter.verifications`, `.refused` |
+| `TransmitterStarted`, `TransmitterStopped` | with the outbox, for a gauge over `OutboxStore.CountByStatus` | `easyssf.transmitter.outbox.entries` |
+
+The issuer of the transmitter and the name of the receiver are arguments of each, so the
+number of series grows with the number of receivers. An implementation for OpenTelemetry or
+Prometheus is the application's: the interface is small, and it is called from the goroutines
+that publish, push and answer requests, so it must not block.
+
 Limits, on purpose for now: one stream per receiver, or one per delivery method
 (`Settings.StreamPerDeliveryMethod`); poll requests are answered at once, also with
 `returnImmediately: false`; pushes go to https URLs only unless `Settings.InsecurePushEndpointPatterns`
 names others, for development; a failed push is tried again by the clock, so SETs may arrive out
-of order after a failure. Not there yet, where the Java library has them: the profile of the drafts before SSF 1.0, subject and event mappers, and metrics and
-tracing.
+of order after a failure. Not there yet, where the Java library has them: the profile of the drafts before SSF 1.0, subject and event mappers, and tracing.
 
 ## Examples
 

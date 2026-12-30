@@ -101,6 +101,13 @@ the SETs whose `jti` no store keeps instead of fetching them for good.
   token, and with `ConfiguredClientsOnly` lets only registered clients do anything.
   `Transmitter.ReceiverRegistration` reads the one of a receiver. A receiver that is not
   registered gets what every receiver gets, as before.
+- **Metrics of a transmitter**: `transmitter.Metrics`, given with `Options.Metrics`, is told
+  of every SET that is queued and of every stream that gets none, with the reason
+  (`SuppressReason`), of every push with its outcome and duration (`PushMetric`), of the SETs
+  that are given up, of polls with what they fetch and settle, and of verifications that are
+  queued or refused; `SsfTransmitterMetrics` of the Java library. `NoopMetrics` is the default
+  and what an implementation embeds. There is no implementation for a metrics library here, as
+  for the receiver.
 - `transmitter-examples/`: the ports of the Spring Boot examples of the transmitter that Go has
   a counterpart for. `example-transmitter` is a transmitter of a configuration with its streams
   and its outbox in a SQLite file, `example-multi-tenant-transmitter` has a transmitter for each
