@@ -101,6 +101,12 @@ the SETs whose `jti` no store keeps instead of fetching them for good.
   token, and with `ConfiguredClientsOnly` lets only registered clients do anything.
   `Transmitter.ReceiverRegistration` reads the one of a receiver. A receiver that is not
   registered gets what every receiver gets, as before.
+- `transmitter.OutboxHealth` (`Transmitter.Health()`) tells whether the outbox of a transmitter
+  can be reached, for the health check of an application, and keeps its answer for ten seconds;
+  `SsfOutboxHealth` of the Java library. `Options.Polls` puts a `PollResponder` of the
+  application behind the poll endpoint, in place of the `PollService` or in front of it
+  (`SsfPollService`), and `Options.NewID` and `Options.NewTransactionID` make the `jti` of a
+  SET and the `txn` of an event as the application says (`SsfSetFactory`).
 - **Tracing a transmitter**: `Options.Observations` lets a tracer follow an event from its
   publication over the SETs that are queued for it to their pushes (`Publish`, `Queued`,
   `Push`, `Send`); `SsfTransmitterObservations` of the Java library, without an implementation

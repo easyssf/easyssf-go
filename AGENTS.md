@@ -243,6 +243,7 @@ The Java test classes and their Go files, so that the four suites can be compare
 | `SsfTransmitterMetricsTests`, with a recording `Metrics` where Java has Micrometer | `transmitter/metrics_test.go` |
 | `SsfLegacyProfileTests` | `transmitter/legacy_test.go` |
 | `SsfTransmitterAuthorizerTests` | `transmitter/authorizer_test.go` |
+| The health tests of the starter, Go tests for `PollResponder` and the identifiers of SETs | `transmitter/health_test.go` |
 | `SsfPushAuthorizerTests`, `SsfTransmitterObservationsTests` with a tracer of the test where Java has Micrometer | `transmitter/pushauthorizer_test.go`, `transmitter/observations_test.go` |
 | `SsfSubjectMapperTests`, the subject matcher tests of `SsfTransmitterEndpointsTests` | `transmitter/mapping_test.go` |
 | `JdbcSsfOutboxStoreTests`, `JdbcSsfStreamStoresTests`, `JdbcSsfTransmitterTests`, `SsfTransmitterJdbcStatementsTests` | `transmitter/sqlstore/stores_test.go`, `schema_test.go`, `transmitter_test.go` |
@@ -392,8 +393,18 @@ push only where something is traced or a `PushAuthorizer` asks for it
 over `*http.Request`, `*http.Client` and `*http.Response` where Java has its own HTTP types;
 a request is sent again with `request.GetBody`.
 
-Not ported yet: the transmitter plans on PostgreSQL, and an implementation of `Metrics` and
-`Observations` for a library. A poll request is answered at
+`OutboxHealth` is `SsfOutboxHealth` (`health.go`), `PollResponder` is `SsfPollService`, which
+`Options.Polls` replaces, and `Options.NewID` and `NewTransactionID` are the generators of
+`SsfSetFactory`.
+
+Not ported, as Go has no place for them: `SsfTransmitterMetadataProvider` and
+`SseTransmitterMetadataProvider` as something an application replaces (`Endpoints` serves the
+endpoints at fixed paths below the issuer, and the metadata names those),
+`SsfSetFactory.setSubjectCompatibilityMode`, `SsfTransmitterCustomizer` and
+`SsfReceiverAuthenticatorContribution` (beans of the starter; `ConfigOptions` takes their
+place), `SsfTransmitterThreads`, and the Micrometer implementations. Not ported yet: the
+transmitter plans on PostgreSQL, and an implementation of `Metrics` and `Observations` for a
+library. A poll request is answered at
 once, as in Java: long polling is optional (RFC 8936, section 2.2). A SET is queued in a transaction of the caller with an
 `OutboxStore` over that `*sql.Tx`; the dispatcher does not wait for the commit before it wakes
 the drainer (`afterCommit` in Java), the next tick finds the entry.

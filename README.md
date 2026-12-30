@@ -1046,6 +1046,20 @@ A receiver is told nothing of a trace unless its registration says so
 the headers `Send` hands out. `NoopObservations` is the default and what an implementation
 embeds.
 
+### Health, polls and identifiers
+
+- `Transmitter.Health().Failure(ctx)` says why the outbox cannot be reached, `nil` if it can,
+  for the health check of an application: a transmitter whose outbox is a database queues and
+  delivers nothing while that database is away. The answer is kept for ten seconds, so that a
+  health endpoint that is asked every second does not ask the database every time
+  (`NewOutboxHealth` for another age).
+- `Options.Polls` is a `PollResponder` that answers the poll requests of receivers in place of
+  the `PollService`: to hold a request until there is something to deliver (long polling, RFC
+  8936, section 2.2, which the library does not do), or to count what receivers fetch.
+- `Options.NewID` makes the `jti` of a SET and `Options.NewTransactionID` the `txn` of the SETs
+  of one event, a request or trace identifier of the application for instance; `""` sends
+  none.
+
 ### Metrics of a transmitter
 
 `Options.Metrics` is told what the transmitter does, to count and time it; `NoopMetrics`, the
