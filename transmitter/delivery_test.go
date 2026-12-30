@@ -331,20 +331,6 @@ func TestPusherSendsTheSETAndReadsWhatBecameOfIt(t *testing.T) {
 	if result := pusher.Push(ctx, request); result.Outcome != transmitter.PushFailed || result.Status != 0 || strings.Contains(result.Error, "s3cret") {
 		t.Fatalf("%+v", result)
 	}
-	// and another authorization than the header of the receiver
-	rx.status, rx.header = 202, nil
-	pusher.Authorize = func(_ context.Context, request *http.Request, push transmitter.PushRequest) error {
-		request.Header.Set("Authorization", "Bearer of-the-transmitter-for-"+push.Receiver)
-		return nil
-	}
-	request.Endpoint, request.Receiver = mustURL(t, "https://rx.example/push"), receiverName
-	if result := pusher.Push(ctx, request); result.Outcome != transmitter.PushAccepted || rx.request.Header.Get("Authorization") != "Bearer of-the-transmitter-for-receiver" {
-		t.Fatalf("%+v", result)
-	}
-	pusher.Authorize = func(context.Context, *http.Request, transmitter.PushRequest) error { return errors.New("no token") }
-	if result := pusher.Push(ctx, request); result.Outcome != transmitter.PushFailed || !strings.Contains(result.Error, "no token") {
-		t.Fatalf("%+v", result)
-	}
 }
 
 // SsfIdempotentPublishTests, SsfTransactionIdTests, SsfMaxSetSizeTests

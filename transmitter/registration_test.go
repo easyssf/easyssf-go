@@ -812,3 +812,21 @@ func TestStreamOfAReceiverThatIsRegisteredLaterExpiresByItself(t *testing.T) {
 		return err == nil && len(streams) == 1 && streams[0].StreamID() == stream.StreamID() && streams[0].Status.Status == "paused"
 	})
 }
+
+// Where the transmitter pushes for a receiver is in its registration: a push for which that
+// cannot be read is tried again, and its SET is not given up for a store that is away.
+func TestSETIsNotGivenUpWhenTheRegistrationOfItsReceiverCannotBeRead(t *testing.T) {
+	store := &awayStore{ReceiverRegistrationStore: transmitter.NewInMemoryReceiverRegistrationStore()}
+	f := newFixture(t, func(_ *transmitter.Settings, options *transmitter.Options) { options.ReceiverRegistrations = store })
+	f.create("acme", pushTo(t, "acme"))
+	f.publish("CaepSessionRevoked", "alice")
+	store.away = true
+	if summary := f.push(); summary.Retried != 1 || summary.DeadLettered != 0 || len(f.pusher.requests()) != 0 {
+		t.Fatalf("%+v", summary)
+	}
+	store.away = false
+	f.clock.Advance(time.Minute)
+	if summary := f.push(); summary.Delivered != 1 || len(f.pusher.requests()) != 1 {
+		t.Fatalf("%+v", summary)
+	}
+}
