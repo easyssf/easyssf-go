@@ -241,6 +241,7 @@ The Java test classes and their Go files, so that the four suites can be compare
 | `SsfReceiverSettingsTests`, `SsfOAuth2ReceiversTests` | `transmitter/receiversettings_test.go` |
 | `SsfTransmitterAutoConfigurationTests` of the starter, as far as Go has the settings | `transmitter/config_test.go` |
 | `SsfTransmitterMetricsTests`, with a recording `Metrics` where Java has Micrometer | `transmitter/metrics_test.go` |
+| `SsfLegacyProfileTests` | `transmitter/legacy_test.go` |
 | `JdbcSsfOutboxStoreTests`, `JdbcSsfStreamStoresTests`, `JdbcSsfTransmitterTests`, `SsfTransmitterJdbcStatementsTests` | `transmitter/sqlstore/stores_test.go`, `schema_test.go`, `transmitter_test.go` |
 | `ConformanceSuiteModulesTests`, `ConformanceRunLocalTransmitterTests`, the four plan tests | `conformance/modules_test.go`, `conformance/run_test.go`, `conformance/plans_test.go` |
 | `AbstractTransmitterConformanceTest`, `SpringTransmitterConformanceTest`, the four transmitter plan tests | `conformance/transmitter.go`, `conformance/transmitter_test.go`, `conformance/transmitter_plans_test.go` |
@@ -316,7 +317,7 @@ A `ReceiverRegistration` is a struct with exported fields where Java has a build
 `NewReceiverRegistration`, as the zero value of `Access` is no access; what is optional in
 Java is a pointer (`MinVerificationInterval`, `InactivityTimeout`, `VerifyStreamAfterCreation`)
 or the zero value (`DefaultStreamStatus`, `VerificationRegardlessOfStatus`). A store keeps and
-hands out copies (`Normalized`). `Profile` and `TracePropagation` are kept and not acted on:
+hands out copies (`Normalized`). `TracePropagation` is kept and not acted on:
 the row of `EASYSSF_RECEIVER` is the JSON of the Java library, with the names of its
 enumerations, and Java refuses a row without a profile. `PushEndpointPolicy` takes a
 `PushEndpointContext` with the registration, and the event types a stream gets whatever its
@@ -330,8 +331,8 @@ is blank is one that is not set, as the Java builder has it. `SsfReceiverSetting
 `OAuth2ReceiverAuthenticators` with an options struct, all in `receiversettings.go`.
 `ReceiverSetting` has two values Java has not, `ReceiverSettingName` and
 `ReceiverSettingRegistration`: what a Java builder refuses when a registration is built is
-found here when the receivers are checked. A transmitter speaks SSF 1.0 only, so
-`ValidateReceivers` refuses every other profile and does not look at its `Settings` yet.
+found here when the receivers are checked. `ValidateReceivers` refuses a receiver of a profile
+that is not among the `Settings.Profiles` of the transmitter.
 
 `transmitter.Config` is the `SsfTransmitterProperties` of the Spring Boot starter and
 `NewFromConfig` its auto-configuration, in `config.go`: one function where Spring has beans,
@@ -352,7 +353,17 @@ are strings with the values the Java meters have as tags. `TransmitterStarted` i
 listener of the outbox that goes before the one of the application (`withDeadLetters`), and
 one a receiver reports an error for by the `PollService`, which the drainers do not see.
 
-Not ported yet: the SSE profile of the drafts, trace propagation, `SsfSubjectMapper`, `SsfEventMapper`,
+The profile of the drafts (`ssf.ProfileSSECAEP`) is in four places, as in Java: the metadata
+(`Transmitter.SSEMetadata`, served at `SSEWellKnownPath` by `Endpoints.resolve`), the names of
+the delivery methods a stream may use (`StreamService.checkDelivery`), the shape of a SET
+(`legacySET` in `dispatcher.go`, where Java has `SsfSetFactory.create(profile, ...)`) and
+`ValidateReceivers`. The dispatcher asks for the profile of a receiver through
+`DispatcherOptions.Profile`, which a transmitter that speaks SSF 1.0 alone leaves nil, so that
+it reads no registration for it. Not ported: `SseTransmitterMetadataProvider` as something an
+application replaces, and the `subjectCompatibilityMode` of `SsfSetFactory`, which puts the
+subject into the event for receivers of SSF 1.0 as well.
+
+Not ported yet: trace propagation, `SsfSubjectMapper`, `SsfEventMapper`,
 `SsfSubjectMatcher`, `SsfPushAuthorizer` beyond `HTTPSETPusher.Authorize`,
 `SsfTransmitterAuthorizer`, observations (tracing), long polling and the transmitter plans on
 PostgreSQL. A SET is queued in a transaction of the caller with an

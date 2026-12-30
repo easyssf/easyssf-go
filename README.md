@@ -823,8 +823,31 @@ authenticator.Registrations = receivers                             // an Access
 
 An `AccessTokenAuthenticator` with `Registrations` gives a receiver the less of what its token
 and its registration allow; with `ConfiguredClientsOnly` a client that is not registered is
-known and may do nothing. `Profile` and `TracePropagation` are kept for the registrations that
-are shared with the Java library and change nothing here.
+known and may do nothing. `Profile` says which version of the protocol the receiver speaks, see
+[Receivers of the drafts before SSF 1.0](#receivers-of-the-drafts-before-ssf-10);
+`TracePropagation` is kept for the registrations that are shared with the Java library and
+changes nothing here.
+
+### Receivers of the drafts before SSF 1.0
+
+A transmitter speaks SSF 1.0. With `ssf.ProfileSSECAEP` in `Settings.Profiles` it speaks the
+profile of the drafts before it as well (the SSE framework with CAEP), for the receivers that
+are registered with that profile; every other receiver notices nothing of it.
+
+```go
+settings.Profiles = []ssf.Profile{ssf.ProfileSSF1_0, ssf.ProfileSSECAEP}
+legacy := transmitter.NewReceiverRegistration("legacy")
+legacy.Profile = ssf.ProfileSSECAEP
+```
+
+| For a receiver of the drafts | |
+|---|---|
+| Metadata | at `/.well-known/sse-configuration` followed by the path of the issuer (`Transmitter.SSEMetadata`): the same endpoints, without `spec_version`, `status_endpoint`, `authorization_schemes` and `default_subjects`, and with the delivery methods under the names of the drafts |
+| Streams | may name the delivery method as the drafts did (`https://schemas.openid.net/secevent/risc/delivery-method/push` and `.../poll`), and gets back the name it used |
+| SETs | no `sub_id` and no `txn`; the subject is in the event, the members of a complex subject side by side and a simple subject as its `user` |
+
+A transmitter that does not speak the profile has no such metadata (404), and the names of the
+drafts are refused for every receiver that is not registered with it.
 
 ### The receivers of a configuration
 
@@ -905,6 +928,7 @@ mux.Handle("/", built.Endpoints)
 | `issuer` | | the `iss` of the SETs and the URL the endpoints are below |
 | `events-supported` | CAEP, RISC and SCIM | by alias or URI |
 | `delivery-methods` | `push, poll` | |
+| `profiles` | `ssf-1-0` | with `sse-caep` also the profile of the drafts, for the receivers with `profile: sse-caep` |
 | `default-subjects` | `all` | or `none` |
 | `subject-management-enabled` | `true` | the Add Subject and Remove Subject Endpoint |
 | `authorization-schemes` | `urn:ietf:rfc:6750` | |
@@ -934,7 +958,7 @@ reads no file and changes nothing. What a configuration cannot name comes with
 `issuer-uri` is a client such an authenticator knows; without one it is refused. The event
 families and aliases of the application are `ssf.Settings` at `easyssf`, applied before.
 
-Not there, as Go has nothing to bind them to: `profiles`, `match-subjects-by-origin`,
+Not there, as Go has nothing to bind them to: `match-subjects-by-origin`,
 `authorization-server.*`, `jdbc.*` (the stores are options), `metrics.*`, `observations.*`,
 `administration.*`, `endpoints.enabled` and `endpoints.security.*`, and the client
 registrations of Spring Security, in whose place an introspection names its
@@ -964,7 +988,7 @@ Limits, on purpose for now: one stream per receiver, or one per delivery method
 (`Settings.StreamPerDeliveryMethod`); poll requests are answered at once, also with
 `returnImmediately: false`; pushes go to https URLs only unless `Settings.InsecurePushEndpointPatterns`
 names others, for development; a failed push is tried again by the clock, so SETs may arrive out
-of order after a failure. Not there yet, where the Java library has them: the profile of the drafts before SSF 1.0, subject and event mappers, and tracing.
+of order after a failure. Not there yet, where the Java library has them: subject and event mappers, and tracing.
 
 ## Examples
 

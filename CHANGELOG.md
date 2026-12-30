@@ -101,6 +101,15 @@ the SETs whose `jti` no store keeps instead of fetching them for good.
   token, and with `ConfiguredClientsOnly` lets only registered clients do anything.
   `Transmitter.ReceiverRegistration` reads the one of a receiver. A receiver that is not
   registered gets what every receiver gets, as before.
+- **Receivers of the drafts before SSF 1.0**: a transmitter with `ssf.ProfileSSECAEP` in
+  `Settings.Profiles` (`easyssf.transmitter.profiles: ssf-1-0, sse-caep`) speaks the profile of
+  the drafts as well, for the receivers that are registered with it
+  (`ReceiverRegistration.Profile`, `receivers.<name>.profile: sse-caep`). It publishes the
+  metadata of the drafts at `/.well-known/sse-configuration` (`Transmitter.SSEMetadata`,
+  `SSEWellKnownPath`), lets such a receiver name its delivery method as the drafts did, and
+  makes its SETs in their shape: no `sub_id` and no `txn`, the subject in the event. A receiver
+  of SSF 1.0 notices nothing of it, and `ValidateReceivers` refuses a receiver of a profile the
+  transmitter does not speak. `SsfProfile.SSE_CAEP` of the Java transmitter.
 - **Metrics of a transmitter**: `transmitter.Metrics`, given with `Options.Metrics`, is told
   of every SET that is queued and of every stream that gets none, with the reason
   (`SuppressReason`), of every push with its outcome and duration (`PushMetric`), of the SETs
@@ -121,7 +130,7 @@ the SETs whose `jti` no store keeps instead of fetching them for good.
   receivers, what authenticates them and the endpoints (`Configured`), with what a
   configuration cannot name in `ConfigOptions`. `NewKeySignerFromJWK` and
   `NewKeySignerFromJWKSet` sign with a key as a file holds it. Not bound, as Go has nothing
-  for them: `profiles`, `match-subjects-by-origin`, `authorization-server.*`, `jdbc.*`,
+  for them: `match-subjects-by-origin`, `authorization-server.*`, `jdbc.*`,
   `metrics.*`, `observations.*`, `administration.*` and the client registrations of Spring
   Security; an introspection names its `client-authentication-method` itself.
 - `ssf.Duration` and `ssf.ByteSize` are what the configurations of a receiver and of a
@@ -198,7 +207,7 @@ the SETs whose `jti` no store keeps instead of fetching them for good.
   names neither and they answer 404, whatever is sent. `Options.VerificationListener` is told of a verification a
   receiver asked for. Everything is kept in memory
   unless the options name other stores: `StreamStore`, `StreamSubjectStore`, `OutboxStore`,
-  `SecretStore` and `Lock` are the interfaces of the Java library. Not there yet: the receivers of a configuration, the profile of the drafts, mappers, metrics and examples. The API may still change.
+  `SecretStore` and `Lock` are the interfaces of the Java library. Not there yet: mappers and tracing. The API may still change.
 
 - `sqlstore.Migrator` applies numbered schema migrations and notes them in a version table, by
   component (`receiver`, `transmitter`, `common`): each once, in order, with one of several
