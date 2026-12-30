@@ -103,6 +103,10 @@ type Options struct {
 	Execute func(tick func())
 	// Metrics is told what the transmitter does, to count and time it; NoopMetrics by default.
 	Metrics Metrics
+	// Authorizer says whether whoever calls may operate the transmitter: look at its streams
+	// and its outbox and change them, with the methods of Streams that name no receiver and
+	// with Outbox. Everything is allowed if nil.
+	Authorizer Authorizer
 	// Clock tells the time.
 	Clock Clock
 	// Log is where the transmitter logs; discarded if nil.
@@ -256,8 +260,9 @@ func New(settings Settings, signer SETSigner, options Options) (*Transmitter, er
 	t.streams = NewStreamService(settings, t.dispatcher, StreamServiceOptions{StreamStore: options.StreamStore, SubjectStore: options.SubjectStore,
 		PollEndpoint: t.pollEndpoint, PushEndpointPolicy: options.PushEndpointPolicy, SecretStore: options.SecretStore, Lock: options.Lock,
 		ReceiverRegistrations: registrations, InactivityTimeoutSeen: t.startInactivityCheck,
-		VerificationListener: options.VerificationListener, Metrics: options.Metrics, SubjectMapper: options.SubjectMapper, Clock: options.Clock,
-		Log: options.Log})
+		VerificationListener: options.VerificationListener, Metrics: options.Metrics, SubjectMapper: options.SubjectMapper, Authorizer: options.Authorizer,
+		Clock: options.Clock,
+		Log:   options.Log})
 	t.polls = NewPollService(settings, t.streams, options.OutboxStore, options.OutboxListener, options.Log)
 	t.polls.StatusIndependent, t.polls.Metrics = whatever, options.Metrics
 	options.Metrics.TransmitterStarted(settings.Issuer, options.OutboxStore)
@@ -344,7 +349,7 @@ func (t *Transmitter) OutboxDelivery() *OutboxSETDelivery { return t.outbox }
 // Outbox is what waits in the outbox of this transmitter and what became of it, for whoever
 // operates it: counts, the SETs that were given up, and trying them again.
 func (t *Transmitter) Outbox() *OutboxAdministration {
-	return &OutboxAdministration{store: t.options.OutboxStore, issuer: t.settings.Issuer, requeued: t.wake}
+	return &OutboxAdministration{store: t.options.OutboxStore, issuer: t.settings.Issuer, requeued: t.wake, authorizer: t.options.Authorizer}
 }
 
 func (t *Transmitter) wake() {
@@ -469,7 +474,8 @@ func (t *Transmitter) startInactivityCheck(timeout time.Duration) {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				if _, err := t.streams.ExpireInactiveStreams(ctx); err != nil && ctx.Err() == nil {
+				// what the transmitter does by itself is not asked of an authorizer
+				if _, err := t.streams.ExpireInactiveStreams(AsSystem(ctx)); err != nil && ctx.Err() == nil {
 					t.log.Warn("Could not look for inactive streams", "transmitter", t.settings.Issuer, "error", err)
 				}
 			}
@@ -509,15 +515,24 @@ func (t *Transmitter) Stop(ctx context.Context) {
 
 // OutboxAdministration is the outbox of a transmitter for whoever operates it: counts, dead
 // letters, retry, delete (SsfOutboxAdministration in Java). It reaches the entries of its
-// transmitter only, also in an outbox several transmitters share.
+// transmitter only, also in an outbox several transmitters share, and asks the Authorizer of
+// the transmitter first, where it has one.
 type OutboxAdministration struct {
-	store    OutboxStore
-	issuer   string
-	requeued func()
+	store      OutboxStore
+	issuer     string
+	requeued   func()
+	authorizer Authorizer
+}
+
+func (a *OutboxAdministration) check(ctx context.Context, operation Operation) error {
+	return a.authorizer.check(ctx, operation, OperationContext{Issuer: a.issuer})
 }
 
 // Counts is how many entries of a kind, OutboxPush or OutboxPoll, there are in each status.
 func (a *OutboxAdministration) Counts(ctx context.Context, kind string) (map[OutboxStatus]int64, error) {
+	if err := a.check(ctx, OperationOutboxRead); err != nil {
+		return nil, err
+	}
 	return a.store.CountByStatus(ctx, kind, a.issuer)
 }
 
@@ -528,11 +543,31 @@ func (a *OutboxAdministration) DeadLetters(ctx context.Context, kind string, lim
 
 // Entries are the entries of a kind in a status, oldest first.
 func (a *OutboxAdministration) Entries(ctx context.Context, kind string, status OutboxStatus, limit int) ([]OutboxEntry, error) {
+	if err := a.check(ctx, OperationOutboxRead); err != nil {
+		return nil, err
+	}
 	return a.store.FindByStatus(ctx, kind, a.issuer, status, limit)
 }
 
 // Entry is the entry with the identifier, nil if this transmitter has none.
 func (a *OutboxAdministration) Entry(ctx context.Context, id string) (*OutboxEntry, error) {
+	entry, err := a.entry(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	// before the answer: whoever may not look does not learn whether it is there. Asked with
+	// the receiver and the stream the entry belongs to, where there is one
+	of := OperationContext{Issuer: a.issuer}
+	if entry != nil {
+		of.Receiver, of.StreamID = entry.Container, entry.Owner
+	}
+	if err := a.authorizer.check(ctx, OperationOutboxRead, of); err != nil {
+		return nil, err
+	}
+	return entry, nil
+}
+
+func (a *OutboxAdministration) entry(ctx context.Context, id string) (*OutboxEntry, error) {
 	entry, err := a.store.FindByID(ctx, id)
 	if err != nil || entry == nil || entry.Issuer != a.issuer {
 		return nil, err
@@ -543,7 +578,7 @@ func (a *OutboxAdministration) Entry(ctx context.Context, id string) (*OutboxEnt
 func (a *OutboxAdministration) own(ctx context.Context, ids []string) ([]string, error) {
 	var own []string
 	for _, id := range ids {
-		entry, err := a.Entry(ctx, id)
+		entry, err := a.entry(ctx, id)
 		if err != nil {
 			return nil, err
 		}
@@ -557,6 +592,9 @@ func (a *OutboxAdministration) own(ctx context.Context, ids []string) ([]string,
 // Retry queues entries anew that were given up or delivered, and has them pushed at once. It
 // returns how many were queued.
 func (a *OutboxAdministration) Retry(ctx context.Context, kind string, ids []string) (int, error) {
+	if err := a.check(ctx, OperationOutboxRetry); err != nil {
+		return 0, err
+	}
 	own, err := a.own(ctx, ids)
 	if err != nil {
 		return 0, err
@@ -570,6 +608,9 @@ func (a *OutboxAdministration) Retry(ctx context.Context, kind string, ids []str
 
 // Delete removes entries of the outbox for good and returns how many.
 func (a *OutboxAdministration) Delete(ctx context.Context, kind string, ids []string) (int, error) {
+	if err := a.check(ctx, OperationOutboxDelete); err != nil {
+		return 0, err
+	}
 	own, err := a.own(ctx, ids)
 	if err != nil {
 		return 0, err

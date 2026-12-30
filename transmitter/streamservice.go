@@ -73,6 +73,9 @@ type StreamServiceOptions struct {
 	VerificationListener func(ctx context.Context, stream *EventStream)
 	// Metrics is told of a verification request that is refused; NoopMetrics if nil.
 	Metrics Metrics
+	// Authorizer is asked before the operations that name no receiver, the ones of whoever
+	// operates the transmitter; everything is allowed if nil.
+	Authorizer Authorizer
 	// SubjectMapper takes a subject a receiver names when it adds or removes one back to the
 	// one the application publishes, if it is a SubjectFromReceiverMapper; the subject is
 	// taken as it is otherwise.
@@ -849,21 +852,48 @@ func (s *StreamService) allowVerification(ctx context.Context, receiver, streamI
 
 // ---- what the application does with the streams
 
+// These ask the Authorizer of the transmitter first, where it has one, and do nothing and
+// return nothing for a caller that may not; what the application does itself runs with
+// AsSystem.
+
 // EventStreams are all streams of the transmitter, of every receiver, oldest first.
 func (s *StreamService) EventStreams(ctx context.Context) ([]*EventStream, error) {
+	if err := s.options.Authorizer.check(ctx, OperationStreamRead, OperationContext{Issuer: s.settings.Issuer}); err != nil {
+		return nil, err
+	}
 	return s.options.StreamStore.FindAll(ctx, s.settings.Issuer)
 }
 
 // FindEventStream is the stream with the identifier, nil if the transmitter has none.
 func (s *StreamService) FindEventStream(ctx context.Context, streamID string) (*EventStream, error) {
-	if streamID == "" {
-		return nil, nil
-	}
-	return s.options.StreamStore.Find(ctx, s.settings.Issuer, streamID)
+	// before the answer: whoever may not look does not learn whether it is there
+	return s.allowed(ctx, OperationStreamRead, streamID)
 }
 
-func (s *StreamService) existing(ctx context.Context, streamID string) (*EventStream, error) {
-	stream, err := s.FindEventStream(ctx, streamID)
+// allowed is the stream with the identifier, nil if the transmitter has none, for a caller
+// that may do the operation on it: the authorizer is asked with the receiver of the stream.
+func (s *StreamService) allowed(ctx context.Context, operation Operation, streamID string) (*EventStream, error) {
+	var stream *EventStream
+	if streamID != "" {
+		var err error
+		if stream, err = s.options.StreamStore.Find(ctx, s.settings.Issuer, streamID); err != nil {
+			return nil, err
+		}
+	}
+	of := OperationContext{Issuer: s.settings.Issuer, StreamID: streamID}
+	if stream != nil {
+		of.Receiver = stream.Receiver
+	}
+	if err := s.options.Authorizer.check(ctx, operation, of); err != nil {
+		return nil, err
+	}
+	return stream, nil
+}
+
+// existing is the stream with the identifier for a caller that may do the operation on it,
+// refused if the transmitter has none.
+func (s *StreamService) existing(ctx context.Context, operation Operation, streamID string) (*EventStream, error) {
+	stream, err := s.allowed(ctx, operation, streamID)
 	if err == nil && stream == nil {
 		err = refused(NotFound, "The transmitter has no such stream")
 	}
@@ -878,7 +908,11 @@ func (s *StreamService) existing(ctx context.Context, streamID string) (*EventSt
 // The status is the receiver's to change as well (section 8.1.2.2): a stream that is paused or
 // disabled here can be enabled by its receiver.
 func (s *StreamService) SetStatus(ctx context.Context, streamID, status, reason string) (*ssf.StreamStatus, error) {
-	changed, err := s.setStatus(ctx, func() (*EventStream, error) { return s.existing(ctx, streamID) }, status, reason, true)
+	if _, err := s.existing(ctx, OperationStreamStatus, streamID); err != nil {
+		return nil, err
+	}
+	// read again under the lock, which the caller was allowed already
+	changed, err := s.setStatus(ctx, func() (*EventStream, error) { return s.existing(AsSystem(ctx), OperationStreamStatus, streamID) }, status, reason, true)
 	if err != nil {
 		return nil, err
 	}
@@ -889,7 +923,7 @@ func (s *StreamService) SetStatus(ctx context.Context, streamID, status, reason 
 // receiver is not told: there is no event for it, its next request for the stream is answered
 // with 404.
 func (s *StreamService) Delete(ctx context.Context, streamID string) error {
-	stream, err := s.existing(ctx, streamID)
+	stream, err := s.existing(ctx, OperationStreamDelete, streamID)
 	if err != nil {
 		return err
 	}
@@ -902,6 +936,11 @@ func (s *StreamService) Delete(ctx context.Context, streamID string) error {
 // updated event, as the specification asks. A transmitter runs this by itself, every so often;
 // it does nothing without a timeout. It returns the streams it acted on, as they were.
 func (s *StreamService) ExpireInactiveStreams(ctx context.Context) ([]*EventStream, error) {
+	if err := s.options.Authorizer.check(ctx, OperationStreamExpire, OperationContext{Issuer: s.settings.Issuer}); err != nil {
+		return nil, err
+	}
+	// whoever may expire streams is not asked again for each of them
+	ctx = AsSystem(ctx)
 	streams, err := s.options.StreamStore.FindAll(ctx, s.settings.Issuer)
 	if err != nil {
 		return nil, err
@@ -956,7 +995,7 @@ func (s *StreamService) ExpireInactiveStreams(ctx context.Context) ([]*EventStre
 // to see that the stream delivers (SSF 1.0, section 8.1.4.1: a transmitter may send one at any
 // time). It has no state. A disabled stream gets none.
 func (s *StreamService) SendVerification(ctx context.Context, streamID string) error {
-	stream, err := s.existing(ctx, streamID)
+	stream, err := s.existing(ctx, OperationStreamVerify, streamID)
 	if err != nil {
 		return err
 	}
