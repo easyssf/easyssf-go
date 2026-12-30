@@ -71,6 +71,8 @@ type StreamServiceOptions struct {
 	// VerificationListener is told of a verification a receiver asked for, once its event is
 	// queued: with the stream it is for. Not of one the transmitter sends by itself.
 	VerificationListener func(ctx context.Context, stream *EventStream)
+	// Metrics is told of a verification request that is refused; NoopMetrics if nil.
+	Metrics Metrics
 	// Clock tells the time.
 	Clock Clock
 	// Log is where the service logs; discarded if nil.
@@ -804,6 +806,7 @@ func (s *StreamService) allowVerification(ctx context.Context, receiver, streamI
 	now := s.options.Clock()
 	if requestedAt, err := strconv.ParseInt(stream.Metadata.Attributes[VerificationRequestedAt], 10, 64); err == nil {
 		if next := time.Unix(requestedAt, 0).Add(interval); now.Before(next) {
+			orNoMetrics(s.options.Metrics).VerificationRefused(s.settings.Issuer, receiver)
 			return nil, &Error{Reason: TooManyRequests, RetryAfter: next.Sub(now),
 				Message: fmt.Sprintf("A verification can be requested once in %d seconds", int64(interval/time.Second))}
 		}

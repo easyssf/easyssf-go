@@ -88,6 +88,8 @@ type Options struct {
 	// in a goroutine of its own if nil. For an application that has a pool for such work, and
 	// for a test that pushes when it says so.
 	Execute func(tick func())
+	// Metrics is told what the transmitter does, to count and time it; NoopMetrics by default.
+	Metrics Metrics
 	// Clock tells the time.
 	Clock Clock
 	// Log is where the transmitter logs; discarded if nil.
@@ -169,6 +171,7 @@ func New(settings Settings, signer SETSigner, options Options) (*Transmitter, er
 	if options.Lock == nil {
 		options.Lock = LocalLock()
 	}
+	options.Metrics = orNoMetrics(options.Metrics)
 	registrations := options.ReceiverRegistrations
 	// the event types a stream gets whatever its status: the stream updated event, and a
 	// verification event where the registration of its receiver says so
@@ -195,6 +198,7 @@ func New(settings Settings, signer SETSigner, options Options) (*Transmitter, er
 		outbox, err := NewOutboxSETDelivery(options.StreamStore, OutboxSETDeliveryOptions{Store: options.OutboxStore, Pusher: options.Pusher,
 			PushSettings: &pushSettings, PollSettings: &pollSettings, SecretStore: options.SecretStore, Lock: options.Lock,
 			Listener: options.OutboxListener, Execute: options.Execute, Clock: options.Clock, Log: options.Log, StatusIndependent: whatever,
+			Metrics: options.Metrics,
 			// what the policy says of the endpoint of a stream right before a push, with the
 			// registration of the receiver as it is then
 			PushEndpointRefusal: func(ctx context.Context, stream *EventStream) string {
@@ -219,15 +223,17 @@ func New(settings Settings, signer SETSigner, options Options) (*Transmitter, er
 	var err error
 	if t.dispatcher, err = NewDispatcher(settings.Issuer, signer, DispatcherOptions{StreamStore: options.StreamStore, SubjectStore: options.SubjectStore,
 		Delivery: t.delivery, RegisteredSubjectsOnly: settings.DeliversRegisteredSubjectsOnly(), EventFilter: options.EventFilter,
-		MaxSETSize: settings.MaxSETSize, Lock: options.Lock, StatusIndependent: whatever, Clock: options.Clock, Log: options.Log}); err != nil {
+		MaxSETSize: settings.MaxSETSize, Lock: options.Lock, StatusIndependent: whatever, Metrics: options.Metrics, Clock: options.Clock,
+		Log: options.Log}); err != nil {
 		return nil, err
 	}
 	t.streams = NewStreamService(settings, t.dispatcher, StreamServiceOptions{StreamStore: options.StreamStore, SubjectStore: options.SubjectStore,
 		PollEndpoint: t.pollEndpoint, PushEndpointPolicy: options.PushEndpointPolicy, SecretStore: options.SecretStore, Lock: options.Lock,
 		ReceiverRegistrations: registrations, InactivityTimeoutSeen: t.startInactivityCheck,
-		VerificationListener: options.VerificationListener, Clock: options.Clock, Log: options.Log})
+		VerificationListener: options.VerificationListener, Metrics: options.Metrics, Clock: options.Clock, Log: options.Log})
 	t.polls = NewPollService(settings, t.streams, options.OutboxStore, options.OutboxListener, options.Log)
-	t.polls.StatusIndependent = whatever
+	t.polls.StatusIndependent, t.polls.Metrics = whatever, options.Metrics
+	options.Metrics.TransmitterStarted(settings.Issuer, options.OutboxStore)
 	return t, nil
 }
 
@@ -424,9 +430,12 @@ func (t *Transmitter) startInactivityCheck(timeout time.Duration) {
 // the outbox for another one that is built from the same stores.
 func (t *Transmitter) Stop(ctx context.Context) {
 	t.mu.Lock()
-	cancel := t.cancel
+	cancel, stopped := t.cancel, t.stopped
 	t.cancel, t.stopped = nil, true
 	t.mu.Unlock()
+	if !stopped {
+		t.options.Metrics.TransmitterStopped(t.settings.Issuer)
+	}
 	t.checkMu.Lock()
 	t.checkCtx, t.checkStopped = nil, true
 	t.checkMu.Unlock()

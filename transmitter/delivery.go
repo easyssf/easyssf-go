@@ -89,6 +89,8 @@ type OutboxSETDeliveryOptions struct {
 	Lock Lock
 	// Listener is told what became of the SETs.
 	Listener OutboxListener
+	// Metrics is told of the pushes and of the SETs that are given up; NoopMetrics if nil.
+	Metrics Metrics
 	// Execute runs the ticks the drainers are woken for, see OutboxDrainerOptions.Execute.
 	Execute func(tick func())
 	// Clock tells the time.
@@ -143,7 +145,8 @@ func NewOutboxSETDelivery(streamStore StreamStore, options OutboxSETDeliveryOpti
 		return nil, errors.New("the settings of the outbox have to be for the kinds ssf-push and ssf-poll")
 	}
 	delivery := &OutboxSETDelivery{store: options.Store, clock: options.Clock, whatever: options.StatusIndependent}
-	drainerOptions := OutboxDrainerOptions{Lock: options.Lock, Listener: options.Listener, Execute: options.Execute, Clock: options.Clock, Log: options.Log}
+	drainerOptions := OutboxDrainerOptions{Lock: options.Lock, Listener: withDeadLetters(options.Listener, options.Metrics), Execute: options.Execute,
+		Clock: options.Clock, Log: options.Log}
 	var err error
 	if delivery.pollDrainer, err = NewOutboxDrainer(pollSettings, options.Store, drainerOptions); err != nil {
 		return nil, err
@@ -154,7 +157,7 @@ func NewOutboxSETDelivery(streamStore StreamStore, options OutboxSETDeliveryOpti
 			pusher = NewHTTPSETPusher(nil)
 		}
 		drainerOptions.Handler = &PushDeliveryHandler{StreamStore: streamStore, Pusher: pusher, PushEndpointRefusal: options.PushEndpointRefusal,
-			SecretStore: options.SecretStore, StatusIndependent: options.StatusIndependent}
+			SecretStore: options.SecretStore, StatusIndependent: options.StatusIndependent, Metrics: options.Metrics}
 		if delivery.pushDrainer, err = NewOutboxDrainer(pushSettings, options.Store, drainerOptions); err != nil {
 			return nil, err
 		}
@@ -497,6 +500,28 @@ type PushDeliveryHandler struct {
 	// StatusIndependent gives the event types a stream gets also while it is paused or
 	// disabled; the stream updated event if nil.
 	StatusIndependent StatusIndependentEventTypes
+	// Metrics is told of every push and of every SET that has nowhere to go; NoopMetrics if
+	// nil.
+	Metrics Metrics
+}
+
+// orphaned gives up a SET that has nowhere to go.
+func (h *PushDeliveryHandler) orphaned(entry OutboxEntry, reason string) (OutboxDelivery, error) {
+	orNoMetrics(h.Metrics).Pushed(entry.Issuer, entry.Container, PushOrphaned, 0)
+	return Settled(OrphanedEntry(reason)), nil
+}
+
+// pushMetricOf is what a push counts as.
+func pushMetricOf(push PushResult) PushMetric {
+	switch {
+	case push.Outcome == PushAccepted:
+		return PushDelivered
+	case push.Outcome == PushRefused:
+		return PushRefusedByReceiver
+	case push.AsksToWait:
+		return PushDeferred
+	}
+	return PushRetry
 }
 
 // Kind implements OutboxDeliveryHandler.
@@ -509,7 +534,7 @@ func (h *PushDeliveryHandler) Prepare(ctx context.Context, entry OutboxEntry) (O
 		return nil, err
 	}
 	if stream == nil || (entry.Container != "" && entry.Container != stream.Receiver) {
-		return Settled(OrphanedEntry("the stream is gone")), nil
+		return h.orphaned(entry, "the stream is gone")
 	}
 	// the event that tells of a status goes to a paused and a disabled stream too, and so
 	// does a verification event where the registration of the receiver says so. Which events
@@ -527,11 +552,11 @@ func (h *PushDeliveryHandler) Prepare(ctx context.Context, entry OutboxEntry) (O
 	aboutStatus := !stream.IsEnabled() && whatever
 	switch {
 	case stream.IsDisabled() && !aboutStatus:
-		return Settled(OrphanedEntry("the stream is disabled")), nil
+		return h.orphaned(entry, "the stream is disabled")
 	case earlier && !whatever:
-		return Settled(OrphanedEntry("queued before the stream was disabled")), nil
+		return h.orphaned(entry, "queued before the stream was disabled")
 	case !stream.IsPush():
-		return Settled(OrphanedEntry("the stream is not pushed to")), nil
+		return h.orphaned(entry, "the stream is not pushed to")
 	case !stream.IsEnabled() && !aboutStatus:
 		return Settled(DeferFor(pausedDelay, "the stream is paused")), nil
 	}
@@ -539,9 +564,11 @@ func (h *PushDeliveryHandler) Prepare(ctx context.Context, entry OutboxEntry) (O
 	if endpoint == nil {
 		return Settled(DeadLetter("the stream has no push endpoint")), nil
 	}
+	metrics := orNoMetrics(h.Metrics)
 	return func(ctx context.Context) (OutboxResult, error) {
 		if h.PushEndpointRefusal != nil {
 			if refusal := h.PushEndpointRefusal(ctx, stream); refusal != "" {
+				metrics.Pushed(entry.Issuer, stream.Receiver, PushNotAllowed, 0)
 				// not tried again: the operator sees it among what was given up, and queues
 				// it anew when the endpoint is one to push to again
 				return DeadLetter("the push endpoint is not allowed: " + refusal), nil
@@ -554,15 +581,20 @@ func (h *PushDeliveryHandler) Prepare(ctx context.Context, entry OutboxEntry) (O
 			if err != nil {
 				// where secrets are kept may be away for a moment; never pushed without the
 				// header the receiver asked for
+				metrics.Pushed(entry.Issuer, stream.Receiver, PushRetry, 0)
 				return Retry("the authorization of the push could not be had: " + err.Error()), nil //nolint:nilerr // a result: the push is tried again
 			}
 			if resolved == "" {
+				metrics.Pushed(entry.Issuer, stream.Receiver, PushRetry, 0)
 				return Retry("the authorization of the push could not be had: it is gone"), nil
 			}
 			header = resolved
 		}
-		return OutboxResultOf(h.Pusher.Push(ctx, PushRequest{Endpoint: endpoint, AuthorizationHeader: header, EncodedSET: entry.Payload,
-			Issuer: entry.Issuer, Receiver: stream.Receiver, StreamID: stream.StreamID()})), nil
+		started := time.Now()
+		push := h.Pusher.Push(ctx, PushRequest{Endpoint: endpoint, AuthorizationHeader: header, EncodedSET: entry.Payload,
+			Issuer: entry.Issuer, Receiver: stream.Receiver, StreamID: stream.StreamID()})
+		metrics.Pushed(entry.Issuer, stream.Receiver, pushMetricOf(push), time.Since(started))
+		return OutboxResultOf(push), nil
 	}, nil
 }
 
@@ -582,6 +614,9 @@ type PollService struct {
 	// StatusIndependent gives the event types a stream hands out also while it is paused or
 	// disabled; the stream updated event if nil.
 	StatusIndependent StatusIndependentEventTypes
+	// Metrics is told of every poll that is answered and of every SET a receiver reports an
+	// error for; NoopMetrics if nil.
+	Metrics Metrics
 
 	settings Settings
 	streams  *StreamService
@@ -651,16 +686,21 @@ func (p *PollService) Poll(ctx context.Context, receiver, streamID string, reque
 			maxEvents = int(number)
 		}
 	}
+	settled, refusedByReceiver := 0, 0
 	if len(acknowledged) > 0 {
-		if _, err := p.store.Acknowledge(ctx, owner, acknowledged); err != nil {
+		// what the receiver names without having it is not counted
+		taken, err := p.store.Acknowledge(ctx, owner, acknowledged)
+		if err != nil {
 			return nil, err
 		}
+		settled = len(taken)
 	}
 	if len(reasons) > 0 {
 		rejected, err := p.store.Reject(ctx, owner, reasons)
 		if err != nil {
 			return nil, err
 		}
+		refusedByReceiver = len(rejected)
 		for _, dead := range rejected {
 			p.givenUp(stream, dead, reasons[dead.CorrelationID])
 		}
@@ -737,6 +777,7 @@ func (p *PollService) Poll(ctx context.Context, receiver, streamID string, reque
 	if err != nil {
 		return nil, err
 	}
+	orNoMetrics(p.Metrics).Polled(p.settings.Issuer, stream.Receiver, len(sets), settled, refusedByReceiver)
 	return ssf.Claims{ssf.PollSets: sets, ssf.PollMoreAvailable: now.IsEnabled() && waiting > int64(len(sets))}, nil
 }
 
@@ -745,6 +786,7 @@ func (p *PollService) Poll(ctx context.Context, receiver, streamID string, reque
 func (p *PollService) givenUp(stream *EventStream, dead OutboxEntry, reason string) {
 	p.log.Warn("The receiver of a stream reported an error for a SET; it is not sent again", "stream", stream.StreamID(), "jti", dead.CorrelationID)
 	p.log.Debug("The error a receiver reported for a SET", "jti", dead.CorrelationID, "error", reason)
+	orNoMetrics(p.Metrics).DeadLettered(p.settings.Issuer, stream.Receiver, ssf.Poll, strings.ToLower(string(ReceiverError)))
 	if p.listener.OnDeadLetter == nil {
 		return
 	}

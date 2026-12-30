@@ -99,6 +99,9 @@ type DispatcherOptions struct {
 	Clock Clock
 	// NewID makes the jti of a SET and the txn of an event, a random UUID by default.
 	NewID func() string
+	// Metrics is told of the SETs that are queued and of the streams that get none;
+	// NoopMetrics if nil.
+	Metrics Metrics
 	// Log is where the dispatcher logs; discarded if nil.
 	Log *slog.Logger
 }
@@ -152,6 +155,7 @@ func NewDispatcher(issuer string, signer SETSigner, options DispatcherOptions) (
 	if options.NewID == nil {
 		options.NewID = newID
 	}
+	options.Metrics = orNoMetrics(options.Metrics)
 	return &Dispatcher{issuer: issuer, signer: signer, options: options, log: orDiscard(options.Log),
 		unsettled: map[unsettledKey]*EventStream{}, closed: make(chan struct{})}, nil
 }
@@ -203,6 +207,7 @@ func (d *Dispatcher) Publish(ctx context.Context, eventType string, subject *ssf
 			}
 			if taken {
 				// the SET it was the first time: nothing to sign, and no second event
+				d.options.Metrics.EventSuppressed(d.issuer, stream.Receiver, SuppressedDuplicate)
 				jtis = append(jtis, jti)
 				continue
 			}
@@ -231,6 +236,9 @@ func (d *Dispatcher) Dispatch(ctx context.Context, stream *EventStream, eventTyp
 		if !oneOf(types, resolved) {
 			return "", nil
 		}
+	}
+	if resolved == eventtypes.SSFStreamVerification {
+		d.options.Metrics.VerificationRequested(d.issuer, stream.Receiver)
 	}
 	return d.enqueue(ctx, stream, resolved, subjectID, payload, d.options.NewID(), "", delay)
 }
@@ -273,10 +281,19 @@ func (d *Dispatcher) streamsFor(ctx context.Context, eventType string, subject *
 	}
 	var streams []*EventStream
 	for _, stream := range all {
-		if stream.IsDisabled() || !stream.Delivers(eventType) || registered[stream.StreamID()] != d.options.RegisteredSubjectsOnly {
-			continue
+		suppressed := SuppressReason("")
+		switch {
+		case stream.IsDisabled():
+			suppressed = SuppressedStreamDisabled
+		case !stream.Delivers(eventType):
+			suppressed = SuppressedEventNotRequested
+		case registered[stream.StreamID()] != d.options.RegisteredSubjectsOnly:
+			suppressed = SuppressedSubject
+		case d.options.EventFilter != nil && !d.options.EventFilter(stream, eventType, subject):
+			suppressed = SuppressedFilter
 		}
-		if d.options.EventFilter != nil && !d.options.EventFilter(stream, eventType, subject) {
+		if suppressed != "" {
+			d.options.Metrics.EventSuppressed(d.issuer, stream.Receiver, suppressed)
 			continue
 		}
 		streams = append(streams, stream)
@@ -311,6 +328,7 @@ func (d *Dispatcher) enqueue(ctx context.Context, stream *EventStream, eventType
 	}
 	// a JWS in compact serialization is ASCII: its length is its size in bytes
 	if len(encoded) > d.options.MaxSETSize {
+		d.options.Metrics.EventSuppressed(d.issuer, stream.Receiver, SuppressedTooLarge)
 		return "", fmt.Errorf("the SET of the event %s for the stream %s is %d bytes, more than the %d a SET of this transmitter may be (MaxSETSize)",
 			eventType, stream.StreamID(), len(encoded), d.options.MaxSETSize)
 	}
@@ -319,9 +337,16 @@ func (d *Dispatcher) enqueue(ctx context.Context, stream *EventStream, eventType
 		return "", err
 	}
 	if taken {
+		delivery := ssf.Poll
+		if stream.IsPush() {
+			delivery = ssf.Push
+		}
+		d.options.Metrics.EventQueued(d.issuer, stream.Receiver, delivery, eventType)
 		d.settle(ctx, stream)
+	} else {
+		// published at the same moment under the same key: the stream has the SET
+		d.options.Metrics.EventSuppressed(d.issuer, stream.Receiver, SuppressedDuplicate)
 	}
-	// otherwise published at the same moment under the same key: the stream has the SET
 	return jti, nil
 }
 
