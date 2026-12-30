@@ -1,0 +1,272 @@
+package sqlstore_test
+
+import (
+	"context"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/easyssf/easyssf-go/ssf"
+	"github.com/easyssf/easyssf-go/transmitter"
+	"github.com/easyssf/easyssf-go/transmitter/sqlstore"
+)
+
+// JdbcSsfTransmitterTests: a transmitter that keeps what it knows in a database
+
+var (
+	signerOnce   sync.Once
+	sharedSigner *transmitter.KeySigner
+)
+
+func signer(t *testing.T) *transmitter.KeySigner {
+	t.Helper()
+	signerOnce.Do(func() {
+		generated, err := transmitter.GenerateKeySigner()
+		must(t, err)
+		sharedSigner = generated
+	})
+	return sharedSigner
+}
+
+// counting is a pusher that counts what it pushes, by jti.
+type counting struct {
+	mu     sync.Mutex
+	pushed []string
+}
+
+func (c *counting) Push(_ context.Context, request transmitter.PushRequest) transmitter.PushResult {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.pushed = append(c.pushed, request.EncodedSET)
+	return transmitter.PushResult{Outcome: transmitter.PushAccepted, Status: 202}
+}
+
+func (c *counting) count() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return len(c.pushed)
+}
+
+// node is a transmitter on the database, as one of the instances of an application.
+func node(t *testing.T, db database, clock *testClock, pusher transmitter.SETPusher, change func(settings *transmitter.Settings)) *transmitter.Transmitter {
+	t.Helper()
+	settings := transmitter.NewSettings(issuer)
+	if change != nil {
+		change(&settings)
+	}
+	stores := sqlstore.NewStores(db.ops, prefix, clock.Now)
+	// nothing is pushed behind the back of a test: it pushes when it says so
+	built, err := transmitter.New(settings, signer(t), stores.Options(transmitter.Options{Pusher: pusher, Clock: clock.Now, Execute: func(func()) {}}))
+	must(t, err)
+	t.Cleanup(func() { built.Stop(ctx) })
+	return built
+}
+
+func publish(t *testing.T, tx *transmitter.Transmitter, user string) []string {
+	t.Helper()
+	jtis, err := tx.Publish(ctx, ssf.NewGenericEvent("CaepSessionRevoked", nil), ssf.IssSub(issuer, user))
+	must(t, err)
+	return jtis
+}
+
+func poll(t *testing.T, tx *transmitter.Transmitter, streamID string, request ssf.Claims) map[string]any {
+	t.Helper()
+	if request == nil {
+		request = ssf.Claims{}
+	}
+	answer, err := tx.PollService().Poll(ctx, rx, streamID, request)
+	must(t, err)
+	return answer["sets"].(map[string]any)
+}
+
+func TestStreamAndWhatWaitsForItSurviveARestart(t *testing.T) {
+	each(t, func(t *testing.T, db database) {
+		clock := newTestClock()
+		first := node(t, db, clock, &counting{}, nil)
+		created, err := first.Streams().CreateStream(ctx, rx, ssf.NewStreamRequestBuilder().EventsRequested("CaepSessionRevoked").Description("mine").MustBuild())
+		must(t, err)
+		must(t, first.Streams().RemoveSubject(ctx, rx, created.StreamID(), ssf.IssSub(issuer, "mallory")))
+		jtis := publish(t, first, "alice")
+		first.Stop(ctx)
+
+		second := node(t, db, clock, &counting{}, nil)
+		read, err := second.Streams().Stream(ctx, rx, created.StreamID())
+		if err != nil || read.Description() != "mine" || read.DeliveryEndpointURL().String() != issuer+"/poll/"+created.StreamID() {
+			t.Fatalf("%v %v", read, err)
+		}
+		if sets := poll(t, second, created.StreamID(), nil); len(sets) != 1 || sets[jtis[0]] == nil {
+			t.Fatalf("%v", sets)
+		}
+		if len(publish(t, second, "mallory")) != 0 || len(publish(t, second, "bob")) != 1 {
+			t.Fatal("the subjects a receiver removed are remembered")
+		}
+	})
+}
+
+func TestPolledSetsAreFetchedAndAcknowledged(t *testing.T) {
+	each(t, func(t *testing.T, db database) {
+		tx := node(t, db, newTestClock(), &counting{}, nil)
+		created, err := tx.Streams().CreateStream(ctx, rx, ssf.NewStreamRequestBuilder().MustBuild())
+		must(t, err)
+		first, second := publish(t, tx, "alice")[0], publish(t, tx, "bob")[0]
+		sets := poll(t, tx, created.StreamID(), ssf.Claims{"maxEvents": 1})
+		if len(sets) != 1 || sets[first] == nil {
+			t.Fatalf("%v", sets)
+		}
+		sets = poll(t, tx, created.StreamID(), ssf.Claims{"ack": []any{first}})
+		if len(sets) != 1 || sets[second] == nil {
+			t.Fatalf("%v", sets)
+		}
+		// under an idempotency key an event is queued once, also after it was acknowledged
+		key := transmitter.Publication{IdempotencyKey: "logout-4711"}
+		for range 2 {
+			jtis, err := tx.PublishWith(ctx, ssf.NewGenericEvent("CaepSessionRevoked", nil), ssf.IssSub(issuer, "carol"), key)
+			if err != nil || len(jtis) != 1 {
+				t.Fatalf("%v %v", jtis, err)
+			}
+		}
+		counts, err := tx.Outbox().Counts(ctx, transmitter.OutboxPoll)
+		if err != nil || counts[transmitter.OutboxDelivered] != 1 || counts[transmitter.OutboxPending] != 2 {
+			t.Fatalf("%v %v", counts, err)
+		}
+	})
+}
+
+func TestPausedStreamKeepsItsSetsAndADisabledOneDropsThem(t *testing.T) {
+	each(t, func(t *testing.T, db database) {
+		tx := node(t, db, newTestClock(), &counting{}, nil)
+		created, err := tx.Streams().CreateStream(ctx, rx, ssf.NewStreamRequestBuilder().MustBuild())
+		must(t, err)
+		streamID := created.StreamID()
+		publish(t, tx, "alice")
+		_, err = tx.Streams().UpdateStatus(ctx, rx, streamID, "paused", "")
+		must(t, err)
+		publish(t, tx, "bob")
+		if sets := poll(t, tx, streamID, nil); len(sets) != 0 {
+			t.Fatalf("%v", sets)
+		}
+		_, err = tx.Streams().UpdateStatus(ctx, rx, streamID, "enabled", "")
+		must(t, err)
+		if sets := poll(t, tx, streamID, nil); len(sets) != 2 {
+			t.Fatalf("%v", sets)
+		}
+		// the transmitter disables it: what waits is dropped, and the event that says so stays
+		_, err = tx.Streams().SetStatus(ctx, streamID, "disabled", "abuse")
+		must(t, err)
+		sets := poll(t, tx, streamID, nil)
+		stream, _ := tx.Streams().FindEventStream(ctx, streamID)
+		if len(sets) != 1 || stream.Metadata.Generation != 1 || len(publish(t, tx, "carol")) != 0 {
+			t.Fatalf("%v %v", sets, stream)
+		}
+	})
+}
+
+func TestStreamThatBecomesPushedGetsWhatWaitedToBeFetched(t *testing.T) {
+	each(t, func(t *testing.T, db database) {
+		pusher := &counting{}
+		tx := node(t, db, newTestClock(), pusher, nil)
+		created, err := tx.Streams().CreateStream(ctx, rx, ssf.NewStreamRequestBuilder().MustBuild())
+		must(t, err)
+		publish(t, tx, "alice")
+		_, err = tx.Streams().UpdateStream(ctx, rx, created.StreamID(),
+			ssf.NewStreamRequestBuilder().Delivery(ssf.PushDelivery(mustURL(t, "https://rx.example/push")).WithAuthorizationHeader("Bearer of-the-receiver")).MustBuild())
+		must(t, err)
+		if summary := tx.OutboxDelivery().PushDrainer().Tick(ctx); summary.Delivered != 1 || pusher.count() != 1 {
+			t.Fatalf("%+v", summary)
+		}
+	})
+}
+
+func TestTwoNodesPushASetOnce(t *testing.T) {
+	each(t, func(t *testing.T, db database) {
+		clock := newTestClock()
+		pusher := &counting{}
+		one, two := node(t, db, clock, pusher, nil), node(t, db, clock, pusher, nil)
+		// a stream a receiver created at one node is known to the other
+		_, err := one.Streams().CreateStream(ctx, rx, ssf.NewStreamRequestBuilder().Delivery(ssf.PushDelivery(mustURL(t, "https://rx.example/push"))).MustBuild())
+		must(t, err)
+		_, err = one.Streams().CreateStream(ctx, "other", ssf.NewStreamRequestBuilder().Delivery(ssf.PushDelivery(mustURL(t, "https://rx.example/other"))).MustBuild())
+		must(t, err)
+		if streams, err := two.Streams().EventStreams(ctx); err != nil || len(streams) != 2 {
+			t.Fatalf("%v %v", streams, err)
+		}
+		for range 5 {
+			publish(t, one, "alice")
+			publish(t, two, "bob")
+		}
+		// both drain at the same moment: an entry is one node's at a time
+		var draining sync.WaitGroup
+		for _, tx := range []*transmitter.Transmitter{one, two} {
+			draining.Add(1)
+			go func() {
+				defer draining.Done()
+				for range 3 {
+					tx.OutboxDelivery().PushDrainer().Tick(ctx)
+				}
+			}()
+		}
+		draining.Wait()
+		// ten events for each of the two streams, each pushed once
+		counts, err := one.Outbox().Counts(ctx, transmitter.OutboxPush)
+		if err != nil || pusher.count() != 20 || counts[transmitter.OutboxDelivered] != 20 || counts[transmitter.OutboxPending] != 0 {
+			t.Fatalf("%d pushed, %v %v", pusher.count(), counts, err)
+		}
+	})
+}
+
+func TestNodesThatCreateAStreamForOneReceiverAtTheSameMomentCreateOne(t *testing.T) {
+	each(t, func(t *testing.T, db database) {
+		clock := newTestClock()
+		one, two := node(t, db, clock, &counting{}, nil), node(t, db, clock, &counting{}, nil)
+		var creating sync.WaitGroup
+		var mu sync.Mutex
+		created, conflicts := 0, 0
+		for _, tx := range []*transmitter.Transmitter{one, two, one, two} {
+			creating.Add(1)
+			go func() {
+				defer creating.Done()
+				_, err := tx.Streams().CreateStream(ctx, rx, ssf.NewStreamRequestBuilder().MustBuild())
+				mu.Lock()
+				defer mu.Unlock()
+				switch refusal := transmitter.RefusalOf(err); {
+				case err == nil:
+					created++
+				case refusal != nil && refusal.Reason == transmitter.Conflict:
+					conflicts++
+				default:
+					t.Error(err)
+				}
+			}()
+		}
+		creating.Wait()
+		streams, err := one.Streams().EventStreams(ctx)
+		if err != nil || created != 1 || conflicts != 3 || len(streams) != 1 {
+			t.Fatalf("%d created, %d refused, %v %v", created, conflicts, streams, err)
+		}
+	})
+}
+
+func TestStreamsOfAReceiverThatWentQuietExpireOnWhicheverNodeLooks(t *testing.T) {
+	each(t, func(t *testing.T, db database) {
+		clock := newTestClock()
+		quiet := func(settings *transmitter.Settings) { settings.InactivityTimeout = time.Hour }
+		one, two := node(t, db, clock, &counting{}, quiet), node(t, db, clock, &counting{}, quiet)
+		created, err := one.Streams().CreateStream(ctx, rx, ssf.NewStreamRequestBuilder().MustBuild())
+		must(t, err)
+		clock.Advance(30 * time.Minute)
+		poll(t, two, created.StreamID(), nil)
+		clock.Advance(45 * time.Minute)
+		// seen at the other node in time
+		if expired, err := one.Streams().ExpireInactiveStreams(ctx); err != nil || len(expired) != 0 {
+			t.Fatalf("%v %v", expired, err)
+		}
+		clock.Advance(time.Hour)
+		if expired, err := two.Streams().ExpireInactiveStreams(ctx); err != nil || len(expired) != 1 {
+			t.Fatalf("%v %v", expired, err)
+		}
+		status, err := one.Streams().Status(ctx, rx, created.StreamID())
+		if err != nil || !status.IsPaused() {
+			t.Fatalf("%v %v", status, err)
+		}
+	})
+}

@@ -78,7 +78,7 @@ jobs:
       - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
-      - run: go test -race ./receiver/sqlstore
+      - run: go test -race -p 1 ./receiver/sqlstore ./transmitter/sqlstore
         env:
           EASYSSF_DATABASE_TESTS: "true"
           EASYSSF_POSTGRES_URL: postgres://easyssf:easyssf@127.0.0.1:5432/easyssf
@@ -99,3 +99,7 @@ jobs:
           diff java/easyssf-receiver-jdbc/src/main/resources/org/easyssf/receiver/jdbc/schema-mysql.sql receiver/sqlstore/schema-mysql.sql
           diff java/easyssf-receiver-jdbc/src/main/resources/org/easyssf/receiver/jdbc/schema-mariadb.sql receiver/sqlstore/schema-mariadb.sql
           diff -r java/easyssf-receiver-jdbc/src/main/resources/org/easyssf/receiver/jdbc/migration receiver/sqlstore/migration
+          diff java/easyssf-transmitter-jdbc/src/main/resources/org/easyssf/transmitter/jdbc/schema.sql transmitter/sqlstore/schema.sql
+          for script in transmitter/sqlstore/migration/*.sql; do
+            diff "java/easyssf-transmitter-jdbc/src/main/resources/org/easyssf/transmitter/jdbc/migration/$(basename "$script")" "$script"
+          done
