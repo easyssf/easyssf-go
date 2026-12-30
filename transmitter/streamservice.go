@@ -61,6 +61,9 @@ type StreamServiceOptions struct {
 	SecretStore SecretStore
 	// Lock is the lock the streams are changed under, LocalLock by default.
 	Lock Lock
+	// VerificationListener is told of a verification a receiver asked for, once its event is
+	// queued: with the stream it is for. Not of one the transmitter sends by itself.
+	VerificationListener func(ctx context.Context, stream *EventStream)
 	// Clock tells the time.
 	Clock Clock
 	// Log is where the service logs; discarded if nil.
@@ -679,7 +682,15 @@ func (s *StreamService) RequestVerification(ctx context.Context, receiver, strea
 	if err != nil {
 		return err
 	}
+	if jti == "" {
+		// disabled meanwhile
+		s.log.Debug("SsfStreamVerification: requested, not sent", "stream", stream.StreamID())
+		return nil
+	}
 	s.log.Debug("SsfStreamVerification: requested", "stream", stream.StreamID(), "jti", jti)
+	if s.options.VerificationListener != nil {
+		s.options.VerificationListener(ctx, stream)
+	}
 	return nil
 }
 

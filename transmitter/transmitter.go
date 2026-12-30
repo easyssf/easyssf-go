@@ -76,6 +76,10 @@ type Options struct {
 	Lock Lock
 	// OutboxListener is told what became of the SETs: an alarm for dead letters.
 	OutboxListener OutboxListener
+	// VerificationListener is told of a verification a receiver asked for, once its event is
+	// queued, with the stream it is for: a transmitter under test sends the events a
+	// conformance suite waits for then, for instance.
+	VerificationListener func(ctx context.Context, stream *EventStream)
 	// Execute runs the push a SET is queued for, and every other tick the outbox is woken for;
 	// in a goroutine of its own if nil. For an application that has a pool for such work, and
 	// for a test that pushes when it says so.
@@ -190,7 +194,7 @@ func New(settings Settings, signer SETSigner, options Options) (*Transmitter, er
 	}
 	t.streams = NewStreamService(settings, t.dispatcher, StreamServiceOptions{StreamStore: options.StreamStore, SubjectStore: options.SubjectStore,
 		PollEndpoint: t.pollEndpoint, PushEndpointPolicy: options.PushEndpointPolicy, SecretStore: options.SecretStore, Lock: options.Lock,
-		Clock: options.Clock, Log: options.Log})
+		VerificationListener: options.VerificationListener, Clock: options.Clock, Log: options.Log})
 	t.polls = NewPollService(settings, t.streams, options.OutboxStore, options.OutboxListener, options.Log)
 	return t, nil
 }
