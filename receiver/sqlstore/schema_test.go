@@ -235,7 +235,7 @@ func TestStatementHasAPlaceholderForEveryParameterItNames(t *testing.T) {
 		statements.ProcessedSetInsert: 4, statements.ProcessedSetSelect: 2, statements.ProcessedSetMoveClaim: 4, statements.ProcessedSetMarkProcessed: 4,
 		statements.ProcessedSetDelete: 3, statements.ProcessedSetDeleteExpired: 1,
 		statements.PollAckInsert: 5, statements.PollAckSelect: 1, statements.PollAckDelete(3): 1 + 3, statements.PollAckCount: 1, statements.PollAckDeleteExpired: 1,
-		statements.RevocationInsert: 5, statements.RevocationUpdate: 6, statements.RevocationExtend: 4, statements.RevocationSelectSession: 4,
+		statements.RevocationInsert: 5, statements.RevocationUpdate: 7, statements.RevocationExtend: 6, statements.RevocationSelectRow: 3, statements.RevocationSelectSession: 4,
 		statements.RevocationSelectRevokedAt: 4, statements.RevocationDeleteExpired: 1,
 	} {
 		if strings.Count(statement, "?") != parameters {

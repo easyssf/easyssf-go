@@ -590,6 +590,128 @@ func TestEventDeliveredLateDoesNotShortenMoreRecentRevocation(t *testing.T) {
 	}
 }
 
+// interleaving is a database with something that happens right after a statement ran: what
+// another instance does between two statements of a store.
+type interleaving struct {
+	sqlstore.DB
+	after func(statement string, changed int64)
+}
+
+func (i interleaving) ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error) {
+	result, err := i.DB.ExecContext(ctx, query, args...)
+	if err == nil {
+		changed, _ := result.RowsAffected()
+		i.after(query, changed)
+	}
+	return result, err
+}
+
+// revokedBetween revokes a subject at a time, with another instance that revokes it at another
+// time, later moments after the first statement of the store found no row, and returns the
+// store.
+func revokedBetween(t *testing.T, db database, clock *testClock, subject string, at, other time.Time, later time.Duration) *sqlstore.TokenRevocationStore {
+	t.Helper()
+	second := sqlstore.NewTokenRevocationStore(db.ops, prefix, 10*time.Minute)
+	second.Clock = clock.Now
+	interleaved := false
+	ops := sqlstore.NewOperations(interleaving{db.ops.DB(), func(statement string, changed int64) {
+		if strings.Contains(statement, "SET REVOKED_AT") && changed == 0 && !interleaved {
+			interleaved = true
+			clock.Advance(later)
+			must(t, second.RevokeSubject(ctx, "https://idp.example", subject, other))
+		}
+	}}, db.ops.Dialect())
+	store := sqlstore.NewTokenRevocationStore(ops, prefix, 10*time.Minute)
+	store.Clock = clock.Now
+	must(t, store.RevokeSubject(ctx, "https://idp.example", subject, at))
+	if !interleaved {
+		t.Fatalf("%s: the other instance did not get in between", db.name)
+	}
+	return store
+}
+
+// Two instances get a revocation of the same subject at the same moment, the events of two
+// sessions for instance. The one with the more recent time finds no row yet, and the other one
+// writes its older row before the first goes on.
+func TestMostRecentOfRevocationsThatArriveAtTheSameMomentIsKept(t *testing.T) {
+	for _, db := range databases(t) {
+		createTables(t, db.ops)
+		clock := newTestClock()
+		now := clock.Now().Truncate(time.Millisecond)
+		store := revokedBetween(t, db, clock, "alice", now, now.Add(-time.Minute), 0)
+		if stored := subjectRevokedAt(t, store, "https://idp.example", "alice"); !stored.Equal(now) {
+			t.Fatalf("%s: revoked since %v, not %v", db.name, stored, now)
+		}
+		// a token issued between the two revocations is revoked: the older row alone would let
+		// it through
+		if !isRevoked(t, store, revokedClaims("https://idp.example", "alice", "", now.Add(-30*time.Second))) {
+			t.Fatalf("%s: a token issued between the two revocations", db.name)
+		}
+	}
+}
+
+func TestRevocationThatLosesTheInsertToAMoreRecentOneLeavesThatOne(t *testing.T) {
+	for _, db := range databases(t) {
+		createTables(t, db.ops)
+		clock := newTestClock()
+		now := clock.Now().Truncate(time.Millisecond)
+		store := revokedBetween(t, db, clock, "alice", now, now.Add(time.Minute), time.Minute)
+		if stored := subjectRevokedAt(t, store, "https://idp.example", "alice"); !stored.Equal(now.Add(time.Minute)) {
+			t.Fatalf("%s: revoked since %v", db.name, stored)
+		}
+		// The second instance recorded its revocation a minute later and keeps it for ten
+		// minutes: the first one, which began earlier, does not shorten that.
+		clock.Advance(9*time.Minute + 30*time.Second)
+		if !isRevoked(t, store, revokedClaims("https://idp.example", "alice", "", now.Add(15*time.Second))) {
+			t.Fatalf("%s: the revocation is kept for less long than it was", db.name)
+		}
+		// and one that loses it to the same revocation, which changes no row
+		store = revokedBetween(t, db, clock, "bob", now, now, 0)
+		if stored := subjectRevokedAt(t, store, "https://idp.example", "bob"); !stored.Equal(now) {
+			t.Fatalf("%s: revoked since %v", db.name, stored)
+		}
+	}
+}
+
+// changingNothing is a database whose updates of a table say that no row changed, as a driver
+// that counts changed rows answers when nothing changed.
+type changingNothing struct {
+	sqlstore.DB
+	table string
+}
+
+type noRows struct{ sql.Result }
+
+func (noRows) RowsAffected() (int64, error) { return 0, nil }
+
+func (c changingNothing) ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error) {
+	result, err := c.DB.ExecContext(ctx, query, args...)
+	if err == nil && strings.HasPrefix(query, "UPDATE "+c.table) {
+		return noRows{result}, nil
+	}
+	return result, err
+}
+
+// Some drivers count the rows an update changed and not the ones it matched, go-sql-driver/mysql
+// does: a revocation that is there already, or a more recent one, then looks like no row. It is
+// recorded all the same, and is not tried until the store gives up.
+func TestRevocationThatChangesNothingIsRecordedWhateverTheDriverCounts(t *testing.T) {
+	for _, db := range databases(t) {
+		createTables(t, db.ops)
+		clock := newTestClock()
+		now := clock.Now().Truncate(time.Millisecond)
+		store := sqlstore.NewTokenRevocationStore(sqlstore.NewOperations(changingNothing{db.ops.DB(), "EASYSSF_REVOCATION"}, db.ops.Dialect()), prefix, 10*time.Minute)
+		store.Clock = clock.Now
+		must(t, store.RevokeSubject(ctx, "https://idp.example", "alice", now))
+		// the same again, and one that was delivered late
+		must(t, store.RevokeSubject(ctx, "https://idp.example", "alice", now))
+		must(t, store.RevokeSubject(ctx, "https://idp.example", "alice", now.Add(-time.Minute)))
+		if stored := subjectRevokedAt(t, store, "https://idp.example", "alice"); !stored.Equal(now) {
+			t.Fatalf("%s: revoked since %v", db.name, stored)
+		}
+	}
+}
+
 func TestRevocationsExpireAndAreRemoved(t *testing.T) {
 	for _, db := range databases(t) {
 		createTables(t, db.ops)

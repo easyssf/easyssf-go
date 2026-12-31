@@ -74,12 +74,24 @@ type StoreStatements struct {
 	// RevocationInsert records a revocation. Parameters: KIND, ISSUER, ID, REVOKED_AT,
 	// EXPIRES_AT.
 	RevocationInsert string
-	// RevocationUpdate renews a revocation that is not more recent. Parameters: REVOKED_AT,
-	// EXPIRES_AT, KIND, ISSUER, ID, REVOKED_AT.
+	// RevocationUpdate moves a revocation that is there to a later time; an event that was
+	// delivered late changes no row and so does not shorten a more recent revocation. The
+	// revocation is kept until the later of the two times it and the row have for that: an
+	// instance that began before another one must not shorten what the other one wrote.
+	// Parameters: REVOKED_AT, EXPIRES_AT, EXPIRES_AT, KIND, ISSUER, ID, REVOKED_AT.
 	RevocationUpdate string
-	// RevocationExtend extends a revocation that is more recent. Parameters: EXPIRES_AT, KIND,
-	// ISSUER, ID.
+	// RevocationExtend keeps a revocation that is more recent for longer, without changing
+	// since when it counts, and never for less long than it is kept already. A row that is
+	// older, of the same time, or kept for as long already is not changed. That no row changed
+	// therefore does not say that there is none: the store asks with RevocationSelectRow.
+	// Parameters: EXPIRES_AT, KIND, ISSUER, ID, REVOKED_AT, EXPIRES_AT.
 	RevocationExtend string
+	// RevocationSelectRow reads the revocation there is for a session or a subject, whether it
+	// still counts or not. For the store to tell, when neither update changed a row, whether
+	// the row has what was to be recorded already, a row that is the same included, which a
+	// driver that counts changed rows does not count (go-sql-driver/mysql). Parameters: KIND,
+	// ISSUER, ID. Columns: REVOKED_AT, EXPIRES_AT.
+	RevocationSelectRow string
 	// RevocationSelectSession finds the revocation of a session. Parameters: KIND, ISSUER, ID,
 	// the EXPIRES_AT after which a row counts. Columns: any, a row says that it is revoked.
 	RevocationSelectSession string
@@ -118,9 +130,10 @@ func NewStoreStatements(tablePrefix string) StoreStatements {
 		PollAckDeleteExpired: fmt.Sprintf("DELETE FROM %s WHERE RECORDED_AT < ?", acks),
 
 		RevocationInsert: fmt.Sprintf("INSERT INTO %s (KIND, ISSUER, ID, REVOKED_AT, EXPIRES_AT) VALUES (?, ?, ?, ?, ?)", revocations),
-		RevocationUpdate: fmt.Sprintf("UPDATE %s SET REVOKED_AT = ?, EXPIRES_AT = ? WHERE KIND = ? AND ISSUER = ? AND ID = ? AND REVOKED_AT <= ?", revocations),
+		RevocationUpdate: fmt.Sprintf("UPDATE %s SET REVOKED_AT = ?, EXPIRES_AT = CASE WHEN EXPIRES_AT > ? THEN EXPIRES_AT ELSE ? END WHERE KIND = ? AND ISSUER = ? AND ID = ? AND REVOKED_AT <= ?", revocations),
 		// an event delivered late must not shorten a more recent revocation
-		RevocationExtend:          fmt.Sprintf("UPDATE %s SET EXPIRES_AT = ? WHERE KIND = ? AND ISSUER = ? AND ID = ?", revocations),
+		RevocationExtend:          fmt.Sprintf("UPDATE %s SET EXPIRES_AT = ? WHERE KIND = ? AND ISSUER = ? AND ID = ? AND REVOKED_AT > ? AND EXPIRES_AT < ?", revocations),
+		RevocationSelectRow:       fmt.Sprintf("SELECT REVOKED_AT, EXPIRES_AT FROM %s WHERE KIND = ? AND ISSUER = ? AND ID = ?", revocations),
 		RevocationSelectSession:   fmt.Sprintf("SELECT KIND FROM %s WHERE KIND = ? AND ISSUER = ? AND ID = ? AND EXPIRES_AT > ?", revocations),
 		RevocationSelectRevokedAt: fmt.Sprintf("SELECT REVOKED_AT FROM %s WHERE KIND = ? AND ISSUER = ? AND ID = ? AND EXPIRES_AT > ?", revocations),
 		RevocationDeleteExpired:   fmt.Sprintf("DELETE FROM %s WHERE EXPIRES_AT <= ?", revocations),

@@ -137,33 +137,65 @@ func (s *TokenRevocationStore) revoke(ctx context.Context, kind, issuer, id stri
 		return err
 	}
 	expiresAt := millis(now.Add(s.ttl))
-	updated, err := s.update(ctx, kind, issuer, id, millis(revokedAt), expiresAt)
-	if err != nil || updated {
-		return err
+	// Another instance may revoke the same session or subject at this moment, or remove an
+	// expired row: a row that turns up between two of the statements, or goes away, is seen by
+	// the next round, as each statement says what the row has to be like for it to count
+	revoked := millis(revokedAt)
+	for range maxRevocationAttempts {
+		recorded, err := s.update(ctx, kind, issuer, id, revoked, expiresAt)
+		if err == nil && !recorded {
+			recorded, err = s.isRecorded(ctx, kind, issuer, id, revoked, expiresAt)
+		}
+		if err != nil || recorded {
+			return err
+		}
+		_, err = s.ops.Update(ctx, s.sql.RevocationInsert, kind, issuer, id, revoked, expiresAt)
+		if err == nil {
+			return nil
+		}
+		if !IsDuplicateKey(err) {
+			return err
+		}
+		// revoked by another instance in between: the next round sees its row
 	}
-	_, err = s.ops.Update(ctx, s.sql.RevocationInsert, kind, issuer, id, millis(revokedAt), expiresAt)
-	if err == nil {
-		return nil
-	}
-	if IsDuplicateKey(err) {
-		// revoked by another instance at the same time
-		_, err = s.update(ctx, kind, issuer, id, millis(revokedAt), expiresAt)
-	}
-	return err
+	// not recorded: the handler fails and the SET is delivered again
+	return &Error{Message: "the revocation could not be recorded, as other instances kept changing it; it is tried again when the SET is delivered again"}
 }
 
+// maxRevocationAttempts is how often a revocation is tried when other instances change the
+// same row.
+const maxRevocationAttempts = 10
+
+// update records the revocation in a row that is there. It reports whether a row was changed.
+// False does not say that there is no row: one that has the revocation already, or a more
+// recent one that is kept for as long, is not changed, see isRecorded.
 func (s *TokenRevocationStore) update(ctx context.Context, kind, issuer, id string, revokedAt, expiresAt int64) (bool, error) {
-	updated, err := s.ops.Update(ctx, s.sql.RevocationUpdate, revokedAt, expiresAt, kind, issuer, id, revokedAt)
-	if err != nil {
+	// an older revocation, or one of the same time, moves to this one, and is kept for as long
+	// as the longer of the two
+	updated, err := s.ops.Update(ctx, s.sql.RevocationUpdate, revokedAt, expiresAt, expiresAt, kind, issuer, id, revokedAt)
+	if err != nil || updated > 0 {
+		return updated > 0, err
+	}
+	// an event delivered late does not shorten a more recent revocation, which is only kept
+	// for longer, never for less long. The statement asks for a more recent one: a row another
+	// instance wrote since the statement above may be an older one, and this revocation would
+	// be lost if that row counted as recorded
+	updated, err = s.ops.Update(ctx, s.sql.RevocationExtend, expiresAt, kind, issuer, id, revokedAt, expiresAt)
+	return updated > 0, err
+}
+
+// isRecorded reports whether the row there is has what was to be recorded: a revocation of
+// this time or a more recent one, kept for as long at least. That is the row neither update
+// changes, and also a row an update did set to what it has, with a driver that counts the rows
+// whose values changed and not the ones that matched, which go-sql-driver/mysql does.
+func (s *TokenRevocationStore) isRecorded(ctx context.Context, kind, issuer, id string, revokedAt, expiresAt int64) (bool, error) {
+	rows, err := s.ops.Query(ctx, s.sql.RevocationSelectRow, 1, kind, issuer, id)
+	if err != nil || len(rows) == 0 {
 		return false, err
 	}
-	if updated == 0 {
-		// an event delivered late must not shorten a more recent revocation
-		if updated, err = s.ops.Update(ctx, s.sql.RevocationExtend, expiresAt, kind, issuer, id); err != nil {
-			return false, err
-		}
-	}
-	return updated > 0, nil
+	recorded, _ := rows[0].Int64(0)
+	kept, ok := rows[0].Int64(1)
+	return ok && recorded >= revokedAt && kept >= expiresAt, nil
 }
 
 // RevokeSession implements receiver.TokenRevocationStore.
