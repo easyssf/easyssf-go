@@ -794,7 +794,7 @@ func (c *Config) Validate() error {
 		if strings.TrimSpace(name) == "" {
 			failures = append(failures, fmt.Sprintf("%[1]s.transmitters: A transmitter under %[1]s.transmitters needs a name", ConfigurationSection))
 		}
-		failures = append(failures, transmitter.Validate(name)...)
+		failures = append(failures, transmitter.validate(name, c.eventTypeNamed)...)
 		_, tooOld := transmitter.SetValidation.maxAgePolicy(transmitter.prefix(name), c.eventTypeNamed, nil)
 		failures = append(failures, tooOld...)
 		if issuer := strings.TrimSpace(transmitter.TransmitterIssuer); issuer != "" {
@@ -914,6 +914,13 @@ func (t *TransmitterConfig) EffectiveAcceptedAlgorithms() []string {
 // Validate checks the settings of the transmitter named name. Returns what is wrong, empty if
 // the settings are usable.
 func (t *TransmitterConfig) Validate(name string) []string {
+	return t.validate(name, nil)
+}
+
+// validate is Validate with the aliases of the configuration the transmitter is part of, which
+// are registered only once receiver.New took the configuration: a name aliased knows is an
+// event type. nil for a transmitter by itself.
+func (t *TransmitterConfig) validate(name string, aliased func(name string) (uri string, asWritten, ok bool)) []string {
 	prefix := t.prefix(name)
 	var failures []string
 	if strings.TrimSpace(t.TransmitterIssuer) == "" {
@@ -999,7 +1006,16 @@ func (t *TransmitterConfig) Validate(name string) []string {
 			}
 		}
 	}
-	if _, err := eventtypes.ResolveAll(t.Stream.EventsRequested); err != nil {
+	requested := make([]string, 0, len(t.Stream.EventsRequested))
+	for _, eventType := range t.Stream.EventsRequested {
+		if aliased != nil && eventtypes.FamilyNamed(eventType) == 0 {
+			if _, _, ok := aliased(eventType); ok {
+				continue
+			}
+		}
+		requested = append(requested, eventType)
+	}
+	if _, err := eventtypes.ResolveAll(requested); err != nil {
 		failures = append(failures, prefix+"stream.events-requested: "+err.Error())
 	}
 	delivery, _ := t.Delivery()

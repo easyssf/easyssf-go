@@ -1054,3 +1054,25 @@ func TestHealthNamesNoURLOfTheTransmitter(t *testing.T) {
 		t.Fatal(string(health))
 	}
 }
+
+// An alias of the configuration is registered only once receiver.New took the configuration:
+// Validate knows it before, where the event types to request are listed, and registers nothing.
+func TestStreamRequestsAnAliasOfTheConfiguration(t *testing.T) {
+	config := receiver.DefaultConfig()
+	config.TransmitterIssuer = "https://idp.example"
+	config.TransmitterAccessToken = "test-token"
+	config.Stream.Management = receiver.StreamManagementReceiver
+	config.Stream.EventsRequested = []string{"ExampleLocalLogin"}
+	config.Push.DeliveryEndpointURL = "https://app.example/ssf/push"
+	config.Push.ExpectedAuthHeader = "Bearer test"
+	config.EventAliases = map[string]string{"ExampleLocalLogin": "https://events.example/login"}
+	if err := config.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	if eventtypes.Resolve("ExampleLocalLogin") != "ExampleLocalLogin" {
+		t.Fatal("Validate registered a process-wide alias")
+	}
+	if _, err := receiver.New(config); err != nil {
+		t.Fatal(err)
+	}
+}
