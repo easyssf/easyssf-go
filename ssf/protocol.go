@@ -47,7 +47,58 @@ const (
 	ErrorCodeAuthenticationFailed = "authentication_failed"
 	// ErrorCodeAccessDenied: the transmitter is not allowed to deliver to the receiver.
 	ErrorCodeAccessDenied = "access_denied"
+	// ErrorCodeInvalidState: a verification event carries another state than the receiver asked
+	// with. No code of a specification: SSF 1.0 says what a receiver compares (section 8.1.4.2)
+	// and not what it answers, and the receiver of easyssf answers with this one.
+	ErrorCodeInvalidState = "invalid_state"
 )
+
+// The members by the message they belong to.
+var (
+	// PollRequestMembers are the members of a poll request (RFC 8936, section 2.2).
+	PollRequestMembers = []string{PollMaxEvents, PollReturnImmediately, PollAck, PollSetErrs}
+	// PollResponseMembers are the members of a poll response (RFC 8936, section 2.3).
+	PollResponseMembers = []string{PollSets, PollMoreAvailable}
+	// ErrorMembers are the members of an error: of the response to a push or a poll that is
+	// refused (RFC 8935, section 2.3; RFC 8936, section 2.5.1), and of an entry of setErrs (RFC
+	// 8936, section 2.6).
+	ErrorMembers = []string{ErrorErr, ErrorDescription}
+)
+
+// knownErrorCodes are the error codes easyssf knows: the ones of RFC 8935, section 2.4, the
+// ones an OAuth 2.0 protected resource or token endpoint answers with (RFC 6749, section 5.2;
+// RFC 6750, section 3.1), and the ones easyssf has besides where no specification names one, as
+// a receiver and a transmitter of easyssf may well talk to each other.
+var knownErrorCodes = map[string]bool{
+	// RFC 8935, section 2.4: what a receiver answers a SET with, and reports in setErrs (RFC
+	// 8936, section 2.4)
+	ErrorCodeInvalidRequest: true, ErrorCodeInvalidKey: true, ErrorCodeInvalidIssuer: true,
+	ErrorCodeInvalidAudience: true, ErrorCodeAuthenticationFailed: true, ErrorCodeAccessDenied: true,
+	// OAuth 2.0: a protected resource (RFC 6750, section 3.1)
+	"invalid_token": true, "insufficient_scope": true,
+	// OAuth 2.0: a token endpoint (RFC 6749, section 5.2)
+	"invalid_client": true, "invalid_grant": true, "unauthorized_client": true, "unsupported_grant_type": true, "invalid_scope": true,
+	// OAuth 2.0: an authorization server that cannot answer (RFC 6749, section 4.1.2.1)
+	"server_error": true, "temporarily_unavailable": true,
+	// easyssf: what its receiver refuses a verification event with whose state is not the one
+	// it asked with (SSF 1.0, section 8.1.4.2 has no code for it)
+	ErrorCodeInvalidState: true,
+	// easyssf: what its transmitter answers a stream management request with, for which SSF
+	// 1.0 names no codes
+	"not_found": true, "conflict": true, "too_many_requests": true,
+}
+
+// KnownErrorCode is the error code of an error response of the other side, for a message that
+// is stored or shown: the code if it is one easyssf knows, and "" otherwise. What the other
+// side puts where a code belongs is text of the other side, and may be anything it was sent, a
+// credential it echoes for instance. A code that is known is a word of a specification. code is
+// the value of err or error, and may be anything.
+func KnownErrorCode(code any) string {
+	if known, ok := code.(string); ok && knownErrorCodes[known] {
+		return known
+	}
+	return ""
+}
 
 // Profile is the version of the protocol a receiver and a transmitter speak with each other:
 // what the transmitter metadata, a stream configuration and a SET look like.
