@@ -21,6 +21,7 @@ import (
 	"github.com/easyssf/easyssf-go/ssf/caep"
 	"github.com/easyssf/easyssf-go/ssf/eventtypes"
 	"github.com/easyssf/easyssf-go/ssf/risc"
+	"github.com/easyssf/easyssf-go/ssf/scim"
 	"github.com/easyssf/easyssf-go/ssftest"
 )
 
@@ -385,6 +386,57 @@ func TestTypedHandlerIsCalledForEveryEventOfItsTypeAndForNoOther(t *testing.T) {
 	failing := receiver.ForEvents(func(context.Context, *caep.Event, *receiver.Context) error { return errors.New("down") })
 	if err := failing.Handle(ctx, set); err == nil {
 		t.Fatal("failed")
+	}
+}
+
+// ownEvent is an event of the application: the receiver makes the events and makes none of
+// this type.
+type ownEvent struct{ *ssf.GenericEvent }
+
+// A handler for a type of the application is never called: said when the receiver is put
+// together, and by CheckHandler.
+func TestHandlerForATypeTheReceiverMakesNoEventsOfIsRefused(t *testing.T) {
+	own := receiver.ForEvents(func(context.Context, ownEvent, *receiver.Context) error { return nil })
+	err := receiver.CheckHandler(own)
+	if err == nil || !strings.Contains(err.Error(), "ownEvent") || !strings.Contains(err.Error(), "*ssf.GenericEvent") {
+		t.Fatalf("%v", err)
+	}
+	transmitter := ssftest.New()
+	if _, err := receiver.New(pushConfig(transmitter), receiver.WithHTTPClient(transmitter.Client), receiver.WithHandler(own)); err == nil ||
+		!strings.Contains(err.Error(), "ownEvent") {
+		t.Fatalf("a receiver with a handler that is never called: %v", err)
+	}
+	var none func(context.Context, *caep.Event, *receiver.Context) error
+	if receiver.CheckHandler(receiver.ForEvents(none)) == nil {
+		t.Fatal("no handler")
+	}
+	// every type the receiver makes, what all of them are, and an interface some of them have
+	handle := func(context.Context, ssf.Event, *receiver.Context) error { return nil }
+	for name, handler := range map[string]receiver.Handler{
+		"caep": receiver.ForEvents(func(ctx context.Context, event *caep.Event, set *receiver.Context) error {
+			return handle(ctx, event, set)
+		}),
+		"risc": receiver.ForEvents(func(ctx context.Context, event *risc.Event, set *receiver.Context) error {
+			return handle(ctx, event, set)
+		}),
+		"scim": receiver.ForEvents(func(ctx context.Context, event *scim.Event, set *receiver.Context) error {
+			return handle(ctx, event, set)
+		}),
+		"stream": receiver.ForEvents(func(ctx context.Context, event *ssf.StreamEvent, set *receiver.Context) error {
+			return handle(ctx, event, set)
+		}),
+		"generic": receiver.ForEvents(func(ctx context.Context, event *ssf.GenericEvent, set *receiver.Context) error {
+			return handle(ctx, event, set)
+		}),
+		"all":   receiver.ForEvents(handle),
+		"other": receiver.HandlerFunc(func(context.Context, *receiver.Context) error { return nil }),
+	} {
+		if err := receiver.CheckHandler(handler); err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+	}
+	if _, err := receiver.New(pushConfig(transmitter), receiver.WithHTTPClient(transmitter.Client), receiver.WithHandler(receiver.ForEvents(handle))); err != nil {
+		t.Fatal(err)
 	}
 }
 

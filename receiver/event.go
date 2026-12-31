@@ -2,6 +2,9 @@ package receiver
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"reflect"
 	"sort"
 	"strings"
 	"sync"
@@ -221,18 +224,58 @@ func ForEventFunc(aliasOrURI string, handler func(ctx context.Context, event *Co
 //	})
 //
 // T is a family, *caep.Event, *risc.Event, *scim.Event or *ssf.StreamEvent, or
-// *ssf.GenericEvent for the event types that have no model, see EventsOf. What Handler says
-// about handling at least once holds here as well: an error has the SET delivered again, with
-// all its events.
+// *ssf.GenericEvent for the event types that have no model, or ssf.Event for all of them, see
+// EventsOf. What Handler says about handling at least once holds here as well: an error has
+// the SET delivered again, with all its events.
+//
+// A handler for a type the receiver makes no events of, a type of the application that
+// implements ssf.Event for instance, would never be called: New refuses a receiver with one,
+// and CheckHandler tells for a handler that is given to a Processor.
 func ForEvents[T ssf.Event](handler func(ctx context.Context, event T, set *Context) error) Handler {
-	return HandlerFunc(func(ctx context.Context, set *Context) error {
-		for _, event := range EventsOf[T](set) {
-			if err := handler(ctx, event, set); err != nil {
-				return err
-			}
+	return typedHandler[T](handler)
+}
+
+// typedHandler is the handler of ForEvents.
+type typedHandler[T ssf.Event] func(ctx context.Context, event T, set *Context) error
+
+// Handle implements Handler.
+func (h typedHandler[T]) Handle(ctx context.Context, set *Context) error {
+	for _, event := range EventsOf[T](set) {
+		if err := h(ctx, event, set); err != nil {
+			return err
 		}
-		return nil
-	})
+	}
+	return nil
+}
+
+// madeEventTypes are the types Context.typedEvent makes events of, for whatever is asked for
+// the events of a type and has to tell a type that never comes.
+var madeEventTypes = []reflect.Type{reflect.TypeFor[*caep.Event](), reflect.TypeFor[*risc.Event](), reflect.TypeFor[*scim.Event](),
+	reflect.TypeFor[*ssf.StreamEvent](), reflect.TypeFor[*ssf.GenericEvent]()}
+
+func (h typedHandler[T]) check() error {
+	if h == nil {
+		return errors.New("the handler of ForEvents must not be nil")
+	}
+	asked := reflect.TypeFor[T]()
+	for _, made := range madeEventTypes {
+		if made.AssignableTo(asked) {
+			return nil
+		}
+	}
+	return fmt.Errorf("the receiver makes no events of the type %s, so a handler for it would never be called; the types are "+
+		"*caep.Event, *risc.Event, *scim.Event, *ssf.StreamEvent and, for an event type without a model, *ssf.GenericEvent", asked)
+}
+
+// CheckHandler tells what is wrong with a handler that can be told before a SET arrives: a
+// handler of ForEvents for a type the receiver makes no events of, which would never be
+// called. New checks the handlers of a receiver; this is for a handler that is given to a
+// Processor. Nil for a handler nothing is known of.
+func CheckHandler(handler Handler) error {
+	if checked, ok := handler.(interface{ check() error }); ok {
+		return checked.check()
+	}
+	return nil
 }
 
 // EventAction is something an application does when an event arrives, under a name the

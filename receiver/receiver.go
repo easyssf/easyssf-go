@@ -208,6 +208,12 @@ func New(config Config, opts ...Option) (*Receiver, error) {
 	if actions != nil {
 		r.processor.AddHandler(actions)
 	}
+	for _, handler := range o.handlers {
+		// a handler that would never be called is refused, not started with
+		if err := CheckHandler(handler); err != nil {
+			return nil, err
+		}
+	}
 	r.processor.AddHandler(o.handlers...)
 
 	all := config.AllTransmitters()
