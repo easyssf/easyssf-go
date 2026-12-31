@@ -257,6 +257,9 @@ type OutboxClaim struct {
 // is queued if and only if what caused it was stored. That is what makes an implementation on
 // a database a transactional outbox.
 //
+// A store that does implements TransactionalOutboxStore, so that nobody looks for an entry
+// that is not committed yet.
+//
 // A drainer holds entries by a claim, not by a lock: ClaimDue marks them with the token of a
 // tick and a time until which they are that tick's. The methods that settle an entry take the
 // token and do nothing, and return nil, if the entry does not carry it any more, because the
@@ -348,6 +351,18 @@ type OutboxStore interface {
 	// CountByStatus is how many entries there are in each status; a status without entries is
 	// missing.
 	CountByStatus(ctx context.Context, kind, issuer string) (map[OutboxStatus]int64, error)
+}
+
+// TransactionalOutboxStore is an OutboxStore whose Enqueue may take part in a transaction of
+// the caller. Java has an executor for what is done after the commit (afterCommit of
+// SsfOutboxSetDelivery); database/sql tells nobody of a commit, so the store says that there is
+// a transaction and the delivery leaves the entry to the next tick of the drainer, or to
+// OutboxSETDelivery.Wake, which the application calls after its commit.
+type TransactionalOutboxStore interface {
+	OutboxStore
+	// QueuesInTransaction reports whether Enqueue with this context writes in a transaction
+	// that is committed later, or not at all: the entry is not there for a drainer yet.
+	QueuesInTransaction(ctx context.Context) bool
 }
 
 // InMemoryOutboxStore is an OutboxStore in memory: what waits is gone with the process, and

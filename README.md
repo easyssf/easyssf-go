@@ -781,8 +781,23 @@ all, a SET is pushed by one of them, and what an instance that stops leaves is t
 another when its claim has run out. The schema has versions, kept in `EASYSSF_SCHEMA_VERSION`
 next to those of a receiver in the same database; `schema.sql` and `migration/*.sql` of the
 package are the files of the Java library, for an installation with a migration tool of its
-own. An event is queued in a transaction of the application with an outbox store over that
-transaction (`sqlstore.NewOutboxStore(sqlcore.NewOperations(tx, dialect), prefix, nil)`).
+own. An event is published in a transaction of the application with the context of that
+transaction:
+
+```go
+dbtx, err := db.BeginTx(ctx, nil)
+// ... what the application stores with dbtx ...
+_, err = tx.Publish(sqlstore.InTransaction(ctx, dbtx), event, subject)
+if err = dbtx.Commit(); err == nil {
+    tx.OutboxDelivery().Wake() // pushed now, and with the next tick of the drainer otherwise
+}
+```
+
+The entry of the outbox is written with the transaction and is there if and only if that is
+committed; everything else, the drainer that pushes included, works on the database the stores
+were made with and sees what was committed. The transmitter is given the stores over the
+database, never an outbox store over a transaction: such a store queues for an application that
+fills the outbox by hand, and claims nothing.
 
 ### Receivers with OAuth 2.0 access tokens
 

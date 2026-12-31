@@ -239,10 +239,18 @@ func (d *OutboxSETDelivery) Deliver(ctx context.Context, stream *EventStream, jt
 	if err != nil {
 		return false, err
 	}
-	if queued && due && stream.IsPush() {
+	if queued && due && stream.IsPush() && !d.inTransaction(ctx) {
 		d.wake(delay)
 	}
 	return queued, nil
+}
+
+// inTransaction reports whether the SET was queued in a transaction of the caller: nothing is
+// pushed before that is committed, and nothing at all if it is rolled back. A drainer that is
+// woken now would not find the entry, or find and push it through that very transaction.
+func (d *OutboxSETDelivery) inTransaction(ctx context.Context) bool {
+	store, ok := d.store.(TransactionalOutboxStore)
+	return ok && store.QueuesInTransaction(ctx)
 }
 
 // HasTaken implements SETDelivery.
@@ -252,7 +260,8 @@ func (d *OutboxSETDelivery) HasTaken(ctx context.Context, stream *EventStream, j
 }
 
 // Wake has the outbox looked through for what is pushed, now and not with the next tick:
-// entries that whoever operates the transmitter queued anew.
+// entries that whoever operates the transmitter queued anew, and what an application published
+// in a transaction it has committed since.
 func (d *OutboxSETDelivery) Wake() { d.wake(0) }
 
 func (d *OutboxSETDelivery) wake(delay time.Duration) {

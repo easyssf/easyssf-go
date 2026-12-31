@@ -3,6 +3,7 @@ package sqlstore
 import (
 	"context"
 	"crypto/rand"
+	"database/sql"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -27,9 +28,17 @@ var sequence atomic.Uint64
 // OutboxStore is a transmitter.OutboxStore in a database table (JdbcSsfOutboxStore in Java),
 // which makes the outbox one that several nodes drain and that outlives each of them.
 //
-// Enqueue may take part in a transaction of the caller: a store over an *sql.Tx
-// (sqlcore.NewOperations(tx, dialect)) queues an event if and only if what caused it is
-// stored. Every other method is a unit of work of its own.
+// Enqueue may take part in a transaction of the caller, so that an event is queued if and only
+// if what caused it is stored: with a context of InTransaction it runs in that transaction,
+// which is how an event is published in one (Transmitter.Publish with that context). Every
+// other method is a unit of work of its own, on the database the store was made with, and sees
+// what was committed. Where Java has the transaction of the thread, Go has the one of the
+// context.
+//
+// A store over an *sql.Tx itself (sqlcore.NewOperations(tx, dialect)) queues in that
+// transaction as well, for an application that fills the outbox by hand. It is not the store
+// of a transmitter: it claims nothing, as a drainer would push through it what is not
+// committed and may be rolled back.
 type OutboxStore struct {
 	ops   *sqlcore.Operations
 	sql   statements
@@ -43,6 +52,42 @@ func NewOutboxStore(ops *sqlcore.Operations, prefix string, clock transmitter.Cl
 		clock = time.Now
 	}
 	return &OutboxStore{ops: ops, sql: newStatements(ops, prefix), clock: clock}
+}
+
+type transactionKey struct{}
+
+// InTransaction is a context with which an event is queued in the transaction of the
+// application: the entry of the outbox is written with tx, and there if and only if tx is
+// committed. Nothing else runs in it, and the outbox is not looked through for the entry right
+// away, as it is not there for anybody else yet: it is pushed with the next tick of the
+// drainer after the commit, or at once when the application says so then
+// (OutboxSETDelivery.Wake). What SsfAfterCommitExecutor is for with Spring.
+func InTransaction(ctx context.Context, tx *sql.Tx) context.Context {
+	if tx == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, transactionKey{}, tx)
+}
+
+// QueuesInTransaction implements transmitter.TransactionalOutboxStore.
+func (s *OutboxStore) QueuesInTransaction(ctx context.Context) bool {
+	if _, ok := ctx.Value(transactionKey{}).(*sql.Tx); ok {
+		return true
+	}
+	_, ok := s.ops.DB().(*sql.Tx)
+	return ok
+}
+
+// queueing is the store an entry is queued with: this one, or one over the transaction of the
+// context.
+func (s *OutboxStore) queueing(ctx context.Context) *OutboxStore {
+	tx, ok := ctx.Value(transactionKey{}).(*sql.Tx)
+	if !ok {
+		return s
+	}
+	over := *s
+	over.ops = sqlcore.NewOperations(tx, s.ops.Dialect())
+	return &over
 }
 
 func (s *OutboxStore) now() int64 { return s.clock().UnixMilli() }
@@ -156,6 +201,7 @@ func (s *OutboxStore) Enqueue(ctx context.Context, entry transmitter.OutboxEntry
 	if entry.Kind == "" || entry.Issuer == "" || entry.Owner == "" || entry.CorrelationID == "" || entry.Type == "" {
 		return nil, false, errors.New("an entry needs a kind, an issuer, an owner, a correlation identifier and a type")
 	}
+	s = s.queueing(ctx)
 	key := dedupKey(entry.OwnedBy(), entry.CorrelationID)
 	existing, err := s.first(ctx, s.sql.outboxSelectByDedupKey(), key)
 	if err != nil || existing != nil {
@@ -209,6 +255,11 @@ func (s *OutboxStore) busyOwners(ctx context.Context, claim transmitter.OutboxCl
 func (s *OutboxStore) ClaimDue(ctx context.Context, claim transmitter.OutboxClaim) ([]transmitter.OutboxEntry, error) {
 	if claim.Kind == "" || claim.Token == "" || claim.Lease <= 0 || claim.Limit <= 0 || claim.PerOwnerLimit < 0 {
 		return nil, errors.New("a claim needs a kind, a token, a lease and a limit")
+	}
+	if _, ok := s.ops.DB().(*sql.Tx); ok {
+		// what is claimed is pushed: not what a transaction has not committed yet
+		return nil, errors.New("an outbox store over a transaction queues only: give the transmitter a store over the database, " +
+			"and publish with a context of InTransaction")
 	}
 	if claim.HeadsOnly {
 		return s.claimHeads(ctx, claim)

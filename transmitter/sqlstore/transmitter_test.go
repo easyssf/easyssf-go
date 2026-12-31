@@ -2,6 +2,9 @@ package sqlstore_test
 
 import (
 	"context"
+	"database/sql"
+	"github.com/easyssf/easyssf-go/sqlcore"
+	"github.com/easyssf/easyssf-go/ssftest"
 	"sync"
 	"testing"
 	"time"
@@ -268,5 +271,94 @@ func TestStreamsOfAReceiverThatWentQuietExpireOnWhicheverNodeLooks(t *testing.T)
 		if err != nil || !status.IsPaused() {
 			t.Fatalf("%v %v", status, err)
 		}
+	})
+}
+
+// A store over a transaction queues and claims nothing: a transmitter that is given one, where
+// it is to be given a store over the database, pushes nothing through that transaction.
+func TestStoreOverATransactionHasNothingPushedThatIsRolledBack(t *testing.T) {
+	each(t, func(t *testing.T, db database) {
+		tx, err := db.ops.DB().(*sql.DB).BeginTx(ctx, nil)
+		must(t, err)
+		defer func() { _ = tx.Rollback() }()
+		store := sqlstore.NewOutboxStore(sqlcore.NewOperations(tx, db.ops.Dialect()), prefix, nil)
+		p := &counting{}
+		done := make(chan struct{}, 1)
+		sender, err := transmitter.New(transmitter.NewSettings(issuer), signer(t), transmitter.Options{
+			OutboxStore:    store,
+			Pusher:         p,
+			OutboxListener: transmitter.OutboxListener{OnTickEnd: func(transmitter.OutboxTickSummary) { done <- struct{}{} }},
+		})
+		must(t, err)
+		defer sender.Stop(ctx)
+		_, err = sender.Streams().CreateStream(ctx, rx, ssf.NewStreamRequestBuilder().Delivery(ssf.PushDelivery(mustURL(t, "https://rx.example/push"))).MustBuild())
+		must(t, err)
+		publish(t, sender, "alice")
+		// Give the default drainer time to finish a tick if enqueue woke it.
+		select {
+		case <-done:
+		case <-time.After(time.Second):
+		}
+		must(t, tx.Rollback())
+		counts, err := sqlstore.NewOutboxStore(db.ops, prefix, nil).CountByStatus(ctx, transmitter.OutboxPush, issuer)
+		must(t, err)
+		if p.count() > 0 || counts[transmitter.OutboxPending] != 0 || counts[transmitter.OutboxDelivered] != 0 {
+			t.Fatalf("%d push before rollback, rows after rollback %v", p.count(), counts)
+		}
+	})
+}
+
+// An event that is published in a transaction of the application is in the outbox if and only
+// if that is committed, and is not pushed before: the drainer is not woken for it, and looks
+// from outside of the transaction when it ticks.
+func TestEventPublishedInATransactionIsPushedOnlyOnceThatIsCommitted(t *testing.T) {
+	each(t, func(t *testing.T, db database) {
+		pool := db.ops.DB().(*sql.DB)
+		p := &counting{}
+		sender, err := transmitter.New(transmitter.NewSettings(issuer), signer(t), transmitter.Options{
+			OutboxStore: sqlstore.NewOutboxStore(db.ops, prefix, nil), Pusher: p})
+		must(t, err)
+		defer sender.Stop(ctx)
+		_, err = sender.Streams().CreateStream(ctx, rx, ssf.NewStreamRequestBuilder().Delivery(ssf.PushDelivery(mustURL(t, "https://rx.example/push"))).MustBuild())
+		must(t, err)
+		pending := func() int64 {
+			counts, err := sqlstore.NewOutboxStore(db.ops, prefix, nil).CountByStatus(ctx, transmitter.OutboxPush, issuer)
+			must(t, err)
+			return counts[transmitter.OutboxPending] + counts[transmitter.OutboxDelivered]
+		}
+		publishIn := func(tx *sql.Tx, user string) {
+			t.Helper()
+			jtis, err := sender.Publish(sqlstore.InTransaction(ctx, tx), ssf.NewGenericEvent("CaepSessionRevoked", nil), ssf.IssSub(issuer, user))
+			must(t, err)
+			if len(jtis) != 1 {
+				t.Fatalf("%v", jtis)
+			}
+		}
+
+		tx, err := pool.BeginTx(ctx, nil)
+		must(t, err)
+		publishIn(tx, "alice")
+		if !db.ops.IsEmbeddedDatabase() {
+			// one connection has no outside to look from
+			sender.OutboxDelivery().PushDrainer().Tick(ctx)
+		}
+		if p.count() != 0 {
+			t.Fatal("pushed before the transaction was committed")
+		}
+		must(t, tx.Rollback())
+		sender.OutboxDelivery().PushDrainer().Tick(ctx)
+		if p.count() != 0 || pending() != 0 {
+			t.Fatalf("%d pushed and %d kept of a transaction that was rolled back", p.count(), pending())
+		}
+
+		tx, err = pool.BeginTx(ctx, nil)
+		must(t, err)
+		publishIn(tx, "bob")
+		must(t, tx.Commit())
+		if p.count() != 0 {
+			t.Fatal("pushed without a tick")
+		}
+		sender.OutboxDelivery().Wake()
+		ssftest.Eventually(t, 5*time.Second, "the SET of the committed transaction is pushed", func() bool { return p.count() == 1 })
 	})
 }

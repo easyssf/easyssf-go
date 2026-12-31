@@ -431,9 +431,17 @@ endpoints at fixed paths below the issuer, and the metadata names those),
 place), `SsfTransmitterThreads`, and the Micrometer implementations. Not ported yet: the
 transmitter plans on PostgreSQL, and an implementation of `Metrics` and `Observations` for a
 library. A poll request is answered at
-once, as in Java: long polling is optional (RFC 8936, section 2.2). A SET is queued in a transaction of the caller with an
-`OutboxStore` over that `*sql.Tx`; the dispatcher does not wait for the commit before it wakes
-the drainer (`afterCommit` in Java), the next tick finds the entry.
+once, as in Java: long polling is optional (RFC 8936, section 2.2). A SET is queued in a transaction of the caller with a
+context of `sqlstore.InTransaction(ctx, tx)`, where Java has the transaction of the thread:
+`OutboxStore.Enqueue` alone runs in it. `database/sql` tells nobody of a commit, so there is no
+`afterCommit` executor: the store says that it queues in a transaction
+(`TransactionalOutboxStore`), the delivery does not wake the drainer then, and the next tick
+finds the entry, or `OutboxSETDelivery.Wake` after the commit. A store over an `*sql.Tx` itself
+refuses `ClaimDue`, so that no drainer pushes through a transaction. `MatchingSubjects` goes
+through `Subject.Members`, the members a subject is resolved to, not through `MemberNames`,
+which has the session member of `ssf.AllSessions` and members that are no identifiers.
+`Dispatcher.reconcile` says that the delivery was told only if `StreamChanged` or
+`StreamDeleted` returned no error, and `Transmitter.Start` reads the streams until it could.
 
 `eventtypes.Family` is an `int` where Java has a class: the four constants are 1 to 4, a
 registered family is the next number, and the zero value is still no family, so that it stays

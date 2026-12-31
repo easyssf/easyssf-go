@@ -335,7 +335,12 @@ the SETs whose `jti` no store keeps instead of fetching them for good.
   next to those of a receiver. `schema.sql` and `migration/*.sql` are the files of the Java
   library byte for byte, without its variants for Oracle Database and SQL Server. Rows are
   found by the SHA-256 keys the Java library makes, the one of a subject included
-  (`SubjectKey`), so that applications of both can share the tables.
+  (`SubjectKey`), so that applications of both can share the tables. An event is published in
+  a transaction of the application with a context of `sqlstore.InTransaction(ctx, tx)`: its
+  entry of the outbox is written with that transaction and nothing is pushed before the commit
+  (`transmitter.TransactionalOutboxStore`); after it the next tick of the drainer pushes the
+  SET, or `OutboxDelivery().Wake()` at once. An `OutboxStore` over an `*sql.Tx` queues and
+  claims nothing, so a transmitter that is given one pushes nothing that may be rolled back.
 
 - **A minimal transmitter, a first cut**: package `transmitter`, a port of the core of
   `easyssf-transmitter` of the Java library. `transmitter.New(settings, signer, options)` is
