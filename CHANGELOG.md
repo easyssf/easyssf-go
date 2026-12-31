@@ -24,9 +24,65 @@ the SETs whose `jti` no store keeps instead of fetching them for good.
   (`RequireExactIdentifiers`), on any database, and refuse a table that takes two for one with
   the statements that change it (`*IdentifierError`). The stores are now tested on MariaDB as
   well.
+- URLs that the other side provides are no longer named in messages and logs. A transmitter may
+  put a token into the URL of its poll endpoint, and that URL was written to the log and to
+  whatever shows `Poller.LastPollError`, the health of an application for instance.
+  - The messages about a failed poll, a failed stream management request, a response that is too
+    large, a redirect that is not followed, an endpoint that is refused and the JWK Set say what
+    failed and not where: "Poll request failed with status 503". The line about the stream that
+    is used has no delivery endpoint.
+  - A URL from the configuration of the application, the issuer, the metadata locations derived
+    from it and the token endpoint, is still named, without query, fragment and user information
+    (`ssf.URLForMessage`, `ssf.TextForMessage`).
+  - What somebody else says is not quoted. The error of an `http.Client`, which quotes the URL
+    of the request, of a parser, a store, a handler or a token provider of the application is
+    named by its type where a message is logged or kept, `Poller.LastPollError` and
+    `StreamRegistrar.LastError` included (`ssf.ReasonOf`); the error is still the cause, for
+    `errors.Is` and `errors.As`. An error of easyssf says what its message says, which is why
+    `PollError`, `StreamError` and `TransmitterUnavailableError` no longer end with the text of
+    their cause but with its type, when the library made them. One that an application makes,
+    with `receiver.Unavailable` in a `TokenProvider` of its own for instance, has the words of
+    the application and is named by its type as well. An `http.RoundTripper` that has something
+    to say returns an `*ssf.HTTPError`, whose message is shown.
+  - Of an error response of the transmitter the error code is taken if it is one of RFC 8935,
+    RFC 6749 or RFC 6750, or one of the transmitter of easyssf (`ssf.KnownErrorCode`), and not
+    the description; the issuer a transmitter returns for a stream, or names in its metadata,
+    is not quoted either (`IssuerMismatchError.Stream` has it).
+  - The issuer of a transmitter, its endpoints and the push endpoint of a stream are refused
+    with user information (`https://user:password@host/`): `URIPolicy.CheckIssuer` and
+    `CheckEndpoint`, `easyssf.receiver.push.delivery-endpoint-url`,
+    `ssf.ParseStreamDelivery`, and `StreamRequestBuilder.Delivery` for a delivery made with
+    `ssf.NewStreamDelivery`. `ssf.PushDelivery`, `ssf.PushRequest` and
+    `StreamDelivery.WithEndpointURL` return no error and leave such an endpoint out.
+    `ssf.StreamRequestFrom` reads one as not named, as what a peer sent is read leniently. An
+    issuer names a transmitter, a push is authorized with the `authorization_header` of the
+    stream and a poll with an access token: nothing of SSF needs a password in a URL, and RFC
+    9110, section 4.2.4 deprecates it.
+  - A transmitter does the same: what it keeps with an entry of the outbox for a push that
+    failed is the type of the error and, of a push a receiver refused, the error code if it is
+    one that is known, not the description (`PushResult.Description` of `HTTPSETPusher` is
+    empty). What a `SecretStore`, an `OutboxDeliveryHandler` or a `PushAuthorizer` returns is
+    named by its type; the JWK Set URL of an authorization server is not named, nor the issuer
+    its metadata claims; an issuer of the transmitter or of an authorization server, a URL of
+    an authorization server and a push endpoint with user information are refused. Why a key
+    is no JWK is said without the words of the parser for a text that is no JSON, and without
+    the values of the private members otherwise.
 
 ### Breaking changes
 
+- `TransmitterHealth.JWKSURI` (`jwksUri`) is gone: the JWK Set location is a URL of the
+  transmitter, which the health does not name. `ssf.URLErrorForMessage`, `ssf.WithoutSecretsOf`
+  and `ssf.WithoutURLSecrets` never were in a release.
+- Where an application lists event types, the event types a stream asks for
+  (`ssf.NewStreamRequestBuilder`, `easyssf.receiver.stream.events-requested`) or a transmitter
+  supports, a name that is no event type is refused: not an absolute URI, no alias and not the
+  name of an event family. It was passed on as it is, so a misspelled alias was requested of
+  the transmitter as an event type that is no URI. `eventtypes.ResolveAll` returns an error
+  that names it, which `Config.Validate` reports; an alias is found in any case. `ssf.PushRequest`
+  and `ssf.PollRequest`, which return no error, leave such a name out. What a transmitter sends
+  is not read that way. For the same reason an alias is registered for an absolute URI only
+  (`eventtypes.RegisterAlias`, `easyssf.event-aliases`): a text with a colon that is no URI was
+  taken, and the alias then stood for it in such a list.
 - **Existing MySQL and MariaDB installations** need a migration that rebuilds the tables of the
   receiver, so that identifiers are compared exactly. With `data.initialize-schema: always`
   `Stores.PrepareTables` applies it on startup, as migration 2 of the schema, which takes as long
@@ -329,7 +385,9 @@ the SETs whose `jti` no store keeps instead of fetching them for good.
 - `Context.Events()` gives the events of a SET as the types of their families, and
   `receiver.EventsOf[*caep.Event](event)` those of one; `receiver.ForEvents(func(ctx, event
   *caep.Event, set *receiver.Context) error)` makes a handler that is called for each event of a
-  type.
+  type. A handler for a type the receiver makes no events of, a type of the application that
+  implements `ssf.Event` for instance, would never be called: `receiver.New` refuses a receiver
+  with one, and `receiver.CheckHandler` tells for a handler that is given to a `Processor`.
 - **Builders for events**, for code that publishes them: `caep.NewEvent(eventType)`,
   `risc.NewEvent(eventType)` and `scim.NewEvent(eventType, subject)` have a method for each
   claim the event reads and `Claim(name, value)` for any other. `Event()` refuses an event type
@@ -466,6 +524,14 @@ the SETs whose `jti` no store keeps instead of fetching them for good.
   reads the `jti` of a SET as it stands in its payload. The transmitter keeps a `jti` with a
   surrogate that has no pair as it was queued and returns it that way.
 
+- `ssf.KnownErrorCode` says whether what the other side put where an error code belongs is one
+  easyssf knows, and `ssf.PollRequestMembers`, `ssf.PollResponseMembers` and `ssf.ErrorMembers`
+  group the members of the delivery protocol by the message they belong to (RFC 8936, sections
+  2.2 and 2.3; RFC 8935, section 2.3). `ssf.ErrorCodeInvalidState` is the code the receiver
+  refuses a verification event with whose state it did not ask with; `receiver.InvalidState` is
+  the same value. `ssf.HTTPError`, `ssf.ReasonOf`, `ssf.RequestFailed` and `ssf.HasUserInfo`
+  are what both sides say a failed call and a refused URL with, see Security.
+
 ### Changed
 
 - A polled SET that is listed under an empty key is reported by the poller itself and not
@@ -508,6 +574,15 @@ the SETs whose `jti` no store keeps instead of fetching them for good.
 
 ### Fixed
 
+- `sqlstore.TokenRevocationStore` kept the older of two revocations of the same session or
+  subject that two instances recorded at the same moment: the instance with the more recent
+  time found no row, the other one wrote its row, and the first then took that row for a more
+  recent revocation and left it. A token issued between the two times was not rejected. The
+  store now asks for a more recent row where it means one (`StoreStatements.RevocationExtend`
+  and `RevocationUpdate` have other parameters, and there is `RevocationSelectRow`), and goes
+  through update and insert again when another instance got in between, ten times at most. A
+  revocation is also never kept for less long than it was: an instance that began earlier
+  could shorten what a later one had written.
 - A polled SET whose `jti` is longer than 255 characters was delivered again for good with the
   database stores: the SET is rejected, but the report of the rejection could not be kept in the
   acknowledgement table, whose column for the `jti` has that length, so the transmitter was never

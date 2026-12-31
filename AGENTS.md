@@ -232,11 +232,12 @@ The Java test classes and their Go files, so that the four suites can be compare
 | `SsfCaepEventHandlerTests`, `SsfRiscEventHandlerTests`, `SsfScimEventHandlerTests` | `receiver/typed_handlers_test.go`, `ssf/{caep,risc,scim}/*_test.go` |
 | `AbstractJdbcSsfStoresTests`, `AbstractJdbcSharedReceiversTests` | `receiver/sqlstore/stores_test.go`, `receiver/sqlstore/shared_receivers_test.go` |
 | `SsfJdbcScriptsTests`, `SsfJdbcKeysTests`, `JdbcSsfSchemaProbeTests`, the schema, version and identifier tests of `AbstractJdbcSsfStoresTests` | `receiver/sqlstore/schema_test.go`, `receiver/sqlstore/keys_internal_test.go` |
-| `SsfStreamRequestTests`, `SsfStreamStatusTests`, `SsfEventTests`, `SsfEventTokenTests`, `SsfTransmitterMetadataTests`, `SsfUnicodeTests` | `ssf/stream_test.go`, `ssf/event_test.go`, `ssf/metadata_test.go`, `ssf/unicode_test.go`, `internal/wtf8/wtf8_test.go` |
+| `SsfStreamRequestTests`, `SsfStreamStatusTests`, `SsfEventTests`, `SsfEventTokenTests`, `SsfTransmitterMetadataTests`, `SsfUnicodeTests`, `SsfUrisTests`, `SsfHttpClientTests`, `SsfDeliveryProtocolTests` | `ssf/stream_test.go`, `ssf/event_test.go`, `ssf/metadata_test.go`, `ssf/unicode_test.go`, `ssf/uri_test.go`, `ssf/protocol_test.go`, `internal/wtf8/wtf8_test.go` |
 | `SsfEventTypesTests` (families, their event types and `resolveAll`), `SsfSettingsTests`, the builder tests of the families | `ssf/eventtypes/family_test.go`, `ssf/settings_test.go`, `ssf/{caep,risc,scim}/builder_test.go` |
 | The tests of `SsfGenericEvent.builder` in `SsfEventTypesTests` | `ssf/event_test.go` |
 | `ExampleWiseTransmitterApplicationTests` | `transmitter-examples/example-wise-transmitter/main_test.go` |
 | `SsfTransmitterEndpointsTests`, `SsfTransmitterReceiverTests` | `transmitter/endpoints_test.go`, `transmitter/receiver_test.go` |
+| `SsfUrlsInMessagesTests`, a Go test for what is taken out of the words of a JWK parser | `transmitter/urls_test.go`, `transmitter/signer_internal_test.go` |
 | `SsfStreamRulesTests`, `SsfStreamAdministrationTests`, `SsfSubjectExclusionTests`, `SsfStreamSubjectStoreTests`, `SsfStreamEventFilterTests`, `SsfPushEndpointPolicyTests`, `SsfLocalTransmitterTests`, `SsfSecretStoreTests`, `SsfEventStreamTests` | `transmitter/stream_test.go` |
 | `SsfPushDeliveryTests`, `JdkSsfSetPusherTests`, `SsfIdempotentPublishTests`, `SsfTransactionIdTests`, `SsfMaxSetSizeTests`, `SsfOutboxDrainerTests`, `SsfOutboxBackoffTests` | `transmitter/delivery_test.go` |
 | `SsfTransmittersTests`, `SsfTransmitterSettingsTests`, `SsfSetSignerRotationTests`, `SsfSetRoundTripTests`, `SsfReceiverAuthenticatorTests`, `SsfReceiverAccessTests` | `transmitter/transmitters_test.go` |
@@ -452,6 +453,40 @@ and what returns no error (`ssf.PushRequest`, `Settings.Supports`,
 (`listedEventTypes` in `transmitter/settings.go`). The words of a name are ASCII letters and
 digits, as `\p{Alnum}` of Java is. `ssf.NewGenericEventBuilder` is `SsfGenericEvent.builder`;
 what the Java builder refuses with an exception is an error of `Build`.
+
+`ssf.URLForMessage` and `ssf.TextForMessage` are `SsfUris.forMessage`: a URL of the
+configuration goes into a message or a log through one of them, on both sides. A URL the other
+side provides is not named at all (the poll endpoint, the endpoints of the metadata, the JWK
+Set, a delivery endpoint), and text of somebody else is not quoted: where a message is logged
+or kept (`Poller.LastPollError`, `StreamRegistrar.LastError`, the last error of an entry of the
+outbox), an error goes through `reasonOf` of its package, never through `err.Error()` or
+`"error", err`. `ssf.ReasonOf` is `SsfUris.reasonOf` and `ssf.HTTPError` is `SsfHttpException`.
+Java tells by the first frame of the stack trace whether easyssf made an exception of easyssf;
+a Go error has no stack trace, so the errors a package made itself carry a mark that only the
+package sets: the unexported `ownError` of `said(cause, format, ...)`, and the field `own` of
+`TransmitterUnavailableError`, `StreamError` and `PollError`, which `unavailable`, `streamCall`
+and `pollFailed` set and the exported `Unavailable` does not. A new error that is to be shown
+is made with one of those, and its message ends with `reasonOf` of its cause, not with the text
+of it. That is also what `SsfTransmitterTokenProvider.reasonOf` comes to: the provider of
+easyssf makes marked errors, any other is named by its type. Where Java names something by its
+type whatever the type, what a secret store or a delivery handler returns, the transmitter has
+`typeOf`. The error of an `http.Client` is a `*url.Error` that quotes the URL of the request,
+which Java has no counterpart of: `ssf.RequestFailed` is `SsfHttpClient.send` and names what is
+underneath by its type, where a request is sent (`send` in `receiver/transmitter.go`,
+`readFrom` in `transmitter/oauth2_jwt.go`), and keeps the cause for `errors.Is`.
+`ssf.KnownErrorCode` is `SsfDeliveryProtocol.knownErrorCode`; a new error code of the endpoints
+or of the receiver goes into its list, which a test of each side holds. `ssf.PushDelivery` and
+`StreamDelivery.WithEndpointURL` return no error, so an endpoint with user information is left
+out there, and refused by `StreamRequestBuilder.Build`, `ParseStreamDelivery` and
+`Config.Validate`. `HTTPJWKSetSource` never had the flag of `NimbusSsfSetVerifier` for keys
+that cannot be had: a fetch that failed is tried again with the next SET of an unknown key.
+`EndpointRequest` and `AuthenticationRequest` are structs without a `String`, where Java left
+the query out of `toString`: do not print them.
+`SsfEventHandler.forEvents` throws for a type the receiver makes no events of; `ForEvents`
+returns a `Handler` and no error, so its handler says it when asked (`CheckHandler`), which
+`receiver.New` does. `go-sql-driver/mysql` counts the rows a statement changed, which is what
+Connector/J does with `useAffectedRows`: the store tests on MySQL and MariaDB are the Java
+test for that.
 
 Not included, on purpose, as in the other ports: an OpenTelemetry `Metrics`
 implementation (a separate module when it comes), session integrations for gorilla/sessions or

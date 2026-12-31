@@ -317,6 +317,26 @@ redirect is followed only within the origin of the request, the same scheme, hos
 only to a scheme the policy allows, whatever the `http.Client` passed in would do: an `https`
 endpoint cannot send the receiver's token to `http`, to another host or to another port.
 
+An issuer or an endpoint with user information (`https://user:password@host/`) is refused, and
+so is `push.delivery-endpoint-url` with it: an issuer names a transmitter, a push is authorized
+with the `authorization_header` of the stream and a poll with an access token, so nothing of SSF
+needs a password in a URL, and RFC 9110, section 4.2.4 deprecates it.
+
+**What messages and logs say.** A transmitter may put a token into the URL of its poll
+endpoint, so the URLs the other side provides are not named: a failed poll is `Poll request
+failed with status 503`, a failed stream management call `Stream management request (POST)
+failed with status 400: invalid_request`, and the health has no JWK Set location. A URL of your
+configuration, the issuer, the metadata locations derived from it and the token endpoint, is
+named without query, fragment and user information. And what somebody else says is not quoted
+where a message is logged or kept (`Poller.LastPollError`, `StreamRegistrar.LastError`, the
+health): the error of an `http.Client`, of a store, a handler or a `TokenProvider` of yours is
+named by its type, `*net.OpError`, as its message may quote the URL it called. Of an error
+response of the transmitter the error code is taken if it is one of RFC 8935, RFC 6749 or RFC
+6750 or one of the transmitter of easyssf (`ssf.KnownErrorCode`), and not the description. The
+error itself is still there for `errors.As` and `errors.Is`, and a handler that failed is the
+`First` of the `*HandlingError`. An `http.RoundTripper` of yours that has
+something to say returns an `*ssf.HTTPError`, whose message is shown.
+
 Every call to a transmitter goes through a `receiver.Authorizer`: the bearer token of its
 `TokenProvider`, and the headers of `easyssf.receiver.headers` (an API key, a tenant), which are
 sent with every call including those for metadata and keys. For headers on particular endpoints
@@ -388,6 +408,11 @@ audit := receiver.ForEvents(func(ctx context.Context, event *caep.Event, set *re
     return nil
 })
 ```
+
+The type is one of those, or `ssf.Event` for all of them. A handler for another type, one of
+the application that implements `ssf.Event` for instance, would never be called, as the
+receiver makes the events: `receiver.New` refuses it, and `receiver.CheckHandler(handler)`
+tells for a handler that is given to a `Processor` directly.
 
 ### Ending sessions
 
@@ -1061,7 +1086,9 @@ pusher := transmitter.NewHTTPSETPusher(nil)
 pusher.Authorizer = func(ctx context.Context, request *http.Request, of transmitter.PushContext, client *http.Client) (*http.Response, error) {
     token, err := tokens.For(ctx, of.Receiver)              // an access token of the transmitter's own
     if err != nil {
-        return nil, err                                     // the push has failed and is tried again
+        // the push has failed and is tried again; the entry of the outbox keeps the type of
+        // an error, and the message of an *ssf.HTTPError
+        return nil, &ssf.HTTPError{Message: "no access token for " + of.Receiver, Cause: err}
     }
     request.Header.Set("Authorization", "Bearer "+token)
     return client.Do(request)                               // or another client, or a second request with a nonce
@@ -1082,6 +1109,14 @@ A receiver is told nothing of a trace unless its registration says so
 (`TracePropagation`, `receivers.<name>.trace-propagation`): then the request of a push carries
 the headers `Send` hands out. `NoopObservations` is the default and what an implementation
 embeds.
+
+What is kept with an entry of the outbox for a push that failed is the type of the error, as
+the message of an HTTP client may name the push endpoint with its query; of a push a receiver
+refused, the error code if it is one that is known (`ssf.KnownErrorCode`), `invalid_request`
+otherwise, and not the description. The same goes for what a `SecretStore` or an
+`OutboxDeliveryHandler` of yours returns: a handler says what went wrong with its result. A
+push endpoint with user information is refused when a stream names it, and so are an issuer of
+the transmitter and an issuer or a URL of an authorization server with it.
 
 ### Health, polls and identifiers
 
