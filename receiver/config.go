@@ -543,9 +543,16 @@ func (c Config) eventTypeNamed(name string) (uri string, asWritten, ok bool) {
 	if uri, ok := c.EventAliases[name]; ok {
 		return uri, true, true
 	}
-	if uri, ok := eventtypes.ResolveName(name); ok {
-		return uri, eventtypes.Resolve(name) == uri, true
+	uri, known := eventtypes.ResolveName(name)
+	if known && eventtypes.Resolve(name) == uri {
+		return uri, true, true
 	}
+	if !known {
+		uri = ""
+	}
+	// in another case: an alias that is registered and one of the configuration that differ
+	// in their case only may stand for two event types, and the name for neither then, as
+	// the registry has it once receiver.New registered the aliases of the configuration
 	for alias, aliased := range c.EventAliases {
 		if strings.EqualFold(alias, name) {
 			if uri != "" && uri != aliased {
@@ -1006,17 +1013,24 @@ func (t *TransmitterConfig) validate(name string, aliased func(name string) (uri
 			}
 		}
 	}
-	requested := make([]string, 0, len(t.Stream.EventsRequested))
+	requested, ambiguous := make([]string, 0, len(t.Stream.EventsRequested)), ""
 	for _, eventType := range t.Stream.EventsRequested {
 		if aliased != nil && eventtypes.FamilyNamed(eventType) == 0 {
 			if _, _, ok := aliased(eventType); ok {
 				continue
+			}
+			if _, registered := eventtypes.ResolveName(eventType); registered && ambiguous == "" {
+				// known to the registry and not to the configuration, which knows the registry
+				ambiguous = eventType
 			}
 		}
 		requested = append(requested, eventType)
 	}
 	if _, err := eventtypes.ResolveAll(requested); err != nil {
 		failures = append(failures, prefix+"stream.events-requested: "+err.Error())
+	} else if ambiguous != "" {
+		failures = append(failures, fmt.Sprintf("%sstream.events-requested: %q stands for more than one event type: aliases that differ "+
+			"in their case only, one of them of event-aliases, name different event types; write the alias as it is registered", prefix, ambiguous))
 	}
 	delivery, _ := t.Delivery()
 	if t.Stream.Management == StreamManagementReceiver && delivery == ssf.Push && t.Push.DeliveryEndpointURL == "" {

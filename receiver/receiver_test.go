@@ -1076,3 +1076,32 @@ func TestStreamRequestsAnAliasOfTheConfiguration(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// An alias that is registered and one of the configuration may differ in their case only and
+// name two event types. Written in a third way the name stands for neither: the stream request
+// would leave it out, so the validation says it.
+func TestAliasInAnotherCaseThatTheRegistryAndTheConfigurationResolveDifferentlyFailsTheValidation(t *testing.T) {
+	// Both aliases are legal when spelled exactly. A third casing is ambiguous.
+	if err := eventtypes.RegisterAlias("ReviewLogin", "urn:review:one"); err != nil {
+		t.Fatal(err)
+	}
+	transmitter := ssftest.New()
+	config := receiver.DefaultConfig()
+	config.TransmitterIssuer = transmitter.Issuer()
+	config.TransmitterAccessToken = ssftest.AccessToken
+	config.Stream.Management = receiver.StreamManagementReceiver
+	config.Stream.EventsRequested = []string{"reviewlogin", "CaepSessionRevoked"}
+	config.Push.DeliveryEndpointURL = "https://app.example/ssf/push"
+	config.Push.ExpectedAuthHeader = "Bearer test"
+	config.EventAliases = map[string]string{"REVIEWLOGIN": "urn:review:two"}
+	if err := config.Validate(); err == nil || !strings.Contains(err.Error(), `stream.events-requested: "reviewlogin" stands for more than one event type`) {
+		t.Fatalf("an alias that stands for two event types in events-requested: %v", err)
+	}
+	// as it is registered, and as the configuration has it
+	for _, written := range []string{"ReviewLogin", "REVIEWLOGIN"} {
+		config.Stream.EventsRequested = []string{written}
+		if err := config.Validate(); err != nil {
+			t.Fatalf("%s: %v", written, err)
+		}
+	}
+}
