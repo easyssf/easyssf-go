@@ -3,6 +3,7 @@ package ssf_test
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/url"
 	"reflect"
 	"sort"
@@ -572,5 +573,57 @@ func TestFamilyWithoutEventTypesIsAnErrorOfTheBuilderAndAsksForNoneOtherwise(t *
 	if events, named := ssf.PollRequest([]string{"stream-empty", "CaepSessionRevoked"}, "").EventsRequested(); !named ||
 		!reflect.DeepEqual(events, []string{eventtypes.CaepSessionRevoked}) {
 		t.Fatalf("%v", events)
+	}
+}
+
+// A push is authorized with the authorization_header of the stream (SSF 1.0, section 6.1.1). A
+// password in the URL of the push endpoint is refused from a receiver, and is no endpoint where
+// an application builds the request.
+func TestPushEndpointWithUserInformationIsRefused(t *testing.T) {
+	var refused *ssf.StreamRequestError
+	_, err := ssf.ParseStreamDelivery(map[string]any{"method": ssf.PushURI, "endpoint_url": "https://user:pw0rd@receiver.example/push"})
+	if !errors.As(err, &refused) || refused.Member != "delivery.endpoint_url" || !strings.Contains(err.Error(), "user information") || strings.Contains(err.Error(), "pw0rd") {
+		t.Fatalf("%v", err)
+	}
+	withPassword, _ := url.Parse("https://user:pw0rd@receiver.example/push")
+	if delivery := ssf.PushDelivery(withPassword); delivery.EndpointURL() != nil || !delivery.IsPush() {
+		t.Fatalf("%v", delivery)
+	}
+	plain, _ := url.Parse("https://receiver.example/push")
+	if delivery := ssf.PushDelivery(plain).WithEndpointURL(withPassword); delivery.EndpointURL() != nil {
+		t.Fatalf("%v", delivery)
+	}
+	if request := ssf.PushRequest(withPassword, "Bearer kept", nil, ""); strings.Contains(fmt.Sprint(request.Claims()), "pw0rd") {
+		t.Fatalf("%v", request.Claims())
+	}
+}
+
+func TestConstructedPushDeliveryCannotSendUserInformationInARequest(t *testing.T) {
+	endpoint, _ := url.Parse("https://user:push-secret@receiver.example/push")
+	_, err := ssf.NewStreamRequestBuilder().Delivery(ssf.NewStreamDelivery(ssf.PushURI, endpoint, "")).Build()
+	if err == nil || !strings.Contains(err.Error(), "user information") || strings.Contains(err.Error(), "push-secret") {
+		t.Fatalf("%v", err)
+	}
+	// and what a log has of a delivery is without it
+	if shown := ssf.NewStreamDelivery(ssf.PushURI, endpoint, "").String(); strings.Contains(shown, "push-secret") {
+		t.Fatal(shown)
+	}
+}
+
+// A transmitter reads the streams it keeps leniently. One of before user information was
+// refused must not keep it from reading the others: its endpoint counts as not named, and the
+// rest of the request is read.
+func TestEndpointWithUserInformationCountsAsNotNamedWhenReadLeniently(t *testing.T) {
+	read := ssf.StreamRequestFrom(ssf.Claims{"delivery": map[string]any{"method": ssf.PushURI,
+		"endpoint_url": "https://user:pw0rd@receiver.example/push", "authorization_header": "Bearer kept"}, "description": "from before"})
+	delivery := read.Delivery()
+	if delivery == nil || !delivery.IsPush() || delivery.EndpointURL() != nil || delivery.AuthorizationHeader() != "Bearer kept" {
+		t.Fatalf("%v", delivery)
+	}
+	if description, named := read.Description(); !named || description != "from before" {
+		t.Fatal(description)
+	}
+	if strings.Contains(fmt.Sprint(read.Claims()), "pw0rd") {
+		t.Fatalf("%v", read.Claims())
 	}
 }

@@ -430,9 +430,15 @@ func ParseStreamRequest(claims Claims) (*StreamRequest, error) {
 
 // StreamRequestFrom reads the members a receiver supplies out of what a peer sent, a stream
 // configuration or a request. Lenient: a member that cannot be read counts as not named; never
-// nil.
+// nil. So does the endpoint of a delivery that has user information, which no request is made
+// with, see PushDelivery: a transmitter may have kept such a stream from before that was so,
+// and reads its streams with this.
 func StreamRequestFrom(claims Claims) *StreamRequest {
-	request := &StreamRequest{delivery: StreamDeliveryFrom(claims["delivery"])}
+	delivery := StreamDeliveryFrom(claims["delivery"])
+	if delivery != nil && HasUserInfo(delivery.endpointURL) {
+		delivery = &StreamDelivery{method: delivery.method, authorizationHeader: delivery.authorizationHeader}
+	}
+	request := &StreamRequest{delivery: delivery}
 	switch events := claims["events_requested"].(type) {
 	case []any, []string:
 		request.eventsRequested, request.eventsNamed = resolveDistinct(Strings(events)), true
@@ -561,8 +567,14 @@ type StreamRequestBuilder struct {
 // NewStreamRequestBuilder starts a request that names nothing.
 func NewStreamRequestBuilder() *StreamRequestBuilder { return &StreamRequestBuilder{} }
 
-// Delivery sets how the SETs are delivered; nil leaves it open.
+// Delivery sets how the SETs are delivered; nil leaves it open. A delivery whose endpoint has
+// user information is an error of Build, also one that was made with NewStreamDelivery: what a
+// receiver asks a transmitter to push to has none, see PushDelivery.
 func (b *StreamRequestBuilder) Delivery(delivery *StreamDelivery) *StreamRequestBuilder {
+	if delivery != nil && HasUserInfo(delivery.endpointURL) {
+		b.err = errors.Join(b.err, errors.New("the endpoint of the delivery must not have user information"))
+		return b
+	}
 	b.request.delivery = delivery
 	return b
 }
@@ -653,7 +665,16 @@ func PollDelivery() *StreamDelivery { return &StreamDelivery{method: PollURI} }
 // PushDelivery is the delivery of a stream the transmitter pushes (RFC 8935) to an endpoint of
 // the receiver, as the transmitter reaches it. Without an endpoint, nil, the delivery is one a
 // transmitter refuses.
+//
+// An endpoint with user information is left out, and the delivery is one without an endpoint: a
+// push is authorized with the authorization_header of the stream (SSF 1.0, section 6.1.1), not
+// with a password in the URL, which RFC 9110, section 4.2.4 deprecates and which ends up
+// wherever the URL of a stream does. Java refuses it with an exception; NewStreamRequestBuilder
+// says so with an error, and so does the configuration of a receiver.
 func PushDelivery(endpointURL *url.URL) *StreamDelivery {
+	if HasUserInfo(endpointURL) {
+		endpointURL = nil
+	}
 	return &StreamDelivery{method: PushURI, endpointURL: endpointURL}
 }
 
@@ -672,8 +693,8 @@ func StreamDeliveryFrom(delivery any) *StreamDelivery {
 
 // ParseStreamDelivery reads the delivery member of a request of a receiver, strictly. The error
 // is a *StreamRequestError if it is not an object, has no method, an endpoint_url that is not an
-// absolute URL, none although the transmitter is to push, or an authorization_header that is not
-// a string.
+// absolute URL or has user information, none although the transmitter is to push, or an
+// authorization_header that is not a string.
 func ParseStreamDelivery(delivery any) (*StreamDelivery, error) {
 	claims := Object(delivery)
 	if claims == nil {
@@ -689,6 +710,10 @@ func ParseStreamDelivery(delivery any) (*StreamDelivery, error) {
 		parsed, err := url.Parse(text)
 		if err != nil || !parsed.IsAbs() || parsed.Host == "" {
 			return nil, &StreamRequestError{Member: "delivery.endpoint_url", Message: "must be an absolute URL"}
+		}
+		if HasUserInfo(parsed) {
+			// the authorization_header is what a push is authorized with
+			return nil, &StreamRequestError{Member: "delivery.endpoint_url", Message: "must not have user information"}
 		}
 		endpointURL = parsed
 	} else if named, _ := DeliveryMethodFromURI(method); named == Push {
@@ -723,8 +748,12 @@ func (d *StreamDelivery) AuthorizationHeader() string { return d.authorizationHe
 // transmitter defines for itself, by their names; sent as they are, see WithProperty.
 func (d *StreamDelivery) AdditionalProperties() Claims { return copyClaims(d.properties) }
 
-// WithEndpointURL is this delivery with another endpoint, nil for none.
+// WithEndpointURL is this delivery with another endpoint, nil for none. An endpoint with user
+// information is none, as with PushDelivery.
 func (d *StreamDelivery) WithEndpointURL(endpointURL *url.URL) *StreamDelivery {
+	if HasUserInfo(endpointURL) {
+		endpointURL = nil
+	}
 	changed := *d
 	changed.endpointURL = endpointURL
 	return &changed
@@ -832,7 +861,7 @@ func (d *StreamDelivery) String() string {
 	}
 	endpoint, header := "(none)", "(none)"
 	if d.endpointURL != nil {
-		endpoint = d.endpointURL.String()
+		endpoint = URLForMessage(d.endpointURL)
 	}
 	if d.authorizationHeader != "" {
 		header = "(set)"
