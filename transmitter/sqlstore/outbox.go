@@ -234,10 +234,12 @@ func (s *OutboxStore) ClaimDue(ctx context.Context, claim transmitter.OutboxClai
 	if claim.Kind == "" || claim.Token == "" || claim.Lease <= 0 || claim.Limit <= 0 || claim.PerOwnerLimit < 0 {
 		return nil, errors.New("a claim needs a kind, a token, a lease and a limit")
 	}
-	if _, ok := s.ops.DB().(*sql.Tx); ok {
-		// what is claimed is pushed: not what a transaction has not committed yet
-		return nil, errors.New("an outbox store over a transaction queues only: give the transmitter a store over the database, " +
-			"and publish with the context of InTransaction")
+	if s.ops.InTransaction(ctx) {
+		// what is claimed is pushed: not what a transaction has not committed yet, which is
+		// what a store over a transaction sees, and a drainer that ticks with the context of
+		// one
+		return nil, errors.New("the outbox is not drained in a transaction, which may be rolled back: give the transmitter a store " +
+			"over the database, publish with the context of InTransaction, and tick a drainer with another context")
 	}
 	if claim.HeadsOnly {
 		return s.claimHeads(ctx, claim)

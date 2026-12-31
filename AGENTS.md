@@ -439,8 +439,13 @@ connection the caller holds otherwise. `database/sql` tells nobody of a commit, 
 `afterCommit` executor of Java is `transmitter.InTransaction`, whose `committed` function the
 application calls after its commit: the delivery wakes the drainer and `Dispatcher.settle`
 looks at the stream through `AfterCommit`, which runs at once without a transaction. Never
-hand a context of a transaction to a goroutine that outlives it. A store over an `*sql.Tx`
-itself refuses `ClaimDue`, so that no drainer pushes through a transaction.
+hand a context of a transaction to a goroutine that outlives it. `ClaimDue` is
+refused in a transaction, the one of the context or of a store over an `*sql.Tx`
+(`Operations.InTransaction`), so that no drainer pushes through one. A SET that is queued to
+be pushed for a stream that is fetched from by now is deferred by `PushDeliveryHandler` and its
+stream looked at again (`DeliveryChanged`), where Java gives it up as orphaned: the drainer may
+find it before the look at its stream moved it, and it would be lost for a stream that is
+there.
 `StreamService.SetStatus` for the status a stream has tells the delivery again, where Java
 returns at once: the status is stored before the delivery is told, and setting it again is
 how whoever operates the transmitter has that done after it failed. `MatchingSubjects` goes

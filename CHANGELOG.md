@@ -346,8 +346,9 @@ the SETs whose `jti` no store keeps instead of fetching them for good.
   context is called after the commit: the SET is pushed, and its stream is looked at once
   more, as a stream that was enabled in between did not see a SET that is held for it
   (`transmitter.InTransaction`, and `transmitter.AfterCommit` for a `SETDelivery` of an
-  application). An `OutboxStore` over an `*sql.Tx` queues and claims nothing, so a transmitter
-  that is given one pushes nothing that may be rolled back.
+  application). An `OutboxStore` over an `*sql.Tx` queues and claims nothing, and neither does
+  a drainer that is run with the context of a transaction, so nothing is pushed that may be
+  rolled back.
 
 - **A minimal transmitter, a first cut**: package `transmitter`, a port of the core of
   `easyssf-transmitter` of the Java library. `transmitter.New(settings, signer, options)` is

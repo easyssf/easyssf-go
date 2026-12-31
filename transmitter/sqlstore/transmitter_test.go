@@ -461,3 +461,83 @@ func TestSETHeldInATransactionIsReleasedForAStreamThatWasEnabledBeforeTheCommit(
 		}
 	})
 }
+
+// A stream may be changed from push to poll while a transaction is open that published for
+// it. After the commit the drainer that pushes may find the SET before the look at its stream
+// moved it: the SET is not given up, and is there for the receiver to fetch.
+func TestSETOfATransactionFollowsItsStreamThatWasChangedFromPushToPollBeforeTheCommit(t *testing.T) {
+	each(t, func(t *testing.T, db database) {
+		if db.ops.IsEmbeddedDatabase() {
+			t.Skip("one connection: nobody else changes a stream while the transaction is open")
+		}
+		stores := sqlstore.NewStores(db.ops, prefix, nil)
+		// the tick the drainer is woken for runs at once, before the look at the stream
+		sender, err := transmitter.New(transmitter.NewSettings(issuer), signer(t), stores.Options(transmitter.Options{Pusher: &counting{}, Execute: func(tick func()) { tick() }}))
+		must(t, err)
+		defer sender.Stop(ctx)
+		stream, err := sender.Streams().CreateStream(ctx, rx, ssf.NewStreamRequestBuilder().Delivery(ssf.PushDelivery(mustURL(t, "https://rx.example/push"))).MustBuild())
+		must(t, err)
+		id := stream.StreamID()
+		defer func() { _ = sender.Streams().DeleteStream(ctx, rx, id) }()
+		tx, err := db.ops.DB().(*sql.DB).BeginTx(ctx, nil)
+		must(t, err)
+		defer func() { _ = tx.Rollback() }()
+		inTransaction, committed := sqlstore.InTransaction(ctx, tx)
+		ids, err := sender.Publish(inTransaction, ssf.NewGenericEvent("CaepSessionRevoked", nil), ssf.IssSub(issuer, "alice"))
+		must(t, err)
+		if len(ids) != 1 {
+			t.Fatalf("unexpected SETs %v", ids)
+		}
+		// by another instance, or the receiver: a database that locks the row of the SET has
+		// it wait for the commit, the others do not see the SET
+		changed := make(chan error, 1)
+		go func() {
+			_, err := sender.Streams().UpdateStream(ctx, rx, id, ssf.NewStreamRequestBuilder().Delivery(ssf.PollDelivery()).MustBuild())
+			changed <- err
+		}()
+		select {
+		case err := <-changed:
+			changed <- err
+		case <-time.After(500 * time.Millisecond):
+		}
+		must(t, tx.Commit())
+		committed()
+		must(t, <-changed)
+		ssftest.Eventually(t, 5*time.Second, "the committed SET is there to be fetched", func() bool {
+			dead, err := sender.Outbox().DeadLetters(ctx, transmitter.OutboxPush, 10)
+			must(t, err)
+			for _, entry := range dead {
+				if entry.CorrelationID == ids[0] {
+					t.Fatalf("committed SET given up: %s", entry.LastError)
+				}
+			}
+			return poll(t, sender, id, nil)[ids[0]] != nil
+		})
+	})
+}
+
+// A drainer does not push what a transaction has not committed, also when it is run by hand
+// with the context of that transaction: its claim is refused.
+func TestDrainerPushesNothingWithTheContextOfATransaction(t *testing.T) {
+	each(t, func(t *testing.T, db database) {
+		p := &counting{}
+		sender := node(t, db, newTestClock(), p, nil)
+		stream, err := sender.Streams().CreateStream(ctx, rx, ssf.NewStreamRequestBuilder().Delivery(ssf.PushDelivery(mustURL(t, "https://rx.example/push"))).MustBuild())
+		must(t, err)
+		defer func() { _ = sender.Streams().DeleteStream(ctx, rx, stream.StreamID()) }()
+		tx, err := db.ops.DB().(*sql.DB).BeginTx(ctx, nil)
+		must(t, err)
+		defer func() { _ = tx.Rollback() }()
+		inTransaction, _ := sqlstore.InTransaction(ctx, tx)
+		ids, err := sender.Publish(inTransaction, ssf.NewGenericEvent("CaepSessionRevoked", nil), ssf.IssSub(issuer, "alice"))
+		must(t, err)
+		if len(ids) != 1 {
+			t.Fatalf("unexpected SETs %v", ids)
+		}
+		summary := sender.OutboxDelivery().PushDrainer().Tick(inTransaction)
+		must(t, tx.Rollback())
+		if p.count() != 0 {
+			t.Fatalf("%d pushes for a rolled-back transaction, tick delivered %d", p.count(), summary.Delivered)
+		}
+	})
+}

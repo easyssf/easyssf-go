@@ -277,6 +277,13 @@ func (o *Operations) on(ctx context.Context) DB {
 	return o.db
 }
 
+// InTransaction reports whether a statement with this context runs in a transaction of the
+// application: the one of the context, or the one these operations were made with.
+func (o *Operations) InTransaction(ctx context.Context) bool {
+	_, ok := o.on(ctx).(*sql.Tx)
+	return ok
+}
+
 // Dialect is the dialect of the database.
 func (o *Operations) Dialect() Dialect { return o.dialect }
 
