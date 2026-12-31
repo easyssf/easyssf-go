@@ -304,6 +304,11 @@ func Families() []Family {
 func FamilyNames() []string {
 	registry.RLock()
 	defer registry.RUnlock()
+	return familyNames()
+}
+
+// familyNames is FamilyNames with the registry locked by the caller.
+func familyNames() []string {
 	names := make([]string, len(registry.families))
 	for i, known := range registry.families {
 		names[i] = known.name
@@ -555,7 +560,9 @@ func checkAlias(alias, uri string) error {
 	if strings.TrimSpace(alias) == "" || strings.ContainsAny(alias, ":/") || alias != strings.TrimSpace(alias) {
 		return fmt.Errorf("an event type alias must be a name without ':' or '/' and surrounding whitespace: %q", alias)
 	}
-	if strings.TrimSpace(uri) == "" || !strings.Contains(uri, ":") || uri != strings.TrimSpace(uri) {
+	// RFC 8417, section 2.2: an event type is a URI. A text with a colon is not one yet, and
+	// the alias would stand for it wherever event types are listed
+	if strings.TrimSpace(uri) == "" || uri != strings.TrimSpace(uri) || !isAbsoluteURI(uri) {
 		return fmt.Errorf("an event type must be an absolute URI: %q", uri)
 	}
 	if familyNamed(alias) != 0 {
@@ -631,9 +638,14 @@ func resolve(aliasOrURI string) string {
 // constant for, and the name of a family an application registered is the event types it
 // registered for it (Family.RegisterEventTypes).
 //
-// The event type URIs come each once, in the order they were named. It fails if a family is
-// named that has no event types known by name, which would be a list of nothing. What a peer
-// sent is event types and is not read this way.
+// A name that is none of these is refused, and not taken for an event type as Resolve takes
+// it: an alias that is misspelled would otherwise be requested of a transmitter, or published
+// in the metadata of one, as an event type that is no URI (RFC 8417, section 2.2). An alias is
+// found in any case, as ResolveName finds it.
+//
+// The event type URIs come each once, in the order they were named. It fails if a name is no
+// event type, alias or family, or if a family is named that has no event types known by name,
+// which would be a list of nothing. What a peer sent is event types and is not read this way.
 func ResolveAll(names []string) ([]string, error) {
 	registry.RLock()
 	defer registry.RUnlock()
@@ -648,7 +660,11 @@ func ResolveAll(names []string) ([]string, error) {
 	for _, name := range names {
 		family := familyNamed(name)
 		if family == 0 {
-			add(resolve(name))
+			eventType, ok := resolveName(name)
+			if !ok {
+				return nil, fmt.Errorf("%q is no event type: not the URI of one, no alias and not the name of an event family (%s)", name, strings.Join(familyNames(), ", "))
+			}
+			add(eventType)
 			continue
 		}
 		ofTheFamily := ofFamily(family)
@@ -671,6 +687,11 @@ func ResolveAll(names []string) ([]string, error) {
 func ResolveName(name string) (uri string, ok bool) {
 	registry.RLock()
 	defer registry.RUnlock()
+	return resolveName(name)
+}
+
+// resolveName is ResolveName with the registry locked by the caller.
+func resolveName(name string) (uri string, ok bool) {
 	if uri, ok := registry.uriByAlias[name]; ok {
 		return uri, true
 	}

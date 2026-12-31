@@ -412,3 +412,31 @@ func TestAMalformedEventTypeIsRefusedBeforeItsAliasIsRegistered(t *testing.T) {
 		t.Fatal("an event type that is no URN is registered")
 	}
 }
+
+// Where event types are listed by the application, a name that is none is refused: a
+// misspelled alias is no event type to ask a transmitter for, or to publish in the metadata of
+// one.
+func TestNameThatIsNoEventTypeIsRefusedWhereEventTypesAreListed(t *testing.T) {
+	for _, name := range []string{"CaepSesionRevoked", "session-revoked", "Caep Session Revoked", "", " "} {
+		if _, err := ResolveAll([]string{"CaepSessionRevoked", name}); err == nil || !strings.Contains(err.Error(), "is no event type") {
+			t.Fatalf("%q: %v", name, err)
+		}
+	}
+	// an alias in any case, a URI of the application and a family are what they were
+	resolved, err := ResolveAll([]string{"caepsessionrevoked", "https://events.example/own", "urn:example:own"})
+	if err != nil || !reflect.DeepEqual(resolved, []string{CaepSessionRevoked, "https://events.example/own", "urn:example:own"}) {
+		t.Fatalf("%v %v", resolved, err)
+	}
+	if resolved, err := ResolveAll([]string{"risc"}); err != nil || len(resolved) == 0 {
+		t.Fatalf("%v %v", resolved, err)
+	}
+}
+
+func TestInvalidAliasTargetCannotBeIncludedInAnEventList(t *testing.T) {
+	if err := RegisterAlias("FleetVehicleStoppedCheck", "https://events.example/vehicle stopped"); err == nil {
+		t.Fatal("a text with a colon and a blank is no URI")
+	}
+	if _, err := ResolveAll([]string{"fleetvehiclestoppedcheck"}); err == nil {
+		t.Fatal("the alias stands for nothing")
+	}
+}
