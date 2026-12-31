@@ -670,7 +670,10 @@ func (s *StreamService) setStatusLocked(ctx context.Context, find func() (*Event
 		return nil, false, err
 	}
 	if byTransmitter && stream.Status.State() == state {
-		return stream, true, nil
+		// nothing to store and no event to send, but the delivery is told again: the status
+		// may have been stored when the delivery could not be told, its store away for a
+		// moment, and whoever sets the status again expects what waits to wait as it says
+		return stream, true, s.dispatcher.StreamChanged(ctx, stream)
 	}
 	metadata := stream.Metadata.WithUpdatedAt(s.options.Clock())
 	if state == ssf.StateDisabled && !stream.IsDisabled() {

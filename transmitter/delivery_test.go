@@ -1067,3 +1067,28 @@ func TestHeldSETIsReleasedOnceTheStoreIsBackThatWasAwayWhenItsStreamWasEnabled(t
 		})
 	}
 }
+
+// The status of a stream is stored before the delivery is told. Whoever operates the
+// transmitter and sets the status again after that failed has the delivery told again, and
+// what was held is released.
+func TestSettingTheStatusOfAStreamAgainTellsTheDeliveryThatCouldNotBeToldTheFirstTime(t *testing.T) {
+	box := &retryBox{OutboxStore: transmitter.NewInMemoryOutboxStore(nil)}
+	f := newFixture(t, func(_ *transmitter.Settings, o *transmitter.Options) { o.OutboxStore = box })
+	id := f.createStream(nil)
+	_, err := f.transmitter.Streams().UpdateStatus(ctx, receiverName, id, "paused", "")
+	must(t, err)
+	jti := f.publish("CaepSessionRevoked", "alice")[0]
+	box.fail.Store(true)
+	if _, err = f.transmitter.Streams().SetStatus(ctx, id, "enabled", ""); err == nil {
+		t.Fatal("expected transient error")
+	}
+	changed, err := f.transmitter.Streams().SetStatus(ctx, id, "enabled", "")
+	must(t, err)
+	if !changed.IsEnabled() {
+		t.Fatal("resume did not take effect")
+	}
+	ssftest.Eventually(t, 2*time.Second, "the held SET after a successful retry", func() bool {
+		sets, _ := f.poll(id, nil)
+		return sets[jti] != ""
+	})
+}
