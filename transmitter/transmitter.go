@@ -441,14 +441,30 @@ func (t *Transmitter) Start(ctx context.Context) {
 		t.outbox.Start()
 	}
 	if err := t.dispatcher.ReconcileStreams(ctx); err != nil {
-		t.log.Warn("Could not read the streams to see what waits for them", "transmitter", t.settings.Issuer, "error", reasonOf(err))
+		// tried until the streams are read: what a node left held for a stream that is enabled
+		// would wait for good otherwise
+		t.log.Warn("Could not read the streams to see what waits for them, which is tried again", "transmitter", t.settings.Issuer, "error", reasonOf(err))
+		t.running.Add(1)
+		go func() {
+			defer t.running.Done()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(reconcilePause):
+				}
+				if t.dispatcher.ReconcileStreams(ctx) == nil {
+					return
+				}
+			}
+		}()
 	}
 	// for all receivers, or for one that is registered with a timeout of its own; a receiver
 	// that is registered later starts the look when its stream is used
 	timeout := t.settings.InactivityTimeout
 	registrations, err := t.options.ReceiverRegistrations.FindAll(ctx, t.settings.Issuer)
 	if err != nil {
-		t.log.Warn("Could not read the registrations of the receivers", "transmitter", t.settings.Issuer, "error", err)
+		t.log.Warn("Could not read the registrations of the receivers", "transmitter", t.settings.Issuer, "error", reasonOf(err))
 	}
 	for _, registration := range registrations {
 		if own := registration.InactivityTimeout; own != nil && *own > 0 && (timeout <= 0 || *own < timeout) {

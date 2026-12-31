@@ -3,6 +3,7 @@ package transmitter_test
 import (
 	"context"
 	"errors"
+	"github.com/easyssf/easyssf-go/ssftest"
 	"io"
 	"log/slog"
 	"net/http"
@@ -10,6 +11,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -987,4 +989,81 @@ func (d deliveringWith) Kind() string { return "test" }
 
 func (d deliveringWith) Prepare(context.Context, transmitter.OutboxEntry) (transmitter.OutboxDelivery, error) {
 	return transmitter.OutboxDelivery(d), nil
+}
+
+// retryBox is an outbox whose stream is enabled after the publisher read it, right before the
+// SET is queued, and that cannot release what is held the next time it is asked.
+type retryBox struct {
+	transmitter.OutboxStore
+	fail   atomic.Bool
+	enable func()
+}
+
+func (s *retryBox) Release(c context.Context, o transmitter.OutboxOwner) (int, error) {
+	if s.fail.Swap(false) {
+		return 0, errors.New("temporary outage")
+	}
+	return s.OutboxStore.Release(c, o)
+}
+
+func (s *retryBox) Enqueue(c context.Context, e transmitter.OutboxEntry) (*transmitter.OutboxEntry, bool, error) {
+	if s.enable != nil && e.Status == transmitter.OutboxHeld {
+		s.enable()
+		s.fail.Store(true)
+	}
+	return s.OutboxStore.Enqueue(c, e)
+}
+
+type retryStreams struct {
+	transmitter.StreamStore
+	fail atomic.Bool
+}
+
+func (s *retryStreams) FindAll(c context.Context, i string) ([]*transmitter.EventStream, error) {
+	if s.fail.Swap(false) {
+		return nil, errors.New("temporary outage")
+	}
+	return s.StreamStore.FindAll(c, i)
+}
+
+// A SET that was queued as held for a stream that is enabled by now is released, also when
+// the store was away at the moment the delivery was told, or the streams could not be read
+// when the transmitter started: both are tried again.
+func TestHeldSETIsReleasedOnceTheStoreIsBackThatWasAwayWhenItsStreamWasEnabled(t *testing.T) {
+	for _, which := range []string{"publish", "startupRelease", "startupFindAll", "control"} {
+		t.Run(which, func(t *testing.T) {
+			t.Parallel()
+			box := &retryBox{OutboxStore: transmitter.NewInMemoryOutboxStore(nil)}
+			streams := &retryStreams{StreamStore: transmitter.NewInMemoryStreamStore()}
+			f := newFixture(t, func(_ *transmitter.Settings, o *transmitter.Options) {
+				o.OutboxStore = box
+				o.StreamStore = streams
+			})
+			id := f.createStream(nil)
+			status := func(state string) {
+				if r := f.call("POST", "/status", bearer, ssf.Claims{"stream_id": id, "status": state}); r.status != 200 {
+					t.Fatalf("%v", r)
+				}
+			}
+			status("paused")
+			if which == "publish" {
+				box.enable = func() { status("enabled") }
+			}
+			jti := f.publish("CaepSessionRevoked", "alice")[0]
+			if which != "publish" {
+				// Simulate a restart after saving the enabled status but before releasing the SET.
+				stream, err := streams.Find(ctx, issuer, id)
+				must(t, err)
+				stream.Status.Status = ssf.StateEnabled.String()
+				must(t, streams.Save(ctx, stream))
+				box.fail.Store(which == "startupRelease")
+				streams.fail.Store(which == "startupFindAll")
+				f.transmitter.Start(ctx)
+			}
+			ssftest.Eventually(t, 3*time.Second, "held SET released after store recovers", func() bool {
+				sets, _ := f.poll(id, nil)
+				return sets[jti] != ""
+			})
+		})
+	}
 }

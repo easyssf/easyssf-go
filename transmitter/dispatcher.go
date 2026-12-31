@@ -612,7 +612,8 @@ func (d *Dispatcher) reconcileUnsettled() {
 
 // reconcile tells the delivery of a stream as it is now, under the lock of the streams. stream
 // is the stream as it was last known, for one that is gone; wait how long to wait for the
-// lock. It reports whether the delivery was told; false if the lock was not to be had.
+// lock. It reports whether the delivery was told; false if the lock was not to be had, and
+// with the error if the delivery failed.
 func (d *Dispatcher) reconcile(ctx context.Context, stream *EventStream, wait time.Duration) (bool, error) {
 	name, holder := StreamsLockName(d.issuer), newID()
 	deadline := time.Now().Add(wait)
@@ -638,10 +639,14 @@ func (d *Dispatcher) reconcile(ctx context.Context, stream *EventStream, wait ti
 	if err != nil {
 		return false, err
 	}
+	// told only if the delivery did what it was told: one that could not, with its store away
+	// for a moment, is told again, or what is held for the stream would wait for good
 	if current == nil {
-		return true, d.options.Delivery.StreamDeleted(ctx, stream)
+		err = d.options.Delivery.StreamDeleted(ctx, stream)
+	} else {
+		err = d.options.Delivery.StreamChanged(ctx, current)
 	}
-	return true, d.options.Delivery.StreamChanged(ctx, current)
+	return err == nil, err
 }
 
 func changedSince(queuedFor, current *EventStream) bool {
