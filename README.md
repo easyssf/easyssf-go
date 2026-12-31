@@ -786,18 +786,30 @@ transaction:
 
 ```go
 dbtx, err := db.BeginTx(ctx, nil)
-// ... what the application stores with dbtx ...
-_, err = tx.Publish(sqlstore.InTransaction(ctx, dbtx), event, subject)
-if err = dbtx.Commit(); err == nil {
-    tx.OutboxDelivery().Wake() // pushed now, and with the next tick of the drainer otherwise
+if err != nil {
+    return err
 }
+defer dbtx.Rollback() // does nothing after a commit
+// ... what the application stores with dbtx ...
+inTransaction, committed := sqlstore.InTransaction(ctx, dbtx)
+if _, err := tx.Publish(inTransaction, event, subject); err != nil {
+    return err // rolled back: nothing is stored and nothing is published
+}
+if err := dbtx.Commit(); err != nil {
+    return err
+}
+committed() // the SET is pushed now, and its stream looked at once more
 ```
 
-The entry of the outbox is written with the transaction and is there if and only if that is
-committed; everything else, the drainer that pushes included, works on the database the stores
-were made with and sees what was committed. The transmitter is given the stores over the
-database, never an outbox store over a transaction: such a store queues for an application that
-fills the outbox by hand, and claims nothing.
+With that context every statement of the stores runs in the transaction, what the publication
+reads of streams and subjects included, so a pool of one connection is enough. The entry of the
+outbox is there if and only if the transaction is committed, and nothing is pushed before: the
+drainer works on the database the stores were made with and sees what was committed. `committed`
+is called after a commit that succeeded and not after a rollback. Without it the SET is pushed
+with the next tick of the drainer, but a SET that was held for a paused stream which was enabled
+while the transaction was open stays held until the stream is told again, so do call it. The
+transmitter is given the stores over the database, never an outbox store over a transaction:
+such a store queues for an application that fills the outbox by hand, and claims nothing.
 
 ### Receivers with OAuth 2.0 access tokens
 

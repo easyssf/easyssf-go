@@ -492,7 +492,16 @@ func legacySET(issuer, jti string, issuedAt time.Time, audience []string, eventT
 // have the lock within a moment, or cannot read the stream, does not fail and takes nothing
 // back. Its stream is put right behind it, by a goroutine that tries until it has done it,
 // see ReconcileStreams for what a node that stops in between leaves.
+//
+// A SET that is published in a transaction (InTransaction) is there for others when the
+// transaction has committed, and so is the look at its stream: before, a change of the stream
+// does not see the SET, and what puts the stream right in the background does not either.
+// The look is then left to the background, after the commit, which reads what is committed.
 func (d *Dispatcher) settle(ctx context.Context, queuedFor *EventStream) {
+	if inTransaction(ctx) {
+		AfterCommit(ctx, func() { d.reconcileLater(queuedFor, false) })
+		return
+	}
 	current, err := d.options.StreamStore.Find(ctx, d.issuer, queuedFor.StreamID())
 	if err == nil && !changedSince(queuedFor, current) {
 		return

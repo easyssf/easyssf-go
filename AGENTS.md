@@ -431,13 +431,19 @@ endpoints at fixed paths below the issuer, and the metadata names those),
 place), `SsfTransmitterThreads`, and the Micrometer implementations. Not ported yet: the
 transmitter plans on PostgreSQL, and an implementation of `Metrics` and `Observations` for a
 library. A poll request is answered at
-once, as in Java: long polling is optional (RFC 8936, section 2.2). A SET is queued in a transaction of the caller with a
+once, as in Java: long polling is optional (RFC 8936, section 2.2). A SET is queued in a transaction of the caller with the
 context of `sqlstore.InTransaction(ctx, tx)`, where Java has the transaction of the thread:
-`OutboxStore.Enqueue` alone runs in it. `database/sql` tells nobody of a commit, so there is no
-`afterCommit` executor: the store says that it queues in a transaction
-(`TransactionalOutboxStore`), the delivery does not wake the drainer then, and the next tick
-finds the entry, or `OutboxSETDelivery.Wake` after the commit. A store over an `*sql.Tx` itself
-refuses `ClaimDue`, so that no drainer pushes through a transaction. `MatchingSubjects` goes
+`sqlcore.Operations` runs every statement with that context in the transaction
+(`sqlcore.InTransaction`), the reads of a publication as well, which would wait for a
+connection the caller holds otherwise. `database/sql` tells nobody of a commit, so the
+`afterCommit` executor of Java is `transmitter.InTransaction`, whose `committed` function the
+application calls after its commit: the delivery wakes the drainer and `Dispatcher.settle`
+looks at the stream through `AfterCommit`, which runs at once without a transaction. Never
+hand a context of a transaction to a goroutine that outlives it. A store over an `*sql.Tx`
+itself refuses `ClaimDue`, so that no drainer pushes through a transaction.
+`StreamService.SetStatus` for the status a stream has tells the delivery again, where Java
+returns at once: the status is stored before the delivery is told, and setting it again is
+how whoever operates the transmitter has that done after it failed. `MatchingSubjects` goes
 through `Subject.Members`, the members a subject is resolved to, not through `MemberNames`,
 which has the session member of `ssf.AllSessions` and members that are no identifiers.
 `Dispatcher.reconcile` says that the delivery was told only if `StreamChanged` or

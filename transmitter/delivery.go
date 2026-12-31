@@ -239,18 +239,12 @@ func (d *OutboxSETDelivery) Deliver(ctx context.Context, stream *EventStream, jt
 	if err != nil {
 		return false, err
 	}
-	if queued && due && stream.IsPush() && !d.inTransaction(ctx) {
-		d.wake(delay)
+	if queued && due && stream.IsPush() {
+		// a SET of a transaction of the caller is not there for the drainer before the commit,
+		// and never if that is rolled back
+		AfterCommit(ctx, func() { d.wake(delay) })
 	}
 	return queued, nil
-}
-
-// inTransaction reports whether the SET was queued in a transaction of the caller: nothing is
-// pushed before that is committed, and nothing at all if it is rolled back. A drainer that is
-// woken now would not find the entry, or find and push it through that very transaction.
-func (d *OutboxSETDelivery) inTransaction(ctx context.Context) bool {
-	store, ok := d.store.(TransactionalOutboxStore)
-	return ok && store.QueuesInTransaction(ctx)
 }
 
 // HasTaken implements SETDelivery.

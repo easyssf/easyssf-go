@@ -257,8 +257,7 @@ type OutboxClaim struct {
 // is queued if and only if what caused it was stored. That is what makes an implementation on
 // a database a transactional outbox.
 //
-// A store that does implements TransactionalOutboxStore, so that nobody looks for an entry
-// that is not committed yet.
+// Whoever looks for an entry that was just queued waits for the commit, see InTransaction.
 //
 // A drainer holds entries by a claim, not by a lock: ClaimDue marks them with the token of a
 // tick and a time until which they are that tick's. The methods that settle an entry take the
@@ -353,16 +352,64 @@ type OutboxStore interface {
 	CountByStatus(ctx context.Context, kind, issuer string) (map[OutboxStatus]int64, error)
 }
 
-// TransactionalOutboxStore is an OutboxStore whose Enqueue may take part in a transaction of
-// the caller. Java has an executor for what is done after the commit (afterCommit of
-// SsfOutboxSetDelivery); database/sql tells nobody of a commit, so the store says that there is
-// a transaction and the delivery leaves the entry to the next tick of the drainer, or to
-// OutboxSETDelivery.Wake, which the application calls after its commit.
-type TransactionalOutboxStore interface {
-	OutboxStore
-	// QueuesInTransaction reports whether Enqueue with this context writes in a transaction
-	// that is committed later, or not at all: the entry is not there for a drainer yet.
-	QueuesInTransaction(ctx context.Context) bool
+type transactionKey struct{}
+
+// transaction is what waits for the commit of a transaction of the application.
+type transaction struct {
+	mu        sync.Mutex
+	committed bool
+	tasks     []func()
+}
+
+// InTransaction is a context for what is published in a transaction of the application, with
+// stores that write in it (sqlstore.InTransaction makes it for the stores of that package).
+// A SET that is queued with it is there for others only when the transaction has committed:
+// until then nothing looks for it, neither the drainer that pushes nor the look at its stream
+// that follows a SET (see Dispatcher), which wait for committed. The application calls
+// committed after its commit, and not at all after a rollback. Calling it again does nothing.
+//
+// Java has an executor for this (afterCommit of SsfOutboxSetDelivery and SsfEventDispatcher),
+// which Spring tells of the commit; database/sql tells nobody.
+func InTransaction(ctx context.Context) (inTransaction context.Context, committed func()) {
+	waiting := &transaction{}
+	return context.WithValue(ctx, transactionKey{}, waiting), waiting.commit
+}
+
+func (t *transaction) commit() {
+	t.mu.Lock()
+	tasks := t.tasks
+	t.tasks, t.committed = nil, true
+	t.mu.Unlock()
+	for _, task := range tasks {
+		task()
+	}
+}
+
+// AfterCommit runs task when the transaction of the context has committed, and at once if the
+// context has none (InTransaction); not at all if it is rolled back. For a SETDelivery of an
+// application: what looks for a SET that was just queued waits for this.
+func AfterCommit(ctx context.Context, task func()) {
+	waiting, ok := ctx.Value(transactionKey{}).(*transaction)
+	if ok {
+		waiting.mu.Lock()
+		if !waiting.committed {
+			waiting.tasks = append(waiting.tasks, task)
+			waiting.mu.Unlock()
+			return
+		}
+		waiting.mu.Unlock()
+	}
+	task()
+}
+
+func inTransaction(ctx context.Context) bool {
+	waiting, ok := ctx.Value(transactionKey{}).(*transaction)
+	if !ok {
+		return false
+	}
+	waiting.mu.Lock()
+	defer waiting.mu.Unlock()
+	return !waiting.committed
 }
 
 // InMemoryOutboxStore is an OutboxStore in memory: what waits is gone with the process, and

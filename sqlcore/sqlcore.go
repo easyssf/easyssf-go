@@ -250,10 +250,38 @@ func NewOperations(db DB, dialect Dialect) *Operations {
 	return &Operations{db: db, dialect: dialect}
 }
 
+type transactionKey struct{}
+
+// InTransaction is a context whose statements run in the transaction of the application:
+// every statement an Operations runs with it, of whatever store, goes to tx and not to the
+// database the Operations was made with. Where the Java library has the transaction of the
+// thread (a Spring DataSource), Go has the one of the context. So what a store reads with it
+// is what the transaction sees, and what it writes is there if and only if tx is committed;
+// and a pool of one connection, which the transaction holds, is not waited for.
+//
+// Not for what goes on after the transaction ended: a goroutine that is handed this context
+// runs its statements on a transaction that may be over.
+func InTransaction(ctx context.Context, tx *sql.Tx) context.Context {
+	if tx == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, transactionKey{}, tx)
+}
+
+// on is what a statement with this context runs on: the transaction of the context, or the
+// database of these operations.
+func (o *Operations) on(ctx context.Context) DB {
+	if tx, ok := ctx.Value(transactionKey{}).(*sql.Tx); ok {
+		return tx
+	}
+	return o.db
+}
+
 // Dialect is the dialect of the database.
 func (o *Operations) Dialect() Dialect { return o.dialect }
 
-// DB is the database the statements run on.
+// DB is the database the statements run on, unless their context has a transaction, see
+// InTransaction.
 func (o *Operations) DB() DB { return o.db }
 
 // DatabaseProductName is the name of the database product: SQLite, PostgreSQL, MySQL or
@@ -332,7 +360,7 @@ func (o *Operations) Update(ctx context.Context, sql string, args ...any) (int64
 	if err != nil {
 		return 0, err
 	}
-	result, err := o.db.ExecContext(ctx, rewritten, args...)
+	result, err := o.on(ctx).ExecContext(ctx, rewritten, args...)
 	if err != nil {
 		return 0, o.translate(sql, err)
 	}
@@ -351,7 +379,7 @@ func (o *Operations) Query(ctx context.Context, sql string, maxRows int, args ..
 	if err != nil {
 		return nil, err
 	}
-	rows, err := o.db.QueryContext(ctx, rewritten, args...)
+	rows, err := o.on(ctx).QueryContext(ctx, rewritten, args...)
 	if err != nil {
 		return nil, o.translate(sql, err)
 	}
@@ -380,7 +408,7 @@ func (o *Operations) Query(ctx context.Context, sql string, maxRows int, args ..
 
 // Execute runs a statement that returns nothing, for example DDL.
 func (o *Operations) Execute(ctx context.Context, sql string) error {
-	_, err := o.db.ExecContext(ctx, sql)
+	_, err := o.on(ctx).ExecContext(ctx, sql)
 	return o.translate(sql, err)
 }
 

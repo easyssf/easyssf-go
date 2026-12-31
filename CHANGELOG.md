@@ -337,11 +337,15 @@ the SETs whose `jti` no store keeps instead of fetching them for good.
   library byte for byte, without its variants for Oracle Database and SQL Server. Rows are
   found by the SHA-256 keys the Java library makes, the one of a subject included
   (`SubjectKey`), so that applications of both can share the tables. An event is published in
-  a transaction of the application with a context of `sqlstore.InTransaction(ctx, tx)`: its
-  entry of the outbox is written with that transaction and nothing is pushed before the commit
-  (`transmitter.TransactionalOutboxStore`); after it the next tick of the drainer pushes the
-  SET, or `OutboxDelivery().Wake()` at once. An `OutboxStore` over an `*sql.Tx` queues and
-  claims nothing, so a transmitter that is given one pushes nothing that may be rolled back.
+  a transaction of the application with the context of `sqlstore.InTransaction(ctx, tx)`:
+  every statement of the stores runs in that transaction then (`sqlcore.InTransaction`), so
+  that a pool of one connection is enough, the entry of the outbox is there if and only if the
+  transaction is committed, and nothing is pushed before. The function that comes with the
+  context is called after the commit: the SET is pushed, and its stream is looked at once
+  more, as a stream that was enabled in between did not see a SET that is held for it
+  (`transmitter.InTransaction`, and `transmitter.AfterCommit` for a `SETDelivery` of an
+  application). An `OutboxStore` over an `*sql.Tx` queues and claims nothing, so a transmitter
+  that is given one pushes nothing that may be rolled back.
 
 - **A minimal transmitter, a first cut**: package `transmitter`, a port of the core of
   `easyssf-transmitter` of the Java library. `transmitter.New(settings, signer, options)` is

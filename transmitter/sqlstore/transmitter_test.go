@@ -309,30 +309,33 @@ func TestStoreOverATransactionHasNothingPushedThatIsRolledBack(t *testing.T) {
 }
 
 // An event that is published in a transaction of the application is in the outbox if and only
-// if that is committed, and is not pushed before: the drainer is not woken for it, and looks
-// from outside of the transaction when it ticks.
+// if that is committed, and is not pushed before: the drainer is not woken for it until the
+// application says that it committed, and looks from outside of the transaction when it ticks.
 func TestEventPublishedInATransactionIsPushedOnlyOnceThatIsCommitted(t *testing.T) {
 	each(t, func(t *testing.T, db database) {
 		pool := db.ops.DB().(*sql.DB)
 		p := &counting{}
-		sender, err := transmitter.New(transmitter.NewSettings(issuer), signer(t), transmitter.Options{
-			OutboxStore: sqlstore.NewOutboxStore(db.ops, prefix, nil), Pusher: p})
+		stores := sqlstore.NewStores(db.ops, prefix, nil)
+		sender, err := transmitter.New(transmitter.NewSettings(issuer), signer(t), stores.Options(transmitter.Options{Pusher: p}))
 		must(t, err)
 		defer sender.Stop(ctx)
-		_, err = sender.Streams().CreateStream(ctx, rx, ssf.NewStreamRequestBuilder().Delivery(ssf.PushDelivery(mustURL(t, "https://rx.example/push"))).MustBuild())
+		stream, err := sender.Streams().CreateStream(ctx, rx, ssf.NewStreamRequestBuilder().Delivery(ssf.PushDelivery(mustURL(t, "https://rx.example/push"))).MustBuild())
 		must(t, err)
-		pending := func() int64 {
+		defer func() { _ = sender.Streams().DeleteStream(ctx, rx, stream.StreamID()) }()
+		kept := func() int64 {
 			counts, err := sqlstore.NewOutboxStore(db.ops, prefix, nil).CountByStatus(ctx, transmitter.OutboxPush, issuer)
 			must(t, err)
 			return counts[transmitter.OutboxPending] + counts[transmitter.OutboxDelivered]
 		}
-		publishIn := func(tx *sql.Tx, user string) {
+		publishIn := func(tx *sql.Tx, user string) (committed func()) {
 			t.Helper()
-			jtis, err := sender.Publish(sqlstore.InTransaction(ctx, tx), ssf.NewGenericEvent("CaepSessionRevoked", nil), ssf.IssSub(issuer, user))
+			inTransaction, committed := sqlstore.InTransaction(ctx, tx)
+			jtis, err := sender.Publish(inTransaction, ssf.NewGenericEvent("CaepSessionRevoked", nil), ssf.IssSub(issuer, user))
 			must(t, err)
 			if len(jtis) != 1 {
 				t.Fatalf("%v", jtis)
 			}
+			return committed
 		}
 
 		tx, err := pool.BeginTx(ctx, nil)
@@ -347,18 +350,114 @@ func TestEventPublishedInATransactionIsPushedOnlyOnceThatIsCommitted(t *testing.
 		}
 		must(t, tx.Rollback())
 		sender.OutboxDelivery().PushDrainer().Tick(ctx)
-		if p.count() != 0 || pending() != 0 {
-			t.Fatalf("%d pushed and %d kept of a transaction that was rolled back", p.count(), pending())
+		if p.count() != 0 || kept() != 0 {
+			t.Fatalf("%d pushed and %d kept of a transaction that was rolled back", p.count(), kept())
 		}
 
 		tx, err = pool.BeginTx(ctx, nil)
 		must(t, err)
-		publishIn(tx, "bob")
+		committed := publishIn(tx, "bob")
 		must(t, tx.Commit())
 		if p.count() != 0 {
-			t.Fatal("pushed without a tick")
+			t.Fatal("pushed before the application said that it committed")
 		}
-		sender.OutboxDelivery().Wake()
+		committed()
 		ssftest.Eventually(t, 5*time.Second, "the SET of the committed transaction is pushed", func() bool { return p.count() == 1 })
+	})
+}
+
+// A transaction holds a connection, and a pool may have no other, as the one of the example
+// has: what a publication reads of streams and subjects runs in the transaction as well, and
+// does not wait for a connection its caller holds.
+func TestEventIsPublishedInATransactionThatHoldsTheOnlyConnection(t *testing.T) {
+	each(t, func(t *testing.T, db database) {
+		pool := db.ops.DB().(*sql.DB)
+		if !db.ops.IsEmbeddedDatabase() {
+			pool.SetMaxOpenConns(1)
+			defer pool.SetMaxOpenConns(0)
+		}
+		stores := sqlstore.NewStores(db.ops, prefix, nil)
+		sender, err := transmitter.New(transmitter.NewSettings(issuer), signer(t), stores.Options(transmitter.Options{Pusher: &counting{}}))
+		must(t, err)
+		defer sender.Stop(ctx)
+		stream, err := sender.Streams().CreateStream(ctx, rx, ssf.NewStreamRequestBuilder().MustBuild())
+		must(t, err)
+		defer func() { _ = sender.Streams().DeleteStream(ctx, rx, stream.StreamID()) }()
+		tx, err := pool.BeginTx(ctx, nil)
+		must(t, err)
+		defer func() { _ = tx.Rollback() }()
+		timeout, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		inTransaction, committed := sqlstore.InTransaction(timeout, tx)
+		ids, err := sender.Publish(inTransaction, ssf.NewGenericEvent("CaepSessionRevoked", nil), ssf.IssSub(issuer, "alice"))
+		if err != nil {
+			t.Fatalf("publish failed with %d open, %d in use and %d waits: %v", pool.Stats().OpenConnections, pool.Stats().InUse, pool.Stats().WaitCount, err)
+		}
+		must(t, tx.Commit())
+		committed()
+		if len(ids) != 1 || poll(t, sender, stream.StreamID(), nil)[ids[0]] == nil {
+			t.Fatal("missing committed event")
+		}
+	})
+}
+
+// A stream that is enabled while a transaction is open that published for it does not see the
+// SET that is held for it: the stream is looked at once more when the application says that
+// it committed, and the SET is released.
+func TestSETHeldInATransactionIsReleasedForAStreamThatWasEnabledBeforeTheCommit(t *testing.T) {
+	each(t, func(t *testing.T, db database) {
+		for _, when := range []string{"afterCommit", "beforeCommit"} {
+			t.Run(when, func(t *testing.T) {
+				before := when == "beforeCommit"
+				if before && db.ops.IsEmbeddedDatabase() {
+					t.Skip("one connection: nobody else changes a stream while the transaction is open")
+				}
+				stores := sqlstore.NewStores(db.ops, prefix, nil)
+				sender, err := transmitter.New(transmitter.NewSettings(issuer), signer(t), stores.Options(transmitter.Options{Pusher: &counting{}}))
+				must(t, err)
+				defer sender.Stop(ctx)
+				stream, err := sender.Streams().CreateStream(ctx, when, ssf.NewStreamRequestBuilder().MustBuild())
+				must(t, err)
+				id := stream.StreamID()
+				defer func() { _ = sender.Streams().DeleteStream(ctx, when, id) }()
+				status := func(state string) error {
+					_, err := sender.Streams().UpdateStatus(ctx, when, id, state, "")
+					return err
+				}
+				must(t, status("paused"))
+				tx, err := db.ops.DB().(*sql.DB).BeginTx(ctx, nil)
+				must(t, err)
+				defer func() { _ = tx.Rollback() }()
+				inTransaction, committed := sqlstore.InTransaction(ctx, tx)
+				ids, err := sender.Publish(inTransaction, ssf.NewGenericEvent("CaepSessionRevoked", nil), ssf.IssSub(issuer, "alice"))
+				must(t, err)
+				if len(ids) != 1 {
+					t.Fatalf("unexpected SETs %v", ids)
+				}
+				enabled := make(chan error, 1)
+				if before {
+					// by another instance, or a receiver: a database that locks the row of
+					// the SET has it wait for the commit, the others do not see the SET
+					go func() { enabled <- status("enabled") }()
+					select {
+					case err := <-enabled:
+						enabled <- err
+					case <-time.After(500 * time.Millisecond):
+					}
+				}
+				must(t, tx.Commit())
+				committed()
+				if before {
+					must(t, <-enabled)
+				} else {
+					must(t, status("enabled"))
+				}
+				ssftest.Eventually(t, 5*time.Second, "the committed event on the enabled stream", func() bool {
+					answer, err := sender.PollService().Poll(ctx, when, id, ssf.Claims{})
+					must(t, err)
+					return answer["sets"].(map[string]any)[ids[0]] != nil
+				})
+			})
+		}
 	})
 }
