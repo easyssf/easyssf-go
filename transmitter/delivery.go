@@ -99,6 +99,10 @@ type OutboxSETDeliveryOptions struct {
 	// ReceiverRegistrations is where the registration of the receiver of a push is found:
 	// whether its pushes carry the trace context, and for a PushAuthorizer. Nowhere if nil.
 	ReceiverRegistrations ReceiverRegistrationStore
+	// DeliveryChanged is told of a stream that is not pushed to any more and has a SET in
+	// the outbox of the pushes still: what waits for the stream is to go its way
+	// (SETDelivery.StreamChanged, under the lock of the streams). Nobody if nil.
+	DeliveryChanged func(stream *EventStream)
 	// Execute runs the ticks the drainers are woken for, see OutboxDrainerOptions.Execute.
 	Execute func(tick func())
 	// Clock tells the time.
@@ -168,7 +172,7 @@ func NewOutboxSETDelivery(streamStore StreamStore, options OutboxSETDeliveryOpti
 		}
 		drainerOptions.Handler = &PushDeliveryHandler{StreamStore: streamStore, Pusher: pusher, PushEndpointRefusal: options.PushEndpointRefusal,
 			SecretStore: options.SecretStore, StatusIndependent: options.StatusIndependent, Metrics: options.Metrics,
-			Observations: options.Observations, ReceiverRegistrations: options.ReceiverRegistrations}
+			Observations: options.Observations, ReceiverRegistrations: options.ReceiverRegistrations, DeliveryChanged: options.DeliveryChanged}
 		if delivery.pushDrainer, err = NewOutboxDrainer(pushSettings, options.Store, drainerOptions); err != nil {
 			return nil, err
 		}
@@ -591,6 +595,10 @@ func OutboxResultOf(push PushResult) OutboxResult {
 // what waits, so that is a SET queued while the stream was being paused
 const pausedDelay = 30 * time.Second
 
+// changedDelay is how long a SET waits whose stream is not pushed to any more, until what
+// waits for the stream has gone the way of the stream.
+const changedDelay = time.Second
+
 // PushDeliveryHandler pushes the SETs of the outbox to their receivers (RFC 8935): the handler
 // of the kind OutboxPush (SsfPushDeliveryHandler in Java).
 //
@@ -622,6 +630,10 @@ type PushDeliveryHandler struct {
 	// nowhere if nil: it says whether the pushes of the receiver carry the trace context, and
 	// is what a PushAuthorizer is told of the receiver.
 	ReceiverRegistrations ReceiverRegistrationStore
+	// DeliveryChanged is told of a stream that is not pushed to any more and has a SET in
+	// the outbox of the pushes still: what waits for the stream is to go its way
+	// (SETDelivery.StreamChanged, under the lock of the streams). Nobody if nil.
+	DeliveryChanged func(stream *EventStream)
 }
 
 // orphaned gives up a SET that has nowhere to go.
@@ -675,7 +687,15 @@ func (h *PushDeliveryHandler) Prepare(ctx context.Context, entry OutboxEntry) (O
 	case earlier && !whatever:
 		return h.orphaned(entry, "queued before the stream was disabled")
 	case !stream.IsPush():
-		return h.orphaned(entry, "the stream is not pushed to")
+		// the stream is fetched from by now and its SETs go that way, which whoever changed
+		// the stream had done for what waited then. This one was queued for the stream as it
+		// was before and found by the drainer first: it is not given up, as it would be lost
+		// for a stream that is there, but waits for the look at its stream that moves it
+		// (Dispatcher.settle), which is asked for once more
+		if h.DeliveryChanged != nil {
+			h.DeliveryChanged(stream)
+		}
+		return Settled(DeferFor(changedDelay, "the stream is not pushed to any more")), nil
 	case !stream.IsEnabled() && !aboutStatus:
 		return Settled(DeferFor(pausedDelay, "the stream is paused")), nil
 	}

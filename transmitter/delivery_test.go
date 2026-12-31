@@ -1092,3 +1092,31 @@ func TestSettingTheStatusOfAStreamAgainTellsTheDeliveryThatCouldNotBeToldTheFirs
 		return sets[jti] != ""
 	})
 }
+
+// A SET may be queued to be pushed for a stream that is fetched from by the time the drainer
+// finds it: queued by a publisher that read the stream before it changed, and found before
+// the look at its stream moved it. It is not given up, as it would be lost for a stream that
+// is there: it waits, and goes the way of its stream.
+func TestSETQueuedToBePushedIsNotGivenUpForAStreamThatIsFetchedFromByNow(t *testing.T) {
+	box := transmitter.NewInMemoryOutboxStore(nil)
+	f := newFixture(t, func(_ *transmitter.Settings, o *transmitter.Options) { o.OutboxStore = box })
+	id := f.createStream(nil)
+	_, queued, err := box.Enqueue(ctx, transmitter.NewOutboxEntry(transmitter.OutboxOwner{Kind: transmitter.OutboxPush, Issuer: issuer, Name: id},
+		"queued-for-push", "https://schemas.openid.net/secevent/caep/event-type/session-revoked", "a.b.c"))
+	must(t, err)
+	if !queued {
+		t.Fatal("not queued")
+	}
+	if summary := f.push(); summary.DeadLettered != 0 || summary.Delivered != 0 {
+		t.Fatalf("%+v", summary)
+	}
+	dead, err := f.transmitter.Outbox().DeadLetters(ctx, transmitter.OutboxPush, 10)
+	must(t, err)
+	if len(dead) != 0 {
+		t.Fatalf("%d given up", len(dead))
+	}
+	ssftest.Eventually(t, 3*time.Second, "the SET goes the way of its stream", func() bool {
+		sets, _ := f.poll(id, nil)
+		return sets["queued-for-push"] != ""
+	})
+}

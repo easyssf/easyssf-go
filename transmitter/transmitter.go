@@ -240,6 +240,8 @@ func New(settings Settings, signer SETSigner, options Options) (*Transmitter, er
 			PushSettings: &pushSettings, PollSettings: &pollSettings, SecretStore: options.SecretStore, Lock: options.Lock,
 			Listener: options.OutboxListener, Execute: options.Execute, Clock: options.Clock, Log: options.Log, StatusIndependent: whatever,
 			Metrics: options.Metrics, Observations: options.Observations, ReceiverRegistrations: registrations,
+			// a SET the drainer found before its stream was looked at again
+			DeliveryChanged: func(stream *EventStream) { t.dispatcher.reconcileLater(stream, true) },
 			// what the policy says of the endpoint of a stream right before a push, with the
 			// registration of the receiver as it is then
 			PushEndpointRefusal: func(ctx context.Context, stream *EventStream) (string, error) {
