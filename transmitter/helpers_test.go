@@ -306,3 +306,8 @@ func must(t *testing.T, err error) {
 		t.Fatal(err)
 	}
 }
+
+// roundTripperFunc is a transport that is a function, one of an application for instance.
+type roundTripperFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripperFunc) RoundTrip(request *http.Request) (*http.Response, error) { return f(request) }

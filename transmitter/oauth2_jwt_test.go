@@ -7,6 +7,7 @@ import (
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"strings"
@@ -396,7 +397,8 @@ func TestKeysAreFoundThroughTheMetadataOfTheIssuer(t *testing.T) {
 	}
 	// RFC 8414, section 3.3: the metadata has to be of the issuer that was asked for
 	server.put(oidc, metadataOf("https://login.evil.example", realmKeys))
-	if _, err := ofIssuer(); err == nil || !strings.Contains(err.Error(), "https://login.evil.example") {
+	// what the other side says it is is not quoted
+	if _, err := ofIssuer(); err == nil || !strings.Contains(err.Error(), "is of another issuer") || strings.Contains(err.Error(), "login.evil.example") {
 		t.Fatalf("err = %v", err)
 	}
 	server.put(oidc, metadataOf(realm, ""))
@@ -436,4 +438,20 @@ func TestKeysAreFoundThroughTheMetadataOfTheIssuer(t *testing.T) {
 	// or the OpenID document where RFC 8414, section 5 has an issuer with a path put it
 	server.move(oauth, "https://login.acme.example/.well-known/openid-configuration/realms/main")
 	accepts(ofIssuer())
+}
+
+// A transport of the application that fails says whatever it says, the URL it called for
+// instance. The keys could not be read, and why is said by its type.
+func TestJWKSTransportFailureKeepsTheEndpointOutOfTheMessage(t *testing.T) {
+	failing := &http.Client{Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+		return nil, errors.New("GET failed for " + r.URL.String())
+	})}
+	verifier, err := transmitter.NewJWTAccessTokenVerifier(realm, realmKeys+"?key=transmitter-secret", failing, transmitter.DefaultOAuth2Settings())
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = verifier.Verify(context.Background(), realmToken(t, realmKey, "at+jwt", nil))
+	if err == nil || err.Error() != "the keys of the issuer could not be read: no response was received: *errors.errorString" {
+		t.Fatalf("%v", err)
+	}
 }

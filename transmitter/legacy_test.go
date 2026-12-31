@@ -296,3 +296,27 @@ func TestProfilesOfATransmitterAreNamedInItsConfiguration(t *testing.T) {
 		t.Fatalf("%d %s", created.status, created.body)
 	}
 }
+
+// The registration of a receiver may say the drafts where the transmitter does not speak them,
+// one that is kept in a store and outlives a change of the settings for instance. Its SETs are
+// the ones of SSF 1.0: a SET without sub_id is one of the drafts and nothing a transmitter of
+// SSF 1.0 sends.
+func TestTransmitterThatDoesNotSpeakTheLegacyProfileSendsNoSETInItsShape(t *testing.T) {
+	current := speaking(t, ssf.ProfileSSF1_0)
+	created := current.call("POST", "/streams", "legacy", ssf.Claims{"delivery": map[string]any{"method": ssf.PollURI}})
+	if created.status != 201 {
+		t.Fatalf("%d %s", created.status, created.body)
+	}
+	if _, err := current.transmitter.Publish(ctx, ssf.NewGenericEvent("CaepSessionRevoked", ssf.Claims{"event_timestamp": 1798000000}),
+		ssf.Email("alice@example.com")); err != nil {
+		t.Fatal(err)
+	}
+	sets := current.poll("legacy", created.json(t))
+	if len(sets) != 1 {
+		t.Fatalf("%d SETs", len(sets))
+	}
+	set, event := eventOf(t, sets, "CaepSessionRevoked")
+	if set["sub_id"] == nil || set["txn"] == nil || event["subject"] != nil {
+		t.Fatalf("%v", set)
+	}
+}

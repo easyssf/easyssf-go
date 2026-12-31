@@ -457,3 +457,34 @@ func TestMetadataDiscoveryRequiresAnIssuerWithoutQueryAndFragment(t *testing.T) 
 	o.assertRefused("acme", transmitter.ReceiverSettingIssuer, clientOf("acme", "https://login.acme.example/realm?tenant=1"))
 	o.assertRefused("acme", transmitter.ReceiverSettingIssuer, clientOf("acme", "https://login.acme.example/realm#top"))
 }
+
+// An issuer with user information is refused whatever is read of it: also where the keys are
+// named or the tokens are asked about, and the metadata of the issuer is not read at all.
+func TestIssuerWithUserInformationIsRefusedHoweverItsTokensAreChecked(t *testing.T) {
+	o := newOAuth2Receivers(t)
+	withPassword := "https://user:issuer-secret@login.acme.example"
+	for _, receiver := range []transmitter.ReceiverSettings{clientOf("acme", withPassword), clientOf("acme", withPassword, withKeysAt(acmeAS+"/keys")),
+		clientOf("acme", withPassword, askedAt(acmeAS+"/introspect"))} {
+		refused := o.assertRefused("acme", transmitter.ReceiverSettingIssuer, receiver)
+		if !strings.Contains(refused.Error(), "user information") || strings.Contains(refused.Error(), "issuer-secret") {
+			t.Fatal(refused)
+		}
+	}
+}
+
+// A URL of an authorization server with user information, a password in a URL, is never
+// called.
+func TestURLOfAnAuthorizationServerWithUserInformationIsNeverCalled(t *testing.T) {
+	development := transmitter.DefaultOAuth2Settings()
+	development.InsecureURLPatterns = []string{"http://keycloak:8080/*"}
+	for target, allowed := range map[string]bool{"https://login.acme.example/keys": true, "http://localhost:8080/keys": true,
+		"http://keycloak:8080/keys": true, "ftp://keycloak:8080/keys": false, "https://user:pw0rd@login.acme.example/keys": false,
+		"http://user:pw0rd@localhost:8080/keys": false, "http://user@keycloak:8080/keys": false} {
+		if development.AllowsURL(mustURL(t, target)) != allowed {
+			t.Fatalf("%s: allowed is not %v", target, allowed)
+		}
+	}
+	if development.AllowsURL(nil) {
+		t.Fatal("no URL is allowed")
+	}
+}

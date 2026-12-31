@@ -161,6 +161,9 @@ func (s Settings) Validate() error {
 		fail("issuer must be an https URL, or an http URL of a loopback address")
 	case issuer.RawQuery != "" || issuer.ForceQuery || issuer.Fragment != "" || strings.Contains(s.Issuer, "#"):
 		fail("issuer must not have a query or fragment")
+	case ssf.HasUserInfo(issuer):
+		// it is the iss of every SET and the address of the metadata: nothing to log in with
+		fail("issuer must not have user information")
 	case strings.HasSuffix(s.Issuer, "/"):
 		fail("issuer must not end with a slash")
 	}
@@ -214,7 +217,7 @@ func (s Settings) Validate() error {
 	} else {
 		for _, pattern := range s.InsecurePushEndpointPatterns {
 			if pushEndpointPatternScheme(pattern) != "http" {
-				fail("A pattern for insecure push endpoints is one for http URLs: %s", pattern)
+				fail("A pattern for insecure push endpoints is one for http URLs: %s", ssf.TextForMessage(pattern))
 			}
 		}
 	}
@@ -342,19 +345,19 @@ func ValidatePushEndpointPatterns(patterns []string) error {
 		text := strings.TrimSuffix(pattern, "*")
 		parsed, err := url.Parse(text)
 		if err != nil {
-			return fmt.Errorf("The push endpoint pattern is no URL: %s", pattern) //nolint:staticcheck // the message of the Java library
+			return fmt.Errorf("The push endpoint pattern is no URL: %s", ssf.TextForMessage(pattern)) //nolint:staticcheck // the message of the Java library
 		}
 		if strings.Contains(text, "*") || parsed.Scheme == "" || parsed.Host == "" || parsed.User != nil || parsed.Fragment != "" ||
 			strings.Contains(text, "#") || !strings.HasPrefix(parsed.EscapedPath(), "/") {
 			return fmt.Errorf("A push endpoint pattern is a URL with scheme, host and path, with * at its end at most, or a "+ //nolint:staticcheck // the message of the Java library
-				"scheme followed by ://*: %s", pattern)
+				"scheme followed by ://*: %s", ssf.TextForMessage(pattern))
 		}
 		prefix := strings.HasSuffix(pattern, "*")
 		// what a prefix is compared with is the path of an endpoint, which has no query: a
 		// prefix with one would fit no endpoint
 		if prefix && strings.Contains(text, "?") {
 			return fmt.Errorf("A push endpoint pattern that ends with * has no query, as it is the path an endpoint has to "+ //nolint:staticcheck // the message of the Java library
-				"begin with: %s", pattern)
+				"begin with: %s", ssf.TextForMessage(pattern))
 		}
 		// a prefix that ends with a dot still stands for a name such as .well-known
 		path := parsed.EscapedPath()
@@ -362,7 +365,7 @@ func ValidatePushEndpointPatterns(patterns []string) error {
 			path += "x"
 		}
 		if namesAnotherPlace(path) {
-			return fmt.Errorf("The push endpoint pattern has a path that no push endpoint may use: %s", pattern) //nolint:staticcheck // the message of the Java library
+			return fmt.Errorf("The push endpoint pattern has a path that no push endpoint may use: %s", ssf.TextForMessage(pattern)) //nolint:staticcheck // the message of the Java library
 		}
 	}
 	return nil

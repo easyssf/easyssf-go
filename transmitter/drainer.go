@@ -619,7 +619,8 @@ func (d *OutboxDrainer) execute(ctx context.Context, entry OutboxEntry) (result 
 	defer func() {
 		if recovered := recover(); recovered != nil {
 			d.log.Warn("Delivering an entry of the outbox panicked", "entry", entry.ID, "kind", entry.Kind, "correlation_id", entry.CorrelationID)
-			result = Retry(fmt.Sprintf("panic: %v", recovered))
+			// by its type as well: a handler may panic with the error of what it called
+			result = Retry(fmt.Sprintf("panic: %T", recovered))
 		}
 	}()
 	delivery, err := d.options.Handler.Prepare(ctx, entry)
@@ -630,10 +631,11 @@ func (d *OutboxDrainer) execute(ctx context.Context, entry OutboxEntry) (result 
 		result, err = delivery(ctx)
 	}
 	if err != nil {
-		// what a destination answered may be in the message: not above DEBUG
-		d.log.Warn("Delivering an entry of the outbox failed", "entry", entry.ID, "kind", entry.Kind, "correlation_id", entry.CorrelationID)
-		d.log.Debug("Delivering an entry of the outbox failed", "entry", entry.ID, "error", err)
-		return Retry(err.Error())
+		// by its type, whatever the type, in the log and with the entry: the message of a
+		// handler or of what it calls is text of somebody else, and may name where it delivers
+		// to. A handler says what went wrong with its result
+		d.log.Warn("Delivering an entry of the outbox failed", "entry", entry.ID, "kind", entry.Kind, "correlation_id", entry.CorrelationID, "error", typeOf(err))
+		return Retry(typeOf(err))
 	}
 	if result.Outcome == 0 {
 		return Retry("the delivery had no result")

@@ -6,6 +6,7 @@ import (
 	"crypto/elliptic"
 	"crypto/rand"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -655,5 +656,34 @@ func TestReadAccessReadsConfigurationAndStatusAndPolls(t *testing.T) {
 	// credentials for something else are forbidden and not unknown
 	if answer := call("GET", "/streams", "Bearer for-something-else", nil); answer.status != 403 {
 		t.Fatal(answer.status)
+	}
+}
+
+// What is wrong with a key ends up in a log. A parser quotes what it stumbled over, and in a
+// file that is no JSON that may be a piece of the private key.
+func TestReasonAKeyCannotBeReadHasNothingOfThePrivateKey(t *testing.T) {
+	// no JSON: a quote is missing, and a parser would name what follows
+	broken := `{"kty":"EC","d":pr1vate-scalar-of-the-key}`
+	if _, err := transmitter.NewKeySignerFromJWK([]byte(broken)); err == nil || err.Error() != "not a JWK: it is no JSON object" || errors.Unwrap(err) != nil {
+		t.Fatalf("%v", err)
+	}
+	if _, err := transmitter.NewKeySignerFromJWKSet([]byte(`{"keys":[` + broken + `]}`)); err == nil || err.Error() != "not a JWK Set: it is no JSON object" ||
+		errors.Unwrap(err) != nil {
+		t.Fatalf("%v", err)
+	}
+	// JSON: a parser may name what it does not know, a key type for instance, which is here
+	// what a private member holds as well. go-jose names no value, and should it come to, the
+	// values of the private members are taken out of what it says
+	_, err := transmitter.NewKeySignerFromJWK([]byte(`{"kty":"pr1vate-scalar","d":"pr1vate-scalar"}`))
+	if err == nil || !strings.HasPrefix(err.Error(), "not a JWK: ") || strings.Contains(err.Error(), "pr1vate-scalar") || errors.Unwrap(err) != nil {
+		t.Fatalf("%v", err)
+	}
+	_, err = transmitter.NewKeySignerFromJWKSet([]byte(`{"keys":[{"kty":"pr1vate-scalar","kid":"a","d":"pr1vate-scalar","oth":[{"r":"pr1vate"}]}]}`))
+	if err == nil || strings.Contains(err.Error(), "pr1vate") {
+		t.Fatalf("%v", err)
+	}
+	// and what is wrong with a key that is JSON is still said
+	if _, err := transmitter.NewKeySignerFromJWK([]byte(`{"kty":"none"}`)); err == nil || !strings.Contains(err.Error(), "key type") {
+		t.Fatalf("%v", err)
 	}
 }

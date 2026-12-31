@@ -52,15 +52,17 @@ func readFrom(ctx context.Context, client *http.Client, request *http.Request) (
 	defer cancel()
 	response, err := client.Do(request.WithContext(ctx))
 	if err != nil {
-		return 0, nil, err
+		// by its type: the error of an http.Client quotes the URL of the request with its
+		// query, and what a transport of the application says may quote it as well
+		return 0, nil, ssf.RequestFailed(err)
 	}
 	defer func() { _ = response.Body.Close() }()
 	body, err := io.ReadAll(io.LimitReader(response.Body, maxAuthorizationServerResponse+1))
 	if err != nil {
-		return 0, nil, err
+		return 0, nil, &ssf.HTTPError{Cause: err, Message: "the answer could not be read: " + ssf.ReasonOf(err)}
 	}
 	if len(body) > maxAuthorizationServerResponse {
-		return 0, nil, fmt.Errorf("the answer of %s is too large", request.URL)
+		return 0, nil, &ssf.HTTPError{Message: "the answer is too large"}
 	}
 	return response.StatusCode, body, nil
 }
@@ -68,7 +70,8 @@ func readFrom(ctx context.Context, client *http.Client, request *http.Request) (
 func getFrom(ctx context.Context, client *http.Client, location string) (int, []byte, error) {
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, location, nil)
 	if err != nil {
-		return 0, nil, err
+		// what http.NewRequest says quotes the URL
+		return 0, nil, said(err, "the request could not be made")
 	}
 	request.Header.Set("Accept", "application/json")
 	return readFrom(ctx, client, request)
@@ -223,16 +226,17 @@ func (v *JWTAccessTokenVerifier) candidates(ctx context.Context, header jose.Hea
 func (v *JWTAccessTokenVerifier) read(ctx context.Context, now time.Time) error {
 	status, body, err := getFrom(ctx, v.client, v.jwkSetURI)
 	if err != nil {
-		return fmt.Errorf("the keys at %s could not be read: %w", v.jwkSetURI, err)
+		// the JWK Set URL is not named: it may be the one the metadata of the issuer names
+		return said(err, "the keys of the issuer could not be read")
 	}
 	if status < 200 || status > 299 {
-		return fmt.Errorf("the keys at %s could not be read: HTTP %d", v.jwkSetURI, status)
+		return said(nil, "the keys of the issuer could not be read: the JWK Set endpoint answered with status %d", status)
 	}
 	var set struct {
 		Keys []json.RawMessage `json:"keys"`
 	}
 	if err := json.Unmarshal(body, &set); err != nil || set.Keys == nil {
-		return fmt.Errorf("the keys at %s could not be read: no JWK Set", v.jwkSetURI)
+		return said(nil, "the keys of the issuer could not be read: no JWK Set")
 	}
 	keys := make([]jose.JSONWebKey, 0, len(set.Keys))
 	for _, raw := range set.Keys {
@@ -312,7 +316,7 @@ func AuthorizationServerJWKSetURI(ctx context.Context, issuer string, client *ht
 		return "", err
 	}
 	if !AuthorizationServerMetadataMayBeRead(issuer, settings) {
-		return "", errors.New("issuer must be an https URL, or an http URL of a loopback address or one that is allowed for development")
+		return "", said(nil, "issuer must be an https URL, or an http URL of a loopback address or one that is allowed for development")
 	}
 	client = withoutRedirects(client)
 	var failures []string
@@ -320,37 +324,38 @@ func AuthorizationServerJWKSetURI(ctx context.Context, issuer string, client *ht
 		// each of them: RFC 8414 puts the document at the root of the host, where a pattern
 		// that allows the issuer for development may not reach
 		if target, err := url.Parse(location); err != nil || !settings.AllowsURL(target) {
-			failures = append(failures, location+": not https, and not allowed for development")
+			failures = append(failures, ssf.TextForMessage(location)+": not https, and not allowed for development")
 			continue
 		}
 		status, body, err := getFrom(ctx, client, location)
 		if err != nil {
-			failures = append(failures, location+": "+err.Error())
+			failures = append(failures, ssf.TextForMessage(location)+": "+reasonOf(err))
 			continue
 		}
 		if status < 200 || status > 299 {
-			failures = append(failures, fmt.Sprintf("%s: HTTP %d", location, status))
+			failures = append(failures, fmt.Sprintf("%s: HTTP %d", ssf.TextForMessage(location), status))
 			continue
 		}
 		metadata, err := ssf.ParseClaims(body)
 		if err != nil {
-			failures = append(failures, location+": "+err.Error())
+			failures = append(failures, ssf.TextForMessage(location)+": no JSON")
 			continue
 		}
 		if named, _ := metadata["issuer"].(string); named != issuer {
-			return "", fmt.Errorf("the metadata at %s is of the issuer %v, not of %s", location, metadata["issuer"], issuer)
+			// what the other side says it is is not quoted
+			return "", said(nil, "the metadata at %s is of another issuer than %s", ssf.TextForMessage(location), ssf.TextForMessage(issuer))
 		}
 		jwksURI, ok := metadata["jwks_uri"].(string)
 		if !ok {
-			return "", fmt.Errorf("the metadata at %s names no jwks_uri", location)
+			return "", said(nil, "the metadata at %s names no jwks_uri", ssf.TextForMessage(location))
 		}
 		if keys, err := url.Parse(jwksURI); err != nil || !settings.AllowsURL(keys) {
-			return "", fmt.Errorf("the jwks_uri of the metadata at %s cannot be used: it has to be an https URL, or an http URL of a "+
-				"loopback address or one that is allowed for development", location)
+			return "", said(nil, "the jwks_uri of the metadata at %s cannot be used: it has to be an https URL, or an http URL of a "+
+				"loopback address or one that is allowed for development", ssf.TextForMessage(location))
 		}
 		return jwksURI, nil
 	}
-	return "", fmt.Errorf("the metadata of %s could not be read: %s", issuer, strings.Join(failures, "; "))
+	return "", said(nil, "the metadata of %s could not be read: %s", ssf.TextForMessage(issuer), strings.Join(failures, "; "))
 }
 
 // AuthorizationServerMetadataMayBeRead reports whether the metadata of an issuer may be read:
@@ -372,26 +377,29 @@ func AuthorizationServerMetadataMayBeRead(issuer string, settings OAuth2Settings
 
 // CheckAuthorizationServerIssuer checks that an issuer is one whose metadata has a place: RFC
 // 8414, section 2 has the issuer of an authorization server as a URL with a host and without a
-// query or a fragment. https:/login.example/realm, with one slash, has no host, and the
+// query or a fragment, and it has no user information, as nothing logs in with an issuer. https:/login.example/realm, with one slash, has no host, and the
 // locations made of it would be ones of a host that is not there. Whether the metadata may be
 // called is another question, see AuthorizationServerMetadataMayBeRead, which is false for
 // such an issuer as well: ask this first to say what is wrong with it.
 func CheckAuthorizationServerIssuer(issuer string) (*url.URL, error) {
 	if strings.TrimSpace(issuer) == "" {
-		return nil, errors.New("issuer must not be empty")
+		return nil, said(nil, "issuer must not be empty")
 	}
 	parsed, err := url.Parse(issuer)
 	if err != nil {
-		return nil, fmt.Errorf("the issuer %s is no URL", issuer)
+		return nil, said(nil, "the issuer %s is no URL", ssf.TextForMessage(issuer))
 	}
 	if !strings.EqualFold(parsed.Scheme, "https") && !strings.EqualFold(parsed.Scheme, "http") {
-		return nil, fmt.Errorf("the issuer %s is no https URL", issuer)
+		return nil, said(nil, "the issuer %s is no https URL", ssf.TextForMessage(issuer))
 	}
 	if parsed.Hostname() == "" {
-		return nil, fmt.Errorf("the issuer %s is no URL of an authorization server: it needs a host, as in https://host/path", issuer)
+		return nil, said(nil, "the issuer %s is no URL of an authorization server: it needs a host, as in https://host/path", ssf.TextForMessage(issuer))
 	}
 	if parsed.RawQuery != "" || parsed.ForceQuery || parsed.Fragment != "" || strings.Contains(issuer, "#") {
-		return nil, fmt.Errorf("the issuer %s is no URL of an authorization server: it may have no query and no fragment", issuer)
+		return nil, said(nil, "the issuer %s is no URL of an authorization server: it may have no query and no fragment", ssf.TextForMessage(issuer))
+	}
+	if ssf.HasUserInfo(parsed) {
+		return nil, said(nil, "the issuer %s is no URL of an authorization server: it may have no user information", ssf.TextForMessage(issuer))
 	}
 	return parsed, nil
 }

@@ -51,11 +51,19 @@ func TestPushThatCannotBeAuthorizedHasFailedAndNothingIsSent(t *testing.T) {
 	receiver := &lined{}
 	pusher := transmitter.NewHTTPSETPusher(receiver.client())
 	pusher.Authorizer = func(_ context.Context, _ *http.Request, of transmitter.PushContext, _ *http.Client) (*http.Response, error) {
-		return nil, errors.New("no access token for " + of.Receiver)
+		return nil, &ssf.HTTPError{Message: "no access token for " + of.Receiver}
 	}
 	// worth another try, as a receiver that cannot be reached is
 	if result := pusher.Push(ctx, streamPush(t, "Bearer s3cret")); result.Outcome != transmitter.PushFailed ||
 		!strings.Contains(result.Error, "no access token for acme") || len(receiver.headers) != 0 {
+		t.Fatalf("%+v", result)
+	}
+	// an error that is none of easyssf is kept with the entry by its type: its message is text
+	// of somebody else and may name the endpoint with its query
+	pusher.Authorizer = func(_ context.Context, request *http.Request, _ transmitter.PushContext, _ *http.Client) (*http.Response, error) {
+		return nil, errors.New("POST " + request.URL.String() + "?token=s3cr3t failed")
+	}
+	if result := pusher.Push(ctx, streamPush(t, "Bearer s3cret")); result.Outcome != transmitter.PushFailed || result.Error != "*errors.errorString" {
 		t.Fatalf("%+v", result)
 	}
 	// an authorizer that sends nothing and says nothing has not pushed either

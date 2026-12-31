@@ -7,6 +7,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
+	"strings"
 	"sync"
 
 	"github.com/go-jose/go-jose/v4"
@@ -128,7 +130,7 @@ func operationsOf(jwk []byte) (*[]string, error) {
 		Operations *[]string `json:"key_ops"`
 	}
 	if err := json.Unmarshal(jwk, &said); err != nil {
-		return nil, fmt.Errorf("not a JWK: %w", err)
+		return nil, errors.New("not a JWK: " + whyNot(jwk, err))
 	}
 	return said.Operations, nil
 }
@@ -249,7 +251,7 @@ func (s *KeySigner) Retire(keyID string) bool {
 func NewKeySignerFromJWK(jwk []byte) (*KeySigner, error) {
 	var key jose.JSONWebKey
 	if err := json.Unmarshal(jwk, &key); err != nil {
-		return nil, fmt.Errorf("not a JWK: %w", err)
+		return nil, errors.New("not a JWK: " + whyNot(jwk, err))
 	}
 	signer, err := signerOf(key, jwk)
 	if err != nil {
@@ -276,7 +278,7 @@ func NewKeySignerFromJWK(jwk []byte) (*KeySigner, error) {
 func NewKeySignerFromJWKSet(jwkSet []byte) (*KeySigner, error) {
 	var keys jose.JSONWebKeySet
 	if err := json.Unmarshal(jwkSet, &keys); err != nil {
-		return nil, fmt.Errorf("not a JWK Set: %w", err)
+		return nil, errors.New("not a JWK Set: " + whyNot(jwkSet, err))
 	}
 	var raw struct {
 		Keys []json.RawMessage `json:"keys"`
@@ -349,4 +351,52 @@ func signerOf(key jose.JSONWebKey, jwk []byte) (*signing.Signer, error) {
 		return nil, fmt.Errorf("a SET is signed with a key whose key_ops have sign or are not said, not %v", *operations)
 	}
 	return signing.NewSigner(key.Key, jose.SignatureAlgorithm(key.Algorithm), key.KeyID)
+}
+
+// privateMembers are the members of a JWK that are private: of an RSA key (RFC 7518, section
+// 6.3.2), of an EC or an OKP key (section 6.2.2; RFC 8037, section 2) and of a symmetric one
+// (section 6.4.1).
+var privateMembers = []string{"d", "p", "q", "dp", "dq", "qi", "k", "r", "t"}
+
+// whyNot is why a text is no key, without anything of a private key: what the parser says is
+// for whoever configures the transmitter, and ends up in a log. A text that is no JSON is not
+// quoted at all, as a parser quotes what it stumbled over, which may be a piece of the key; of
+// a text that is JSON, the values of the private members are taken out of what the parser
+// says. The error of the parser is no cause of what is returned, as it says the same.
+func whyNot(text []byte, parser error) string {
+	var document map[string]any
+	if err := json.Unmarshal(text, &document); err != nil || document == nil {
+		return "it is no JSON object"
+	}
+	reason := parser.Error()
+	var secrets []string
+	collectPrivate(document, &secrets)
+	// the longest first, so that none is left over as the rest of another
+	sort.SliceStable(secrets, func(i, j int) bool { return len(secrets[i]) > len(secrets[j]) })
+	for _, secret := range secrets {
+		reason = strings.ReplaceAll(reason, secret, "(left out)")
+	}
+	return reason
+}
+
+func collectPrivate(value any, secrets *[]string) {
+	switch members := value.(type) {
+	case map[string]any:
+		for name, member := range members {
+			_, object := member.(map[string]any)
+			_, list := member.([]any)
+			if oneOf(privateMembers, name) && !object && !list {
+				if secret := fmt.Sprint(member); secret != "" {
+					*secrets = append(*secrets, secret)
+				}
+				continue
+			}
+			// the keys of a set, and the other primes of an RSA key (oth)
+			collectPrivate(member, secrets)
+		}
+	case []any:
+		for _, member := range members {
+			collectPrivate(member, secrets)
+		}
+	}
 }

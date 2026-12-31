@@ -789,7 +789,7 @@ func (v *vault) Store(_ context.Context, of transmitter.SecretContext, secret st
 
 func (v *vault) Resolve(_ context.Context, _ transmitter.SecretContext, reference string) (string, error) {
 	if v.away {
-		return "", errors.New("the vault is away")
+		return "", errors.New("the vault is away: https://vault.example/v1/secret?token=v4ult")
 	}
 	return v.secrets[reference], nil
 }
@@ -895,5 +895,46 @@ func TestStreamIsPrintedWithoutItsSecrets(t *testing.T) {
 	}
 	if !stream.IsPush() || stream.Issuer() != issuer || !stream.Delivers(eventtypes.CaepSessionRevoked) || stream.Delivers("https://vendor.example/other") {
 		t.Fatalf("%v", stream)
+	}
+}
+
+// What a secret store returns may name where it keeps the secrets, a vault that is away its
+// URL with a token. The last error of the entry has its type.
+func TestSecretStoreThatFailsIsNamedByItsTypeInTheOutbox(t *testing.T) {
+	secrets := &vault{secrets: map[string]string{}}
+	var outbox *transmitter.InMemoryOutboxStore
+	f := newFixture(t, withVault(secrets), func(_ *transmitter.Settings, options *transmitter.Options) {
+		outbox = transmitter.NewInMemoryOutboxStore(options.Clock)
+		options.OutboxStore = outbox
+	})
+	streamID := f.createStream(pushDelivery("https://rx.example/push", "Bearer of-the-receiver"))
+	jti := f.publish("CaepSessionRevoked", "alice")[0]
+	secrets.away = true
+	if summary := f.push(); summary.Retried != 1 || len(f.pusher.requests()) != 0 {
+		t.Fatalf("%+v", summary)
+	}
+	waiting, err := outbox.Find(ctx, transmitter.OutboxOwner{Kind: transmitter.OutboxPush, Issuer: issuer, Name: streamID}, jti)
+	if err != nil || waiting == nil || waiting.Attempts != 1 || waiting.LastError != "the authorization of the push could not be had: *errors.errorString" {
+		t.Fatalf("%+v %v", waiting, err)
+	}
+}
+
+// Nothing of SSF logs in with a password in a URL: a push is authorized with the
+// authorization_header of the stream (SSF 1.0, section 6.1.1). A push endpoint with user
+// information is refused where a stream names it, and by the rule of the library for one that
+// is kept from before that was so.
+func TestPushEndpointWithUserInformationIsRefusedForAStream(t *testing.T) {
+	f := newFixture(t)
+	refused := f.call("POST", "/streams", bearer, pushDelivery("https://user:pw0rd@rx.example/push", "Bearer of-the-receiver"))
+	if refused.status != 400 || !strings.Contains(refused.body, "user information") || strings.Contains(refused.body, "pw0rd") {
+		t.Fatalf("%d %s", refused.status, refused.body)
+	}
+	settings := transmitter.NewSettings(issuer)
+	policy := transmitter.StandardPushEndpointPolicy()
+	if refusal := policy(ctx, mustURL(t, "https://user:pw0rd@rx.example/push"), transmitter.PushEndpointContext{Settings: settings}); refusal != "delivery.endpoint_url must not have user information" {
+		t.Fatal(refusal)
+	}
+	if refusal := policy(ctx, mustURL(t, "https://rx.example/push"), transmitter.PushEndpointContext{Settings: settings}); refusal != "" {
+		t.Fatal(refusal)
 	}
 }

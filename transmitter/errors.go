@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"net/http"
 	"time"
+
+	"github.com/easyssf/easyssf-go/ssf"
 )
 
 // Reason is why a request of a receiver is refused, with the HTTP status the stream management
@@ -66,3 +68,45 @@ func RefusalOf(err error) *Error {
 	}
 	return nil
 }
+
+// ownError is an error the transmitter made and wrote the message of, which names no URL of
+// the other side and quotes no text of somebody else: what reasonOf shows.
+type ownError struct {
+	message string
+	cause   error
+}
+
+func (e *ownError) Error() string { return e.message }
+
+func (e *ownError) Unwrap() error { return e.cause }
+
+// said is an error in the words of the transmitter, with what may be said of its cause, if any.
+func said(cause error, format string, args ...any) error {
+	message := fmt.Sprintf(format, args...)
+	if cause != nil {
+		message += ": " + reasonOf(cause)
+	}
+	return &ownError{message: message, cause: cause}
+}
+
+// reasonOf is what an error has to say in a message that is stored or shown, the last error of
+// an entry of the outbox for instance, or a line of the log (SsfUris.reasonOf in Java). An
+// error the transmitter made says it with its message, and so does an *ssf.HTTPError, which is
+// what an integration says something with. Any other one is named by its type and no more:
+// what a store, a secret store, a delivery handler or an HTTP client of the application says
+// is text of somebody else, which may quote a URL with a token in its query, the push endpoint
+// of a receiver for instance.
+//
+// Java tells by the stack trace who made an exception of easyssf; a Go error has none, so only
+// what this package marks is taken for its own. An *Error an application makes is not.
+func reasonOf(err error) string {
+	if own, ok := err.(*ownError); ok { //nolint:errorlint // the error itself: what wraps it are the words of somebody else
+		return own.message
+	}
+	return ssf.ReasonOf(err)
+}
+
+// typeOf names an error by its type, whatever the type: for what the application hands in, a
+// secret store or a delivery handler, which may return an error of easyssf with words of its
+// own.
+func typeOf(err error) string { return fmt.Sprintf("%T", err) }

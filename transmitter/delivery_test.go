@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -301,7 +302,19 @@ func TestPusherSendsTheSETAndReadsWhatBecameOfIt(t *testing.T) {
 	}
 	// RFC 8935, section 2.3: refused with 400 and a JSON object
 	rx.status, rx.body = 400, `{"err": "invalid_audience", "description": "not for us"}`
-	if result := pusher.Push(ctx, request); result.Outcome != transmitter.PushRefused || result.Error != "invalid_audience" || result.Description != "not for us" {
+	// the description is text of the receiver and is not kept with the entry
+	if result := pusher.Push(ctx, request); result.Outcome != transmitter.PushRefused || result.Error != "invalid_audience" || result.Description != "" {
+		t.Fatalf("%+v", result)
+	}
+	// nor is something that is no error code where one belongs, the header of the push it
+	// echoes for instance
+	rx.body = `{"err": "push-credential-123", "description": "POST to https://receiver.example/push?key=push-secret refused"}`
+	if result := pusher.Push(ctx, request); result.Outcome != transmitter.PushRefused || result.Error != "invalid_request" || result.Description != "" {
+		t.Fatalf("%+v", result)
+	}
+	// a receiver of easyssf refuses a verification event with another state as invalid_state
+	rx.body = `{"err": "invalid_state"}`
+	if result := pusher.Push(ctx, request); result.Outcome != transmitter.PushRefused || result.Error != "invalid_state" {
 		t.Fatalf("%+v", result)
 	}
 	rx.body = "<html>bad request</html>"
@@ -626,9 +639,10 @@ func TestDestinationThatFailsIsTriedOncePerTick(t *testing.T) {
 	d.queue("up", "4")
 	d.handler.failing["1"] = true
 	summary := d.drainer.Tick(ctx)
-	// a handler that fails counts as a failed attempt, and the rest of the owner is handed back
+	// a handler that fails counts as a failed attempt, and the rest of the owner is handed back.
+	// By its type: what an error of somebody else says may name the endpoint
 	if summary.Retried != 1 || summary.Released != 2 || summary.Delivered != 1 || strings.Join(d.handler.all(), " ") != "down/1 up/4" ||
-		d.entry("down", "1").LastError != "the destination is away" || d.entry("down", "2").ClaimToken != "" {
+		d.entry("down", "1").LastError != "*errors.errorString" || d.entry("down", "2").ClaimToken != "" {
 		t.Fatalf("%+v %v", summary, d.handler.all())
 	}
 }
@@ -901,4 +915,76 @@ func TestDefaultBackoffWaitsEveryOneOfItsDelays(t *testing.T) {
 	if took := backoff.MaxRetryDuration(); took != all || took < 31*time.Hour || took > 32*time.Hour {
 		t.Fatal(took)
 	}
+}
+
+// A transport of the application that fails says whatever it says, the endpoint it could not
+// reach with its query for instance. What is kept with the entry is its type.
+func TestPushFailureOfATransportDoesNotCopyTheEndpointIntoTheOutbox(t *testing.T) {
+	d := newDrained(t, nil, transmitter.OutboxListener{})
+	d.queue("a", "1")
+	pusher := transmitter.NewHTTPSETPusher(&http.Client{Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+		return nil, errors.New("cannot POST to " + r.URL.String())
+	})})
+	pushed := pusher.Push(ctx, transmitter.PushRequest{Endpoint: mustURL(t, "https://receiver.example/push?token=push-secret"), EncodedSET: "set"})
+	if pushed.Outcome != transmitter.PushFailed || pushed.Error != "*errors.errorString" {
+		t.Fatalf("%+v", pushed)
+	}
+	d.handler.results["1"] = []transmitter.OutboxResult{transmitter.Retry(pushed.Error)}
+	if summary := d.drainer.Tick(ctx); summary.Retried != 1 || strings.Contains(d.entry("a", "1").LastError, "push-secret") {
+		t.Fatalf("%+v %s", summary, d.entry("a", "1").LastError)
+	}
+}
+
+// A handler of the application may return an error of easyssf with words of its own. They are
+// not kept with the entry either, and nor is what it panics with.
+func TestHandlerThatReturnsAnErrorOfEasyssfIsNamedByItsTypeAsWell(t *testing.T) {
+	failure := error(&transmitter.Error{Reason: transmitter.InvalidRequest, Message: "POST https://receiver.example/push?token=push-secret failed"})
+	var panics bool
+	handler := deliveringWith(func(context.Context) (transmitter.OutboxResult, error) {
+		if panics {
+			panic(failure)
+		}
+		return transmitter.OutboxResult{}, failure
+	})
+	clock := newTestClock()
+	store := transmitter.NewInMemoryOutboxStore(clock.Now)
+	settings := transmitter.DefaultOutboxSettings("test")
+	settings.Interval = 0
+	var logged strings.Builder
+	drainer, err := transmitter.NewOutboxDrainer(settings, store, transmitter.OutboxDrainerOptions{Handler: handler, Clock: clock.Now,
+		Log: slog.New(slog.NewTextHandler(&logged, &slog.HandlerOptions{Level: slog.LevelDebug}))})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { drainer.Stop(ctx) })
+	owner := transmitter.OutboxOwner{Kind: "test", Issuer: issuer, Name: "a"}
+	if _, _, err := store.Enqueue(ctx, transmitter.NewOutboxEntry(owner, "1", "event", "payload")); err != nil {
+		t.Fatal(err)
+	}
+	if summary := drainer.Tick(ctx); summary.Retried != 1 {
+		t.Fatalf("%+v", summary)
+	}
+	if entry, _ := store.Find(ctx, owner, "1"); entry.LastError != "*transmitter.Error" {
+		t.Fatal(entry.LastError)
+	}
+	panics = true
+	clock.Advance(time.Hour)
+	if summary := drainer.Tick(ctx); summary.Retried != 1 {
+		t.Fatalf("%+v", summary)
+	}
+	if entry, _ := store.Find(ctx, owner, "1"); entry.LastError != "panic: *transmitter.Error" {
+		t.Fatal(entry.LastError)
+	}
+	if strings.Contains(logged.String(), "push-secret") {
+		t.Fatal(logged.String())
+	}
+}
+
+// deliveringWith is a handler of the kind test whose deliveries are a function.
+type deliveringWith func(context.Context) (transmitter.OutboxResult, error)
+
+func (d deliveringWith) Kind() string { return "test" }
+
+func (d deliveringWith) Prepare(context.Context, transmitter.OutboxEntry) (transmitter.OutboxDelivery, error) {
+	return transmitter.OutboxDelivery(d), nil
 }

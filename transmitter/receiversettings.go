@@ -8,6 +8,8 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+
+	"github.com/easyssf/easyssf-go/ssf"
 )
 
 // ReceiverSettings are a receiver as the configuration of an application names it: what is
@@ -68,7 +70,7 @@ type ReceiverIntrospection struct {
 
 // String is the introspection without the secret.
 func (i ReceiverIntrospection) String() string {
-	return fmt.Sprintf("ReceiverIntrospection[uri=%s, clientId=%s, authentication=%s]", i.URI, i.ClientID, i.Authentication)
+	return fmt.Sprintf("ReceiverIntrospection[uri=%s, clientId=%s, authentication=%s]", ssf.TextForMessage(i.URI), i.ClientID, i.Authentication)
 }
 
 // GoString is the introspection without the secret, as String.
@@ -401,7 +403,7 @@ func OAuth2ReceiverAuthenticators(receivers []ReceiverSettings, options OAuth2Re
 		}
 		if taken[known] {
 			return nil, &ReceiverSettingsError{Receiver: name, Setting: ReceiverSettingClientID, Value: known.ClientID,
-				Message: "Another receiver is the client " + known.ClientID + " of " + issuer + " already"}
+				Message: "Another receiver is the client " + known.ClientID + " of " + ssf.TextForMessage(issuer) + " already"}
 		}
 		taken[known] = true
 		clients = append(clients, client{OAuth2Client: known, receiver: name})
@@ -414,7 +416,7 @@ func OAuth2ReceiverAuthenticators(receivers []ReceiverSettings, options OAuth2Re
 			// one authorization server has its keys in one place
 			if other, named := jwkSetURIs[issuer]; named && other != jwkSetURI {
 				return nil, &ReceiverSettingsError{Receiver: name, Setting: ReceiverSettingJWKSetURI, Value: jwkSetURI,
-					Message: "Another receiver of " + issuer + " names another JWK Set URI for it: say it at one of them"}
+					Message: "Another receiver of " + ssf.TextForMessage(issuer) + " names another JWK Set URI for it: say it at one of them"}
 			}
 			jwkSetURIs[issuer] = jwkSetURI
 		}
@@ -427,7 +429,7 @@ func OAuth2ReceiverAuthenticators(receivers []ReceiverSettings, options OAuth2Re
 			other, named := introspections[issuer]
 			if named && other != introspection {
 				return nil, &ReceiverSettingsError{Receiver: name, Setting: ReceiverSettingIntrospectionURI,
-					Message: "Another receiver of " + issuer + " names another introspection endpoint or client for it: say it at one of them"}
+					Message: "Another receiver of " + ssf.TextForMessage(issuer) + " names another introspection endpoint or client for it: say it at one of them"}
 			}
 			if !named {
 				introspections[issuer] = introspection
@@ -439,12 +441,20 @@ func OAuth2ReceiverAuthenticators(receivers []ReceiverSettings, options OAuth2Re
 		// an opaque token does not say whose it is: with two authorization servers to ask,
 		// the token of the one would be shown to the other (RFC 7662, section 4)
 		return nil, &ReceiverSettingsError{Setting: ReceiverSettingIntrospection,
-			Message: "The access tokens of more than one authorization server are to be introspected: " + strings.Join(introspected, ", ") +
+			Message: "The access tokens of more than one authorization server are to be introspected: " + strings.Join(forMessages(introspected), ", ") +
 				". An opaque token does not say which of them issued it and would be shown to all of them. Introspect at one, and " +
 				"have the others issue JWTs, or add an authenticator that knows which token goes where"}
 	}
 	if len(clients) == 0 {
 		return nil, nil
+	}
+	// what is wrong with an issuer itself, which no setting for development would put right: of
+	// every client, also one whose keys are named or whose tokens are asked about, for which
+	// the metadata of the issuer is not read
+	for _, known := range clients {
+		if _, err := CheckAuthorizationServerIssuer(known.Issuer); err != nil {
+			return nil, &ReceiverSettingsError{Receiver: known.receiver, Setting: ReceiverSettingIssuer, Value: known.Issuer, Message: err.Error()}
+		}
 	}
 	// the receivers of an issuer that is asked are all asked about
 	verified := map[OAuth2Client]string{}
@@ -457,11 +467,6 @@ func OAuth2ReceiverAuthenticators(receivers []ReceiverSettings, options OAuth2Re
 		// now, as it is of a JWK Set URI
 		if _, named := jwkSetURIs[known.Issuer]; named {
 			continue
-		}
-		// first what is wrong with the issuer itself, which no setting for development would
-		// put right
-		if _, err := CheckAuthorizationServerIssuer(known.Issuer); err != nil {
-			return nil, &ReceiverSettingsError{Receiver: known.receiver, Setting: ReceiverSettingIssuer, Value: known.Issuer, Message: err.Error()}
 		}
 		if !AuthorizationServerMetadataMayBeRead(known.Issuer, settings) {
 			return nil, &ReceiverSettingsError{Receiver: known.receiver, Setting: ReceiverSettingMetadataURI, Value: known.Issuer,
@@ -514,7 +519,7 @@ func OAuth2ReceiverAuthenticators(receivers []ReceiverSettings, options OAuth2Re
 			return nil, err
 		}
 		authenticators = append(authenticators, authenticator)
-		log.Info("The access tokens of an authorization server are introspected", "issuer", issuer, "endpoint", introspection.URI)
+		log.Info("The access tokens of an authorization server are introspected", "issuer", ssf.TextForMessage(issuer), "endpoint", ssf.TextForMessage(introspection.URI))
 	}
 	names := make([]string, 0, len(clients))
 	for _, known := range clients {
@@ -578,4 +583,13 @@ func checkedIntrospection(receiver ReceiverSettings, issuer string, settings OAu
 		introspection.AssertionAudience = issuer
 	}
 	return introspection, nil
+}
+
+// forMessages are URLs as a message may have them, see ssf.TextForMessage.
+func forMessages(urls []string) []string {
+	shown := make([]string, 0, len(urls))
+	for _, text := range urls {
+		shown = append(shown, ssf.TextForMessage(text))
+	}
+	return shown
 }

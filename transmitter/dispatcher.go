@@ -506,7 +506,7 @@ func (d *Dispatcher) settle(ctx context.Context, queuedFor *EventStream) {
 	if err != nil {
 		// the SET is published: the publisher is not told of a store that is away for a
 		// moment, as publishing again would find the SET and look no further
-		d.log.Warn("Could not see what became of a stream after a SET was queued for it, which is tried again", "stream", queuedFor.StreamID(), "error", err)
+		d.log.Warn("Could not see what became of a stream after a SET was queued for it, which is tried again", "stream", queuedFor.StreamID(), "error", reasonOf(err))
 	}
 	d.reconcileLater(queuedFor, true)
 }
@@ -588,7 +588,7 @@ func (d *Dispatcher) reconcileUnsettled() {
 			}
 			if err != nil {
 				// the store is away: tried again
-				d.log.Warn("Could not see what waits for a stream", "stream", stream.StreamID(), "error", err)
+				d.log.Warn("Could not see what waits for a stream", "stream", stream.StreamID(), "error", reasonOf(err))
 			}
 			if done {
 				d.mu.Lock()

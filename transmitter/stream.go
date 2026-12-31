@@ -494,12 +494,17 @@ func (p PushEndpointPolicy) And(next PushEndpointPolicy) PushEndpointPolicy {
 	}
 }
 
-// StandardPushEndpointPolicy is the rule of the library: nothing but https (RFC 8935, section
-// 5.1), unless the settings name http URLs the transmitter pushes to
+// StandardPushEndpointPolicy is the rule of the library: no user information, nothing but
+// https (RFC 8935, section 5.1), unless the settings name http URLs the transmitter pushes to
 // (Settings.AllowsPushEndpoint), and of those URLs the ones the registration of the receiver
 // allows (ReceiverRegistration.AllowsPushEndpoint), which is every one if it names none.
 func StandardPushEndpointPolicy() PushEndpointPolicy {
 	return func(_ context.Context, endpoint *url.URL, of PushEndpointContext) string {
+		if ssf.HasUserInfo(endpoint) {
+			// nothing of SSF needs it, RFC 9110, section 4.2.4 deprecates it, and a password
+			// in a URL ends up where URLs do: in the stream that is stored, and in a log
+			return "delivery.endpoint_url must not have user information"
+		}
 		if !of.Settings.AllowsPushEndpoint(endpoint) {
 			return "delivery.endpoint_url must be an https URL"
 		}

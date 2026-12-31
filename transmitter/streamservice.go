@@ -312,7 +312,8 @@ func (s *StreamService) forget(ctx context.Context, of SecretContext, reference 
 		return
 	}
 	if err := s.options.SecretStore.Delete(context.WithoutCancel(ctx), of, reference); err != nil {
-		s.log.Warn("Could not remove the secret of a stream", "stream", of.StreamID, "receiver", of.Receiver, "error", err)
+		// by its type: what a secret store says may name where it keeps the secrets
+		s.log.Warn("Could not remove the secret of a stream", "stream", of.StreamID, "receiver", of.Receiver, "error", typeOf(err))
 	}
 }
 
@@ -454,7 +455,7 @@ func (s *StreamService) verifyAfterCreation(ctx context.Context, stream *EventSt
 	jti, err := s.dispatcher.Dispatch(ctx, stream, verification.EventType(), ssf.Opaque(stream.StreamID()), verification.Payload(),
 		s.settings.VerifyStreamAfterCreationDelay)
 	if err != nil {
-		s.log.Warn("SsfStreamVerification: not sent to the new stream", "stream", stream.StreamID(), "error", err)
+		s.log.Warn("SsfStreamVerification: not sent to the new stream", "stream", stream.StreamID(), "error", reasonOf(err))
 		return
 	}
 	s.log.Debug("SsfStreamVerification: queued for the new stream", "stream", stream.StreamID(), "jti", jti)

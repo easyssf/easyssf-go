@@ -437,7 +437,10 @@ type PushResult struct {
 	// Error is the err of the receiver (RFC 8935, section 2.4) or what went wrong, "" if the
 	// SET was accepted.
 	Error string
-	// Description is the description of the receiver, may be "".
+	// Description is what a SETPusher of the application has to say besides the error code,
+	// may be "". HTTPSETPusher leaves it empty: the description of a receiver is text of the
+	// receiver, which may quote the push endpoint with its query or the header of the push,
+	// and the result is kept with the entry of the outbox.
 	Description string
 	// RetryAfter is, for a push that failed, how long the receiver asks to wait before the
 	// next one (Retry-After, RFC 9110, section 10.2.3); AsksToWait says whether it did.
@@ -493,7 +496,8 @@ func (p *HTTPSETPusher) Push(ctx context.Context, push PushRequest) PushResult {
 	defer cancel()
 	request, err := http.NewRequestWithContext(ctx, http.MethodPost, push.Endpoint.String(), strings.NewReader(push.EncodedSET))
 	if err != nil {
-		return PushResult{Outcome: PushFailed, Error: err.Error()}
+		// what http.NewRequest says quotes the endpoint
+		return PushResult{Outcome: PushFailed, Error: "the request could not be made: " + reasonOf(err)}
 	}
 	request.Header.Set("Content-Type", ssf.SETMediaType)
 	request.Header.Set("Accept", "application/json")
@@ -507,15 +511,13 @@ func (p *HTTPSETPusher) Push(ctx context.Context, push PushRequest) PushResult {
 	response, err := authorizer(ctx, request, PushContext{Issuer: push.Issuer, Receiver: push.Receiver, StreamID: push.StreamID,
 		AuthorizationHeader: push.AuthorizationHeader, TraceHeaders: push.TraceHeaders, registration: push.Registration}, p.client)
 	if err == nil && response == nil {
-		err = errors.New("the push was not sent")
+		err = said(nil, "the push was not sent")
 	}
 	if err != nil {
-		// without the URL, which may hold a secret in its query
-		var failed *url.Error
-		if errors.As(err, &failed) {
-			err = failed.Err
-		}
-		return PushResult{Outcome: PushFailed, Error: err.Error()}
+		// kept with the entry of the outbox: the error of an HTTP client, or of a
+		// PushAuthorizer of the application, may name the push endpoint with its query, and is
+		// named by its type. An authorizer that has something to say returns an *ssf.HTTPError
+		return PushResult{Outcome: PushFailed, Error: reasonOf(err)}
 	}
 	defer response.Body.Close()
 	body, _ := io.ReadAll(io.LimitReader(response.Body, 64<<10))
@@ -528,11 +530,13 @@ func (p *HTTPSETPusher) Push(ctx context.Context, push PushRequest) PushResult {
 		// anything else says nothing about the SET
 		var refusal map[string]any
 		_ = json.Unmarshal(body, &refusal)
+		// kept with the entry of the outbox: the error code if it is one that is known, and
+		// not the description, which is text of the receiver and may quote the push endpoint
+		// with its query or the header of the push
 		result := PushResult{Outcome: PushRefused, Status: status, Error: ssf.ErrorCodeInvalidRequest}
-		if code, ok := refusal["err"].(string); ok {
+		if code := ssf.KnownErrorCode(refusal[ssf.ErrorErr]); code != "" {
 			result.Error = code
 		}
-		result.Description, _ = refusal["description"].(string)
 		return result
 	}
 	result := PushResult{Outcome: PushFailed, Status: status, Error: "HTTP " + strconv.Itoa(status)}
@@ -685,7 +689,7 @@ func (h *PushDeliveryHandler) Prepare(ctx context.Context, entry OutboxEntry) (O
 				// whether the endpoint is one to push to could not be told: not pushed, and
 				// not given up for it either
 				metrics.Pushed(entry.Issuer, stream.Receiver, PushRetry, 0)
-				return Retry("whether the push endpoint is allowed could not be told: " + err.Error())
+				return Retry("whether the push endpoint is allowed could not be told: " + reasonOf(err))
 			}
 			if refusal != "" {
 				metrics.Pushed(entry.Issuer, stream.Receiver, PushNotAllowed, 0)
@@ -702,7 +706,9 @@ func (h *PushDeliveryHandler) Prepare(ctx context.Context, entry OutboxEntry) (O
 				// where secrets are kept may be away for a moment; never pushed without the
 				// header the receiver asked for
 				metrics.Pushed(entry.Issuer, stream.Receiver, PushRetry, 0)
-				return Retry("the authorization of the push could not be had: " + err.Error())
+				// by its type, whatever the type: a vault that is away may name its URL with a
+				// token, and the result is the last error of the entry
+				return Retry("the authorization of the push could not be had: " + typeOf(err))
 			}
 			if resolved == "" {
 				metrics.Pushed(entry.Issuer, stream.Receiver, PushRetry, 0)
@@ -721,7 +727,7 @@ func (h *PushDeliveryHandler) Prepare(ctx context.Context, entry OutboxEntry) (O
 			registration, err := request.Registration(ctx)
 			if err != nil {
 				metrics.Pushed(entry.Issuer, stream.Receiver, PushRetry, 0)
-				return Retry("the registration of the receiver could not be read: " + err.Error())
+				return Retry("the registration of the receiver could not be read: " + reasonOf(err))
 			}
 			propagates = registration != nil && registration.TracePropagation
 		}

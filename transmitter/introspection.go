@@ -157,7 +157,7 @@ func (s *IntrospectedTokens) activeClaims(ctx context.Context, token string) ssf
 	}
 	claims, err := s.introspector.Introspect(ctx, token)
 	if err != nil {
-		orDiscard(s.Log).Warn("Could not introspect an access token", "issuer", s.issuer, "error", err)
+		orDiscard(s.Log).Warn("Could not introspect an access token", "issuer", ssf.TextForMessage(s.issuer), "error", reasonOf(err))
 		return nil
 	}
 	if active, _ := claims["active"].(bool); claims == nil || !active {
@@ -297,7 +297,7 @@ func (i *HTTPTokenIntrospector) Introspect(ctx context.Context, token string) (s
 	case ClientSecretJWT:
 		assertion, err := i.assertion()
 		if err != nil {
-			return nil, fmt.Errorf("the client assertion for %s could not be signed: %w", i.uri, err)
+			return nil, said(err, "the client assertion for %s could not be signed", ssf.TextForMessage(i.uri))
 		}
 		form += "&client_assertion_type=" + url.QueryEscape(jwtBearerAssertion) + "&client_assertion=" + url.QueryEscape(assertion)
 	default:
@@ -306,7 +306,8 @@ func (i *HTTPTokenIntrospector) Introspect(ctx context.Context, token string) (s
 	}
 	request, err := http.NewRequestWithContext(ctx, http.MethodPost, i.uri, strings.NewReader(form))
 	if err != nil {
-		return nil, err
+		// what http.NewRequest says quotes the URL
+		return nil, said(err, "the request to the introspection endpoint %s could not be made", ssf.TextForMessage(i.uri))
 	}
 	request.Header.Set("Accept", "application/json")
 	request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
@@ -315,14 +316,14 @@ func (i *HTTPTokenIntrospector) Introspect(ctx context.Context, token string) (s
 	}
 	status, body, err := readFrom(ctx, i.options.Client, request)
 	if err != nil {
-		return nil, fmt.Errorf("the introspection endpoint %s did not answer: %w", i.uri, err)
+		return nil, said(err, "the introspection endpoint %s did not answer", ssf.TextForMessage(i.uri))
 	}
 	if status != http.StatusOK {
-		return nil, fmt.Errorf("the introspection endpoint %s answered with status %d", i.uri, status)
+		return nil, said(nil, "the introspection endpoint %s answered with status %d", ssf.TextForMessage(i.uri), status)
 	}
 	claims, err := ssf.ParseClaims(body)
 	if err != nil || claims == nil {
-		return nil, fmt.Errorf("the introspection endpoint %s did not answer with JSON", i.uri)
+		return nil, said(nil, "the introspection endpoint %s did not answer with JSON", ssf.TextForMessage(i.uri))
 	}
 	return claims, nil
 }

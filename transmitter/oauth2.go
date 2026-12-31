@@ -103,7 +103,7 @@ func (s OAuth2Settings) Validate() error {
 	}
 	for _, pattern := range s.InsecureURLPatterns {
 		if pushEndpointPatternScheme(pattern) != "http" {
-			return errors.New("a pattern for insecure URLs is one for http URLs: " + pattern)
+			return errors.New("a pattern for insecure URLs is one for http URLs: " + ssf.TextForMessage(pattern))
 		}
 	}
 	return nil
@@ -115,7 +115,9 @@ func (s OAuth2Settings) Validate() error {
 // section 6.1), so it has to be an https URL. An http URL is called if it is one of a loopback
 // address, or fits one of the InsecureURLPatterns, which is for development.
 func (s OAuth2Settings) AllowsURL(target *url.URL) bool {
-	if target == nil || target.Hostname() == "" {
+	// no user information: a client authenticates to an authorization server with its
+	// credentials, not with a password in a URL
+	if target == nil || target.Hostname() == "" || ssf.HasUserInfo(target) {
 		return false
 	}
 	if strings.EqualFold(target.Scheme, "https") {
@@ -217,7 +219,7 @@ func (a *AccessTokenAuthenticator) Authenticate(ctx context.Context, request Aut
 	accessToken, err := a.source.AccessToken(ctx, token, request)
 	if err != nil {
 		// nobody is let in on an answer that did not come
-		orDiscard(a.Log).Warn("Could not look at an access token", "transmitter", request.Issuer, "error", err)
+		orDiscard(a.Log).Warn("Could not look at an access token", "transmitter", ssf.TextForMessage(request.Issuer), "error", reasonOf(err))
 		return RejectedCredentials(), nil
 	}
 	if accessToken == nil || accessToken.ClientID == "" || (a.settings.ClientCredentialsOnly && !accessToken.OfTheClient) ||
@@ -234,7 +236,7 @@ func (a *AccessTokenAuthenticator) Authenticate(ctx context.Context, request Aut
 	registration, err := a.registration(ctx, accessToken, request)
 	if err != nil {
 		// nobody is let in on an answer that did not come
-		orDiscard(a.Log).Warn("Could not read the registration of a receiver", "transmitter", request.Issuer, "error", err)
+		orDiscard(a.Log).Warn("Could not read the registration of a receiver", "transmitter", ssf.TextForMessage(request.Issuer), "error", reasonOf(err))
 		return RejectedCredentials(), nil
 	}
 	if registration == nil {
@@ -542,7 +544,7 @@ func (s *IssuerTokens) verifier(ctx context.Context, issuer string) AccessTokenV
 		// its metadata could not be read: nobody of it is let in, and it is not asked again
 		// for a moment
 		entry.failed, entry.failedAt = true, now()
-		orDiscard(s.Log).Warn("Could not make what verifies the access tokens of an issuer", "issuer", issuer, "error", err)
+		orDiscard(s.Log).Warn("Could not make what verifies the access tokens of an issuer", "issuer", ssf.TextForMessage(issuer), "error", reasonOf(err))
 		return nil
 	}
 	entry.failed, entry.verifier = false, verifier
@@ -564,7 +566,7 @@ func (s *IssuerTokens) AccessToken(ctx context.Context, token string, request Au
 	if err != nil {
 		// this token is refused and no other: a token is what anybody can send, and what one
 		// of them brings about must not keep the receivers of its issuer out
-		orDiscard(s.Log).Warn("Could not verify an access token", "issuer", issuer, "error", err)
+		orDiscard(s.Log).Warn("Could not verify an access token", "issuer", ssf.TextForMessage(issuer), "error", reasonOf(err))
 		return nil, nil
 	}
 	// the issuer is checked here as well, whatever the verifier made of it

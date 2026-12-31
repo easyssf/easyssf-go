@@ -820,3 +820,27 @@ func TestRegistrationIsStoredAsTheJavaLibraryStoresIt(t *testing.T) {
 		}
 	})
 }
+
+// A push endpoint with user information was taken before it was refused. A stream that was
+// kept with one must not keep the streams of its issuer from being read, or no event of the
+// issuer is dispatched.
+func TestStreamOfBeforeUserInformationWasRefusedDoesNotKeepTheOthersFromBeingRead(t *testing.T) {
+	each(t, func(t *testing.T, db database) {
+		store := sqlstore.NewStreamStore(db.ops, prefix)
+		must(t, store.Save(ctx, stream(t, issuer, "legacy", "alice")))
+		must(t, store.Save(ctx, stream(t, issuer, "s2", "bob")))
+		changed, err := db.ops.Update(ctx, "UPDATE "+sqlstore.StreamTable(prefix)+" SET REQUEST = ? WHERE STREAM_ID = ?",
+			`{"delivery":{"method":"`+ssf.PushURI+`","endpoint_url":"https://user:pw0rd@receiver.example/push"}}`, "legacy")
+		if err != nil || changed != 1 {
+			t.Fatalf("%d %v", changed, err)
+		}
+		all, err := store.FindAll(ctx, issuer)
+		if err != nil || len(all) != 2 {
+			t.Fatalf("%v %v", all, err)
+		}
+		legacy, err := store.Find(ctx, issuer, "legacy")
+		if err != nil || legacy == nil || legacy.Request.Delivery() == nil || legacy.Request.Delivery().EndpointURL() != nil {
+			t.Fatalf("%v %v", legacy, err)
+		}
+	})
+}

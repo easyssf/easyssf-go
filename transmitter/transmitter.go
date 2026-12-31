@@ -251,7 +251,7 @@ func New(settings Settings, signer SETSigner, options Options) (*Transmitter, er
 				if err != nil {
 					// nothing is pushed for a receiver nothing can be said of, and nothing is
 					// given up for a store that is away
-					return "", fmt.Errorf("the registration of the receiver could not be read: %w", err)
+					return "", said(err, "the registration of the receiver could not be read")
 				}
 				return policy(ctx, endpoint, PushEndpointContext{Settings: settings, Receiver: stream.Receiver, Registration: registration}), nil
 			}})
@@ -441,7 +441,7 @@ func (t *Transmitter) Start(ctx context.Context) {
 		t.outbox.Start()
 	}
 	if err := t.dispatcher.ReconcileStreams(ctx); err != nil {
-		t.log.Warn("Could not read the streams to see what waits for them", "transmitter", t.settings.Issuer, "error", err)
+		t.log.Warn("Could not read the streams to see what waits for them", "transmitter", t.settings.Issuer, "error", reasonOf(err))
 	}
 	// for all receivers, or for one that is registered with a timeout of its own; a receiver
 	// that is registered later starts the look when its stream is used

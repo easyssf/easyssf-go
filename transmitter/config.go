@@ -404,7 +404,8 @@ func (f *failures) receiver(err error) {
 		}
 	}
 	if refused.Value != "" {
-		f.add(key, "%s (value: '%s')", refused.Message, refused.Value)
+		// a URL without query, fragment and user information, which may hold a secret
+		f.add(key, "%s (value: '%s')", refused.Message, ssf.TextForMessage(refused.Value))
 		return
 	}
 	f.add(key, "%s", refused.Message)
@@ -476,7 +477,7 @@ func (c Config) Settings() (Settings, error) {
 func (c Config) settings(found *failures) Settings {
 	settings := NewSettings(c.Issuer)
 	if err := settings.Validate(); err != nil {
-		found.add("issuer", "%v (value: '%s')", err, c.Issuer)
+		found.add("issuer", "%v (value: '%s')", err, ssf.TextForMessage(c.Issuer))
 	}
 	if len(c.EventsSupported) > 0 {
 		uris, wrong := eventTypesNamed(c.EventsSupported)
