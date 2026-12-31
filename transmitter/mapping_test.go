@@ -426,3 +426,17 @@ func TestOriginStandsForWhatIsUnderItWhereTheConfigurationSaysSo(t *testing.T) {
 		t.Fatalf("%v %v", jtis, err)
 	}
 }
+
+// Keycloak names all sessions of a user with a session member that is no session
+// (ssf.AllSessions): the subject is resolved to its user, and matched by that.
+func TestEventAboutAllSessionsOfAUserIsPublishedAsOneAboutTheUser(t *testing.T) {
+	f := newFixture(t)
+	id := f.createStream(nil)
+	subject := ssf.Complex(ssf.IssSub(issuer, "alice"), ssf.Opaque(ssf.AllSessions))
+	jtis, err := f.transmitter.Publish(ctx, sessionRevoked(t), subject)
+	must(t, err)
+	sets, _ := f.poll(id, nil)
+	if len(jtis) != 1 || sets[jtis[0]] == "" {
+		t.Fatal("expected a SET for all of the user's sessions")
+	}
+}

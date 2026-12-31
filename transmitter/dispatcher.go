@@ -683,13 +683,24 @@ func MatchingSubjects(subject *ssf.Subject) []ssf.Claims {
 	if !subject.IsComplex() {
 		return matching
 	}
-	names := subject.MemberNames()
+	// the members the subject is resolved to, and not the names of what was written: for all
+	// sessions of a user (ssf.AllSessions) the session is no member, and a member that is no
+	// subject identifier is none either
+	var names []string
+	members := map[string]ssf.Claims{}
+	subject.Members(func(name string, identifier *ssf.SubjectIdentifier) bool {
+		if identifier != nil {
+			names = append(names, name)
+			members[name] = identifier.Claims()
+		}
+		return true
+	})
 	for combination := 1; combination < 1<<len(names); combination++ {
 		chosen := map[string]ssf.Claims{}
 		var only ssf.Claims
 		for index, name := range names {
 			if combination&(1<<index) != 0 {
-				only = subject.Member(name).Claims()
+				only = members[name]
 				chosen[name] = only
 			}
 		}
