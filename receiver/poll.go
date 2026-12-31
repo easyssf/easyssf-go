@@ -212,17 +212,26 @@ func DefaultPollerOptions() PollerOptions {
 	}
 }
 
-// PollError says that a poll request failed.
+// PollError says that a poll request failed. Its message does not name the poll endpoint, which
+// is a URL of the transmitter and may hold a token, and says of the cause what may be said of
+// it: the message of an error of easyssf, and the type of any other.
 type PollError struct {
 	Message string
 	Cause   error
+	// own says that the poller made the error, see reasonOf
+	own bool
 }
 
 func (e *PollError) Error() string {
-	if e.Cause != nil {
+	if e.Cause != nil && !e.own {
 		return e.Message + ": " + e.Cause.Error()
 	}
 	return e.Message
+}
+
+// pollFailed is a PollError in the words of the poller, with what may be said of its cause.
+func pollFailed(cause error, format string, args ...any) error {
+	return &PollError{Message: withReason(fmt.Sprintf(format, args...), cause), Cause: cause, own: true}
 }
 
 // Unwrap is the cause.
@@ -519,8 +528,9 @@ func (p *Poller) record(ctx context.Context, key string, ack PendingAck) (settle
 		}
 		dropped := p.unstored[other]
 		p.unstored = append(p.unstored[:other], p.unstored[other+1:]...)
-		p.log.Warn("Not reporting polled SET to a transmitter that is not the one polled now, which will deliver it again: too many SETs with a jti the store does not keep wait to be reported",
-			"jti", abbreviate(dropped.ack.JTI), "waitingFor", dropped.key, "polled", key, "limit", maxUnstoredAcks)
+		// the keys are not named: a key may be the poll endpoint of a transmitter
+		p.log.Warn("Not reporting polled SET to the transmitter it came from, which is not the one polled now and will deliver it again: too many SETs with a jti the store does not keep wait to be reported",
+			"jti", abbreviate(dropped.ack.JTI), "limit", maxUnstoredAcks)
 	}
 	p.unstored = append(p.unstored, unstoredAck{key: key, ack: ack})
 	return true, nil
@@ -633,7 +643,7 @@ func (p *Poller) run(ctx context.Context, done chan struct{}) {
 		pause := options.Interval
 		switch {
 		case err != nil:
-			p.log.Warn("Could not poll the SSF transmitter", "error", err)
+			p.log.Warn("Could not poll the SSF transmitter", "error", reasonOf(err))
 		case result.endpointUnknown:
 			// the stream is still being registered: look again soon
 			pause = min(options.EndpointRetry, options.Interval)
@@ -694,7 +704,10 @@ func (p *Poller) poll(ctx context.Context, hold bool) (pollResult, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if err != nil {
-		p.lastPollError = err.Error()
+		// shown by health checks: what the poller says itself, and the type of anything else. A
+		// store of the application is asked under a key that may be the poll endpoint, and may
+		// name that key in what it returns
+		p.lastPollError = reasonOf(err)
 	} else {
 		p.lastSuccessfulPollAt = p.options.Clock()
 		// the poll itself succeeded; a SET that could not be processed for a reason nobody
@@ -781,12 +794,14 @@ func (p *Poller) process(ctx context.Context, key, jti, encodedSET string) (sett
 		p.log.Debug("Not acknowledging polled SET, another instance is handling it", "jti", abbreviate(jti))
 	default:
 		// not acknowledged, the transmitter delivers the SET again
-		p.log.Warn("Could not process polled SET", "jti", abbreviate(jti), "error", err)
+		// by its type unless easyssf said it: a store of the application is asked under a key
+		// that may be the poll endpoint, and may name it in what it returns
+		p.log.Warn("Could not process polled SET", "jti", abbreviate(jti), "error", reasonOf(err))
 		var handling *HandlingError
 		if !errors.As(err, &handling) && !IsTransmitterUnavailable(err) {
 			// a handler that failed was logged and is expected to recover; a store that fails
 			// is not
-			failure = fmt.Sprintf("Could not process SET %s: %v", abbreviate(jti), err)
+			failure = fmt.Sprintf("Could not process SET %s: %s", abbreviate(jti), reasonOf(err))
 		}
 	}
 	if ack == nil {
@@ -794,8 +809,9 @@ func (p *Poller) process(ctx context.Context, key, jti, encodedSET string) (sett
 	}
 	settled, err = p.record(ctx, key, *ack)
 	if err != nil {
-		p.log.Warn("Could not record the acknowledgement of the polled SET", "jti", abbreviate(jti), "error", err)
-		return false, fmt.Sprintf("Could not record the acknowledgement of SET %s: %v", abbreviate(jti), err)
+		// what the store of acknowledgements returns is no word of the processor
+		p.log.Warn("Could not record the acknowledgement of the polled SET", "jti", abbreviate(jti), "error", reasonOf(err))
+		return false, fmt.Sprintf("Could not record the acknowledgement of SET %s: %s", abbreviate(jti), reasonOf(err))
 	}
 	p.reportPending(ctx, key)
 	return settled, ""
@@ -815,7 +831,9 @@ func (p *Poller) request(ctx context.Context, endpoint *url.URL, key string, max
 	// the endpoint of a registered stream comes from the transmitter and may change: checked
 	// like a configured one, the receiver's token must not go to http
 	if err := options.Policy.CheckEndpoint(endpoint, "the poll endpoint of the SSF stream"); err != nil {
-		return nil, err
+		// what the policy says, which never names the URL: said by the poller, so that it is
+		// what the log and the health show
+		return nil, &PollError{Message: err.Error(), Cause: err, own: true}
 	}
 	// what the poller keeps itself first, as a restart loses it; both count for the batch
 	unstored := p.unstoredAcks(key, options.MaxAckBatch)
@@ -824,7 +842,7 @@ func (p *Poller) request(ctx context.Context, endpoint *url.URL, key string, max
 		var err error
 		pending, err = options.AckStore.Pending(ctx, key, options.MaxAckBatch-len(unstored))
 		if err != nil {
-			return nil, &PollError{Message: "Could not read the pending acknowledgements", Cause: err}
+			return nil, pollFailed(err, "Could not read the pending acknowledgements")
 		}
 	}
 	jsonBody := pollRequestBody(maxEvents, returnImmediately, append(append([]PendingAck{}, unstored...), pending...))
@@ -837,17 +855,20 @@ func (p *Poller) request(ctx context.Context, endpoint *url.URL, key string, max
 	response, err := exchange(WithEndpoint(ctx, EndpointPoll), p.client, p.authorizer, p.options.Policy, RetryOptions{}, timeout, options.MaxResponseSize, http.MethodPost, endpoint, jsonBody)
 	if err != nil {
 		options.Metrics.PollCompleted(options.Transmitter, time.Since(started), false)
-		return nil, &PollError{Message: fmt.Sprintf("Poll request to %s failed", endpoint), Cause: err}
+		// without the endpoint, which is a URL of the transmitter and may hold a token. A token
+		// provider of the application is named by the type of its error, the one of easyssf
+		// says what went wrong at the token endpoint
+		return nil, pollFailed(err, "Poll request failed")
 	}
 	if !response.successful() {
 		options.Metrics.PollCompleted(options.Transmitter, time.Since(started), false)
 		p.pauseIfAsked(response)
-		return nil, &PollError{Message: fmt.Sprintf("Poll request to %s failed with status %d", endpoint, response.status)}
+		return nil, pollFailed(nil, "Poll request failed with status %d", response.status)
 	}
 	parsed, err := p.pollResponse(response.body)
 	if err != nil {
 		options.Metrics.PollCompleted(options.Transmitter, time.Since(started), false)
-		return nil, &PollError{Message: fmt.Sprintf("Poll request to %s failed: %v", endpoint, err)}
+		return nil, pollFailed(err, "Poll request failed")
 	}
 	// only a poll response tells that the transmitter took the acknowledgements: after any other
 	// answer they stay pending and are sent again, which does no harm
@@ -858,7 +879,7 @@ func (p *Poller) request(ctx context.Context, endpoint *url.URL, key string, max
 			jtis = append(jtis, ack.JTI)
 		}
 		if err := options.AckStore.Remove(ctx, key, jtis); err != nil {
-			p.log.Warn("Could not remove the delivered acknowledgements", "error", err)
+			p.log.Warn("Could not remove the delivered acknowledgements", "error", reasonOf(err))
 		}
 	}
 	if len(pending)+len(unstored) > 0 {
@@ -888,16 +909,16 @@ func (p *Poller) pollResponseClaims(body []byte) (ssf.Claims, error) {
 	if !empty {
 		response, _ = ssf.ParseClaims(body)
 		if response == nil {
-			return nil, errors.New("the response is not a JSON object (RFC 8936, section 2.3)")
+			return nil, said(nil, "the response is not a JSON object (RFC 8936, section 2.3)")
 		}
 	}
 	sets, hasSets := response["sets"]
 	if empty || !hasSets {
 		if !p.options.AllowEmptyResponse {
 			if empty {
-				return nil, errors.New("the response has no body (RFC 8936, section 2.3)")
+				return nil, said(nil, "the response has no body (RFC 8936, section 2.3)")
 			}
-			return nil, errors.New("the response has no 'sets' member (RFC 8936, section 2.3)")
+			return nil, said(nil, "the response has no 'sets' member (RFC 8936, section 2.3)")
 		}
 		if p.emptyResponseSeen.CompareAndSwap(false, true) {
 			what := "without a 'sets' member"
@@ -913,7 +934,7 @@ func (p *Poller) pollResponseClaims(body []byte) (ssf.Claims, error) {
 		return response, nil
 	}
 	if _, ok := sets.(map[string]any); !ok {
-		return nil, errors.New("the 'sets' member of the response is not a JSON object (RFC 8936, section 2.3)")
+		return nil, said(nil, "the 'sets' member of the response is not a JSON object (RFC 8936, section 2.3)")
 	}
 	return response, nil
 }
@@ -947,7 +968,7 @@ func (p *Poller) flushAcks(ctx context.Context) {
 	}
 	for pending > 0 && ctx.Err() == nil {
 		if _, err := p.request(ctx, endpoint, key, 0, true); err != nil {
-			p.log.Debug("Could not acknowledge the pending SETs before stopping, they are sent with the next poll", "error", err)
+			p.log.Debug("Could not acknowledge the pending SETs before stopping, they are sent with the next poll", "error", reasonOf(err))
 			return
 		}
 		left, err := p.pendingAckCount(ctx, key)

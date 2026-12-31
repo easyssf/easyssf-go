@@ -3,6 +3,7 @@ package receiver
 import (
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/easyssf/easyssf-go/ssf"
@@ -35,7 +36,7 @@ const (
 	// that does not take an event type or a subject from a transmitter.
 	AccessDenied ErrorCode = ssf.ErrorCodeAccessDenied
 	// InvalidState: the state of a verification event is not the expected one.
-	InvalidState ErrorCode = "invalid_state"
+	InvalidState ErrorCode = ssf.ErrorCodeInvalidState
 )
 
 // RejectedError says that a SET is invalid; the transmitter must not deliver it again. It
@@ -69,10 +70,13 @@ func RejectionOf(err error) *RejectedError {
 type TransmitterUnavailableError struct {
 	Message string
 	Cause   error
+	// own says that easyssf made the error and wrote its message, which then says of the cause
+	// what may be said of it, see reasonOf
+	own bool
 }
 
 func (e *TransmitterUnavailableError) Error() string {
-	if e.Cause != nil {
+	if e.Cause != nil && !e.own {
 		return e.Message + ": " + e.Cause.Error()
 	}
 	return e.Message
@@ -81,9 +85,89 @@ func (e *TransmitterUnavailableError) Error() string {
 // Unwrap is the cause.
 func (e *TransmitterUnavailableError) Unwrap() error { return e.Cause }
 
-// Unavailable is an unavailability with a message and an optional cause.
+// Unavailable is an unavailability with a message and an optional cause, for a Verifier, a
+// TokenProvider or a JWKSetSource of an application. What it says are the words of the
+// application: where the receiver stores or shows why something failed, the health of a poll
+// for instance, such an error is named by its type, as every error that is not one of easyssf.
 func Unavailable(cause error, format string, args ...any) error {
 	return &TransmitterUnavailableError{Message: fmt.Sprintf(format, args...), Cause: cause}
+}
+
+// unavailable is an unavailability in the words of easyssf: its message ends with what may be
+// said of the cause, the message of an error of easyssf and the type of any other.
+func unavailable(cause error, format string, args ...any) error {
+	return &TransmitterUnavailableError{Message: withReason(fmt.Sprintf(format, args...), cause), Cause: cause, own: true}
+}
+
+// ownError is an error easyssf made and wrote the message of, which names no URL of the other
+// side and quotes no text of somebody else: what reasonOf shows.
+type ownError struct {
+	message string
+	cause   error
+}
+
+func (e *ownError) Error() string { return e.message }
+
+func (e *ownError) Unwrap() error { return e.cause }
+
+// said is an error in the words of easyssf, with what may be said of its cause, if any.
+func said(cause error, format string, args ...any) error {
+	return &ownError{message: withReason(fmt.Sprintf(format, args...), cause), cause: cause}
+}
+
+func withReason(message string, cause error) string {
+	if cause == nil {
+		return message
+	}
+	return message + ": " + reasonOf(cause)
+}
+
+// reasonOf is what an error has to say in a message that is stored or shown: the last error of
+// a poll or of a stream registration, which the health of an application shows, and a line of
+// the log (SsfUris.reasonOf in Java). An error easyssf made says it with its message, which
+// names no URL of the other side. Any other one is named by its type and no more: what a
+// store, a handler, a token provider or an HTTP client of the application says is text of
+// somebody else, which may quote a URL with a token in its query, and what such a text holds
+// cannot be told for certain.
+//
+// Java tells by the stack trace who made an exception of easyssf; a Go error has none, so the
+// errors of this package carry a mark that only this package sets. An error an application
+// makes of an exported type, with Unavailable for instance, has it not.
+func reasonOf(err error) string {
+	switch own := err.(type) { //nolint:errorlint // the error itself: what wraps it are the words of somebody else
+	case *ownError:
+		return own.message
+	case *TransmitterUnavailableError:
+		if own.own {
+			return own.Message
+		}
+	case *StreamError:
+		if own.own {
+			return own.Message
+		}
+	case *PollError:
+		if own.own {
+			return own.Message
+		}
+	case *IssuerMismatchError:
+		return own.Error()
+	case *StoreError:
+		return "the dedup store failed: " + reasonOf(own.Cause)
+	case joinedErrors:
+		reasons := make([]string, 0, len(own))
+		for _, one := range own {
+			reasons = append(reasons, reasonOf(one))
+		}
+		return strings.Join(reasons, "; ")
+	case *HandlingError:
+		return fmt.Sprintf("%d handler(s) failed for the SET, the first with: %s", own.Failed, reasonOf(own.First))
+	case nil:
+		return "unknown"
+	}
+	if err == ErrInProgress || err == ErrRegistrationSuperseded || err == ErrResponseTooLarge { //nolint:errorlint // the error itself
+		return err.Error()
+	}
+	return ssf.ReasonOf(err)
 }
 
 // IsTransmitterUnavailable reports whether err says the transmitter was unavailable.

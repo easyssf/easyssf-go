@@ -11,15 +11,19 @@ import (
 	"crypto/sha512"
 	"encoding/base64"
 	"encoding/json"
-	"github.com/easyssf/easyssf-go/ssf/signing"
+	"errors"
 	"log/slog"
+	"net/http"
 	"net/url"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/go-jose/go-jose/v4"
+
+	"github.com/easyssf/easyssf-go/ssf/signing"
 
 	"github.com/easyssf/easyssf-go/receiver"
 	"github.com/easyssf/easyssf-go/ssf"
@@ -569,5 +573,79 @@ func TestKnowsItsIssuerOnly(t *testing.T) {
 	routing := receiver.NewIssuerRoutingVerifier(map[string]receiver.Verifier{transmitter.Issuer(): v})
 	if !routing.KnowsIssuer(transmitter.Issuer()) || routing.KnowsIssuer("https://other.example") || routing.KnowsIssuer("") {
 		t.Fatal("the issuers it routes to")
+	}
+}
+
+// A transport of the application that fails says whatever it says. That is a JWK Set that
+// could not be had, which says nothing about the SET, however often it is tried, and what it
+// says is no part of what the receiver logs.
+func TestJWKSTransportFailureIsReportedAsUnavailableWithoutItsWords(t *testing.T) {
+	transmitter := ssftest.New()
+	failing := &http.Client{Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+		return nil, errors.New("GET failed for " + r.URL.String())
+	})}
+	location, _ := url.Parse(jwksURL(t, transmitter).String() + "?key=receiver-secret")
+	v, err := receiver.NewJWTVerifier(transmitter.Issuer(), receiver.NewHTTPJWKSetSource(failing, location), options())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var logged strings.Builder
+	handler := receiver.NewPushHandler(receiver.NewProcessor(v, receiver.NewInMemoryJTIDedupStore(10, 0, nil), receiver.ProcessorOptions{
+		Log: slog.New(slog.NewTextHandler(&logged, &slog.HandlerOptions{Level: slog.LevelDebug}))}), "")
+	set := []byte(transmitter.Set("CaepSessionRevoked", alice(transmitter)))
+	for attempt := 0; attempt < 5; attempt++ {
+		if status := handler.Handle(ctx, "", set).Status; status != 503 {
+			t.Fatalf("attempt %d: %d", attempt, status)
+		}
+	}
+	if _, err := v.Verify(ctx, string(set)); !receiver.IsTransmitterUnavailable(err) || strings.Contains(err.Error(), "receiver-secret") ||
+		strings.Contains(err.Error(), "transmitter.example") {
+		t.Fatalf("%v", err)
+	}
+	if strings.Contains(logged.String(), "receiver-secret") || !strings.Contains(logged.String(), "could not retrieve the keys to verify the SET") {
+		t.Fatal(logged.String())
+	}
+}
+
+// A transmitter changes its key while its JWK Set cannot be read. A SET of the new key cannot
+// be verified for now, which says nothing about the SET (503). A SET of the key that is still
+// kept is verified meanwhile, and that says nothing about the JWK Set either: the SET of the
+// new key is not to be refused for good (400) when it comes again.
+func TestSETOfAKeptKeyDoesNotEndAnOutageOfTheJWKSet(t *testing.T) {
+	transmitter := ssftest.New()
+	clock := newTestClock()
+	keys := receiver.NewHTTPJWKSetSource(transmitter.Client, jwksURL(t, transmitter))
+	keys.Clock = clock.Now
+	v, err := receiver.NewJWTVerifier(transmitter.Issuer(), keys, options())
+	if err != nil {
+		t.Fatal(err)
+	}
+	handler := receiver.NewPushHandler(receiver.NewProcessor(v, receiver.NewInMemoryJTIDedupStore(10, 0, nil), receiver.ProcessorOptions{}), "")
+	rotated := ssftest.GenerateKey(2048, "rotated")
+	ofKeptKey := func() []byte { return []byte(transmitter.Set("CaepSessionRevoked", alice(transmitter))) }
+	ofNewKey := func() []byte {
+		return []byte(ssftest.Sign(rotated, ssftest.SecEventJWTType, transmitter.SetClaims("CaepSessionRevoked", alice(transmitter))))
+	}
+	first := handler.Handle(ctx, "", ofKeptKey()).Status
+	// the keys are read again for a key that is not known once the rate limit allows it
+	clock.Advance(31 * time.Second)
+	transmitter.RemoveDocument("/realms/test/protocol/openid-connect/certs")
+	statuses := []int{first, handler.Handle(ctx, "", ofNewKey()).Status, handler.Handle(ctx, "", ofKeptKey()).Status, handler.Handle(ctx, "", ofNewKey()).Status}
+	if !reflect.DeepEqual(statuses, []int{202, 503, 202, 503}) {
+		t.Fatalf("%v", statuses)
+	}
+}
+
+// The other way round: the JWK Set was read and does not have the key. That is the SET's
+// fault, also when the keys are not read again that soon.
+func TestSETOfAKeyThatIsNotInAJWKSetThatWasReadIsRefused(t *testing.T) {
+	transmitter := ssftest.New()
+	handler := receiver.NewPushHandler(receiver.NewProcessor(verifier(t, transmitter), receiver.NewInMemoryJTIDedupStore(10, 0, nil), receiver.ProcessorOptions{}), "")
+	unknown := ssftest.GenerateKey(2048, "unknown")
+	for attempt := 0; attempt < 3; attempt++ {
+		set := ssftest.Sign(unknown, ssftest.SecEventJWTType, transmitter.SetClaims("CaepSessionRevoked", alice(transmitter)))
+		if status := handler.Handle(ctx, "", []byte(set)).Status; status != 400 {
+			t.Fatalf("attempt %d: %d", attempt, status)
+		}
 	}
 }

@@ -70,8 +70,12 @@ func (p URIPolicy) CheckIssuer(issuer string) (*url.URL, error) {
 	if err != nil {
 		return nil, err
 	}
-	if u.RawQuery != "" || u.Fragment != "" {
-		return nil, fmt.Errorf("transmitter issuer must not have a query or fragment: %s", issuer)
+	if u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || u.RawFragment != "" {
+		return nil, said(nil, "transmitter issuer must not have a query or fragment")
+	}
+	if ssf.HasUserInfo(u) {
+		// an issuer names a transmitter, it is the iss of its SETs: nothing to log in with
+		return nil, said(nil, "transmitter issuer must not have user information")
 	}
 	return u, p.checkScheme(u, "transmitter issuer")
 }
@@ -83,13 +87,14 @@ func (p URIPolicy) CheckIssuer(issuer string) (*url.URL, error) {
 // whatever the http.Client's own CheckRedirect.
 func (p URIPolicy) CheckRedirect(target *http.Request, via []*http.Request) error {
 	if len(via) >= 10 {
-		return errors.New("the SSF transmitter redirected more than 10 times")
+		return said(nil, "the SSF transmitter redirected more than 10 times")
 	}
 	original := via[0].URL
 	if !SameOrigin(target.URL, original) {
-		return fmt.Errorf("the SSF transmitter redirected %s to another origin, %s, which is not followed", original, target.URL)
+		// neither URL is named: both are the transmitter's and may hold a token
+		return said(nil, "the SSF transmitter redirected to another origin, which is not followed")
 	}
-	return p.CheckEndpoint(target.URL, "the redirect target of "+original.String())
+	return p.CheckEndpoint(target.URL, "the redirect target")
 }
 
 // SameOrigin reports whether the URLs have the same scheme, host and effective port, the port
@@ -120,13 +125,23 @@ func (p URIPolicy) redirecting(client *http.Client) *http.Client {
 }
 
 // CheckEndpoint checks an endpoint of the transmitter: its metadata, JWK Set, stream management
-// or poll endpoint. description says what the endpoint is, for the message.
+// or poll endpoint. description says what the endpoint is, for the message, which never names
+// the URL: it is one of the transmitter, which may put a token into it, and the message ends up
+// in logs and in the health of an application.
 func (p URIPolicy) CheckEndpoint(u *url.URL, description string) error {
+	if u == nil {
+		return said(nil, "%s must not be nil", description)
+	}
 	if _, err := parseAbsolute(u.String(), description); err != nil {
 		return err
 	}
-	if u.Fragment != "" {
-		return fmt.Errorf("%s must not have a fragment: %s", description, u)
+	if u.Fragment != "" || u.RawFragment != "" {
+		return said(nil, "%s must not have a fragment", description)
+	}
+	if ssf.HasUserInfo(u) {
+		// nothing of SSF needs it, RFC 9110, section 4.2.4 deprecates it, and a password in a
+		// URL ends up where URLs do
+		return said(nil, "%s must not have user information", description)
 	}
 	return p.checkScheme(u, description)
 }
@@ -136,16 +151,17 @@ func (p URIPolicy) checkScheme(u *url.URL, description string) error {
 	if scheme == "https" || (scheme == "http" && (p.AllowInsecureHTTP || IsLoopback(u))) {
 		return nil
 	}
-	return fmt.Errorf("%s must use https: %s", description, u)
+	return said(nil, "%s must use https", description)
 }
 
 func parseAbsolute(value, description string) (*url.URL, error) {
 	u, err := url.Parse(value)
 	if err != nil {
-		return nil, fmt.Errorf("%s is not a valid URI: %s (%w)", description, value, err)
+		// without what url.Parse says of it, which quotes the text as it is
+		return nil, said(nil, "%s is not a valid URI", description)
 	}
 	if !u.IsAbs() || u.Host == "" {
-		return nil, fmt.Errorf("%s must be an absolute URI with a host: %s", description, value)
+		return nil, said(nil, "%s must be an absolute URI with a host", description)
 	}
 	return u, nil
 }
@@ -249,14 +265,14 @@ func (r *MetadataResolver) Resolve(ctx context.Context) (*ssf.TransmitterMetadat
 	for _, u := range r.urls {
 		metadata, err := r.fetch(ctx, u)
 		if err == nil {
-			r.log.Info("Resolved SSF transmitter metadata", "transmitter", r.issuer, "url", u.String())
+			r.log.Info("Resolved SSF transmitter metadata", "transmitter", r.issuer, "url", ssf.URLForMessage(u))
 			r.metadata = metadata
 			return metadata, nil
 		}
-		r.log.Debug("Could not resolve SSF transmitter metadata", "url", u.String(), "error", err)
-		failures = append(failures, fmt.Errorf("%s: %w", u, err))
+		r.log.Debug("Could not resolve SSF transmitter metadata", "url", ssf.URLForMessage(u), "error", reasonOf(err))
+		failures = append(failures, said(err, "%s", ssf.URLForMessage(u)))
 	}
-	return nil, &TransmitterUnavailableError{Message: "could not resolve SSF transmitter metadata", Cause: failures}
+	return nil, unavailable(failures, "could not resolve SSF transmitter metadata")
 }
 
 // joinedErrors are several errors in one line, separated by "; ", that errors.Is and errors.As
@@ -280,15 +296,17 @@ func (r *MetadataResolver) fetch(ctx context.Context, u *url.URL) (*ssf.Transmit
 	}
 	claims, err := ssf.ParseClaims(body)
 	if err != nil {
-		return nil, fmt.Errorf("the metadata is not JSON: %w", err)
+		return nil, said(err, "the metadata is not JSON")
 	}
 	if issuer := ssf.StringMember(claims, "issuer"); issuer != r.issuer {
-		return nil, fmt.Errorf("SSF transmitter metadata issuer %q does not match the configured transmitter issuer %q", issuer, r.issuer)
+		// not the issuer it names, which is text of the transmitter
+		return nil, said(nil, "the SSF transmitter metadata is of another issuer than the configured transmitter issuer %s", ssf.TextForMessage(r.issuer))
 	}
 	var jwksURI *url.URL
 	if value := ssf.StringMember(claims, "jwks_uri"); value != "" {
 		if jwksURI, err = url.Parse(value); err != nil {
-			return nil, fmt.Errorf("jwks_uri is not a valid URL: %w", err)
+			// without the text and what url.Parse says of it, which quotes the text
+			return nil, said(nil, "jwks_uri is not a valid URL")
 		}
 	}
 	metadata := ssf.NewTransmitterMetadata(r.issuer, jwksURI, claims)
@@ -318,7 +336,7 @@ func (r *MetadataResolver) checkEndpoints(metadata *ssf.TransmitterMetadata) err
 			return err
 		}
 		if IsInsecure(endpoint.url) && !IsLoopback(endpoint.url) {
-			insecure = append(insecure, endpoint.name+" "+endpoint.url.String())
+			insecure = append(insecure, endpoint.name)
 		}
 	}
 	if len(insecure) > 0 && r.policy.AllowInsecureHTTP && !r.warned {
@@ -362,7 +380,8 @@ func send(ctx context.Context, client *http.Client, authorizer Authorizer, polic
 	}
 	request, err := http.NewRequestWithContext(ctx, method, u.String(), reader)
 	if err != nil {
-		return nil, err
+		// what http.NewRequest says quotes the URL
+		return nil, said(err, "the request could not be made")
 	}
 	for name, value := range headers {
 		request.Header.Set(name, value)
@@ -375,19 +394,26 @@ func send(ctx context.Context, client *http.Client, authorizer Authorizer, polic
 	sent := request.Header.Clone()
 	response, err := client.Do(request)
 	if err != nil {
-		return nil, err
+		var refused *ownError
+		if errors.As(err, &refused) {
+			// a redirect the policy refuses, in the words of the policy
+			return nil, &ssf.HTTPError{Message: refused.message, Cause: err}
+		}
+		// by its type: the error of an http.Client quotes the URL of the request with its
+		// query, and what a transport of the application says may quote it as well
+		return nil, ssf.RequestFailed(err)
 	}
 	// closing the body ends a response that is cut off early
 	defer response.Body.Close()
 	if response.ContentLength > maxResponseSize {
-		return nil, fmt.Errorf("%w (%d bytes): %d bytes from %s", ErrResponseTooLarge, maxResponseSize, response.ContentLength, u.Redacted())
+		return nil, &ssf.HTTPError{Cause: ErrResponseTooLarge, Message: fmt.Sprintf("%v (%d bytes): it is %d bytes", ErrResponseTooLarge, maxResponseSize, response.ContentLength)}
 	}
 	data, err := io.ReadAll(io.LimitReader(response.Body, maxResponseSize+1))
 	if err != nil {
-		return nil, err
+		return nil, &ssf.HTTPError{Cause: err, Message: "the response could not be read: " + ssf.ReasonOf(err)}
 	}
 	if int64(len(data)) > maxResponseSize {
-		return nil, fmt.Errorf("%w (%d bytes): from %s", ErrResponseTooLarge, maxResponseSize, u.Redacted())
+		return nil, &ssf.HTTPError{Cause: ErrResponseTooLarge, Message: fmt.Sprintf("%v (%d bytes) and was cut off", ErrResponseTooLarge, maxResponseSize)}
 	}
 	return &httpResponse{status: response.StatusCode, header: response.Header, body: data, sent: sent}, nil
 }
@@ -401,7 +427,7 @@ func getJSON(ctx context.Context, client *http.Client, authorizer Authorizer, po
 		return nil, err
 	}
 	if !response.successful() {
-		return nil, fmt.Errorf("the transmitter answered with status %d", response.status)
+		return nil, said(nil, "the transmitter answered with status %d", response.status)
 	}
 	return response.body, nil
 }
@@ -641,20 +667,20 @@ func (p *ClientCredentialsTokenProvider) requestToken(ctx context.Context) (stri
 	}
 	response, err := send(WithEndpoint(ctx, EndpointToken), p.client, nil, p.options.Policy, p.options.Timeout, p.options.MaxResponseSize, http.MethodPost, p.tokenURL, headers, []byte(form.Encode()))
 	if err != nil {
-		return "", time.Time{}, Unavailable(err, "could not obtain an access token for the SSF transmitter from %s", p.tokenURL)
+		return "", time.Time{}, unavailable(err, "could not obtain an access token for the SSF transmitter from %s", ssf.URLForMessage(p.tokenURL))
 	}
 	if !response.successful() {
-		return "", time.Time{}, Unavailable(nil, "could not obtain an access token for the SSF transmitter from %s: the token endpoint answered with status %d", p.tokenURL, response.status)
+		return "", time.Time{}, unavailable(nil, "could not obtain an access token for the SSF transmitter from %s: the token endpoint answered with status %d", ssf.URLForMessage(p.tokenURL), response.status)
 	}
 	var body struct {
 		AccessToken string      `json:"access_token"`
 		ExpiresIn   json.Number `json:"expires_in"`
 	}
 	if err := json.Unmarshal(response.body, &body); err != nil {
-		return "", time.Time{}, Unavailable(err, "could not obtain an access token for the SSF transmitter from %s", p.tokenURL)
+		return "", time.Time{}, unavailable(err, "could not obtain an access token for the SSF transmitter from %s", ssf.URLForMessage(p.tokenURL))
 	}
 	if strings.TrimSpace(body.AccessToken) == "" {
-		return "", time.Time{}, Unavailable(nil, "the token response of %s has no access_token", p.tokenURL)
+		return "", time.Time{}, unavailable(nil, "the token response of %s has no access_token", ssf.URLForMessage(p.tokenURL))
 	}
 	expiresIn := int64(60)
 	if n, err := body.ExpiresIn.Int64(); err == nil && n > 0 {

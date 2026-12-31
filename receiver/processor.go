@@ -148,7 +148,9 @@ func (p *Processor) Process(ctx context.Context, encodedSET string, delivery ssf
 	var first error
 	for _, handler := range p.handlers {
 		if err := p.handle(ctx, handler, event); err != nil {
-			p.log.Error("An event handler failed", "jti", token.JTI(), "handler", fmt.Sprintf("%T", handler), "error", err)
+			// by its type: what a handler returns may quote what it called. The error itself is
+			// the one of the HandlingError
+			p.log.Error("An event handler failed", "jti", token.JTI(), "handler", fmt.Sprintf("%T", handler), "error", reasonOf(err))
 			failed++
 			if first == nil {
 				first = err
@@ -279,7 +281,7 @@ func (p *Processor) startRenewal(ctx context.Context, token *ssf.EventToken, cla
 			case <-ticker.C:
 				renewed, ok, err := p.dedup.Renew(renewCtx, token, renewal.claim)
 				if err != nil {
-					p.log.Warn("Could not renew the claim of a SET", "jti", token.JTI(), "error", err)
+					p.log.Warn("Could not renew the claim of a SET", "jti", token.JTI(), "error", reasonOf(err))
 					continue
 				}
 				if !ok {

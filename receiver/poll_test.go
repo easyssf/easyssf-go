@@ -712,6 +712,97 @@ func TestPollerRefusesPollEndpointThePolicyForbids(t *testing.T) {
 	}
 }
 
+// The poll endpoint is a URL of the transmitter, which may put a token into it. What says that a
+// poll failed, or that the endpoint is refused, ends up in logs and in the health of the
+// application, and does not name the URL at all.
+func TestFailedPollDoesNotNameThePollEndpoint(t *testing.T) {
+	transmitter := ssftest.New()
+	failure := func(endpoint string, options receiver.PollerOptions) string {
+		t.Helper()
+		at, err := url.Parse(endpoint)
+		if err != nil {
+			t.Fatal(err)
+		}
+		p := receiver.NewPoller(transmitter.Client, receiver.FixedToken(ssftest.AccessToken), receiver.FixedPollEndpoint(at), processor(t, transmitter, &recorder{}), options)
+		_, err = p.PollNow(ctx)
+		var failed *receiver.PollError
+		if !errors.As(err, &failed) {
+			t.Fatalf("%s: %v", endpoint, err)
+		}
+		for _, shown := range []string{err.Error(), p.LastPollError()} {
+			if strings.Contains(shown, "s3cr3t") || strings.Contains(shown, "pw0rd") || strings.Contains(shown, "transmitter.example") {
+				t.Fatalf("%s: %v, %s", endpoint, err, p.LastPollError())
+			}
+		}
+		// the health says what the poller said, and not the name of a type
+		if p.LastPollError() != err.Error() {
+			t.Fatalf("%s: %v, %s", endpoint, err, p.LastPollError())
+		}
+		return err.Error()
+	}
+	// an endpoint that is refused
+	if refused := failure("http://transmitter.example/poll?token=s3cr3t", pollerOptions()); refused != "the poll endpoint of the SSF stream must use https" {
+		t.Fatal(refused)
+	}
+	if refused := failure("https://transmitter.example/poll?token=s3cr3t#part", pollerOptions()); !strings.Contains(refused, "must not have a fragment") {
+		t.Fatal(refused)
+	}
+	// a request that is not answered: the error of the http.Client quotes the URL
+	insecure := pollerOptions()
+	insecure.Policy = receiver.URIPolicy{AllowInsecureHTTP: true}
+	if failed := failure("http://transmitter.example/poll?token=s3cr3t", insecure); !strings.HasPrefix(failed, "Poll request failed: no response was received: ") {
+		t.Fatal(failed)
+	}
+	// an endpoint with user information is refused, with any policy
+	if refused := failure("https://user:pw0rd@transmitter.example/poll", insecure); !strings.Contains(refused, "must not have user information") {
+		t.Fatal(refused)
+	}
+	// and one that is answered with an error
+	transmitter.SetAvailable(false)
+	if answered := failure(pollURL(t, transmitter).String()+"?token=s3cr3t", pollerOptions()); answered != "Poll request failed with status 503" {
+		t.Fatal(answered)
+	}
+}
+
+// The acknowledgement store is asked under a key, which is the poll endpoint where the poller
+// has no name of its transmitter. A store of the application may name that key in what it
+// returns: what is kept as the last error is its type.
+func TestFailureOfAStoreIsKeptByItsTypeAndNotByItsMessage(t *testing.T) {
+	transmitter := ssftest.New()
+	options := pollerOptions()
+	options.AckStore = namingAckStore{PollAckStore: receiver.NewInMemoryPollAckStore()}
+	p := receiver.NewPoller(transmitter.Client, receiver.FixedToken(ssftest.AccessToken), receiver.FixedPollEndpoint(pollURL(t, transmitter)), processor(t, transmitter), options)
+	_, err := p.PollNow(ctx)
+	if err == nil || p.LastPollError() != "Could not read the pending acknowledgements: *errors.errorString" || strings.Contains(err.Error(), "s3cr3t") {
+		t.Fatalf("%v, %s", err, p.LastPollError())
+	}
+}
+
+type namingAckStore struct{ receiver.PollAckStore }
+
+func (namingAckStore) Pending(_ context.Context, key string, _ int) ([]receiver.PendingAck, error) {
+	return nil, errors.New("no acknowledgements for " + key + "?token=s3cr3t")
+}
+
+// A token provider of an application may say what it called. Its words are not the words of
+// easyssf, also where it makes an error of easyssf with them, and are not what the log and the
+// health show; the provider of easyssf says what went wrong at the token endpoint, without
+// what may be a secret.
+func TestFailureOfATokenProviderThatIsNotTheOneOfEasyssfIsNamedByItsType(t *testing.T) {
+	transmitter := ssftest.New()
+	p := receiver.NewPoller(transmitter.Client, receiver.BearerToken(tokenProviderOfAnApplication{}), receiver.FixedPollEndpoint(pollURL(t, transmitter)), processor(t, transmitter), pollerOptions())
+	if _, err := p.PollNow(ctx); err == nil || err.Error() != "Poll request failed: *receiver.TransmitterUnavailableError" || p.LastPollError() != err.Error() ||
+		!receiver.IsTransmitterUnavailable(err) {
+		t.Fatalf("%v, %s", err, p.LastPollError())
+	}
+	transmitter.SetAvailable(false)
+	p = receiver.NewPoller(transmitter.Client, tokenProvider(t, transmitter), receiver.FixedPollEndpoint(pollURL(t, transmitter)), processor(t, transmitter), pollerOptions())
+	if _, err := p.PollNow(ctx); err == nil || !strings.HasPrefix(err.Error(), "Poll request failed: could not obtain an access token for the SSF transmitter from "+
+		transmitter.TokenURL()+": the token endpoint answered with status 503") || p.LastPollError() != err.Error() {
+		t.Fatalf("%v, %s", err, p.LastPollError())
+	}
+}
+
 func TestRejectedAccessTokenIsNotSentAgainWhenThereIsNoOther(t *testing.T) {
 	transmitter := ssftest.New()
 	// a configured token the transmitter no longer accepts; the Authorizers pass an Invalidate
@@ -1389,4 +1480,10 @@ func TestStopSendsTheReportsThePollerKeepsItself(t *testing.T) {
 	if !reportedOnly(transmitter, first, second) || p.PendingAckCount(ctx) != 0 {
 		t.Fatalf("%d reported, %d pending", len(reported(transmitter)), p.PendingAckCount(ctx))
 	}
+}
+
+type tokenProviderOfAnApplication struct{}
+
+func (tokenProviderOfAnApplication) AccessToken(context.Context) (string, error) {
+	return "", receiver.Unavailable(nil, "POST https://auth.example/token?key=provider-secret")
 }

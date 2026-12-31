@@ -962,17 +962,21 @@ func (t *TransmitterConfig) Validate(name string) []string {
 	}
 	if t.OAuth2.TokenURI != "" {
 		if u, err := url.Parse(t.OAuth2.TokenURI); err != nil || !u.IsAbs() || u.Host == "" {
-			failures = append(failures, prefix+"oauth2.token-uri: must be an absolute URI with a host: "+t.OAuth2.TokenURI)
+			failures = append(failures, prefix+"oauth2.token-uri: must be an absolute URI with a host: "+ssf.TextForMessage(t.OAuth2.TokenURI))
 		}
 	}
 	if t.Poll.EndpointURL != "" {
 		if u, err := url.Parse(t.Poll.EndpointURL); err != nil || !u.IsAbs() || u.Host == "" {
-			failures = append(failures, prefix+"poll.endpoint-url: must be an absolute URI with a host: "+t.Poll.EndpointURL)
+			failures = append(failures, prefix+"poll.endpoint-url: must be an absolute URI with a host: "+ssf.TextForMessage(t.Poll.EndpointURL))
 		}
 	}
 	if t.Push.DeliveryEndpointURL != "" {
 		if u, err := url.Parse(t.Push.DeliveryEndpointURL); err != nil || !u.IsAbs() || u.Host == "" {
-			failures = append(failures, prefix+"push.delivery-endpoint-url: must be an absolute URI with a host: "+t.Push.DeliveryEndpointURL)
+			failures = append(failures, prefix+"push.delivery-endpoint-url: must be an absolute URI with a host: "+ssf.TextForMessage(t.Push.DeliveryEndpointURL))
+		} else if ssf.HasUserInfo(u) {
+			// a push is authorized with push.expected-auth-header, the authorization_header of
+			// the stream (SSF 1.0, section 6.1.1), not with a password in the URL
+			failures = append(failures, prefix+"push.delivery-endpoint-url: must not have user information")
 		}
 	}
 	if strings.TrimSpace(t.TransmitterAccessToken) == "" && t.OAuth2.TokenURI != "" && ok {

@@ -195,7 +195,7 @@ func (h *PushHandler) process(ctx context.Context, encodedSET string) PushRespon
 		h.log.Debug("Rejecting SET", "code", string(rejected.Code), "description", rejected.Description)
 		return pushError(http.StatusBadRequest, string(rejected.Code), rejected.Description)
 	case IsTransmitterUnavailable(err):
-		h.log.Warn("Could not verify SET, asking the transmitter to deliver it again", "error", err)
+		h.log.Warn("Could not verify SET, asking the transmitter to deliver it again", "error", reasonOf(err))
 		return PushResponse{Status: http.StatusServiceUnavailable}
 	case errors.Is(err, ErrInProgress):
 		// temporary: the transmitter delivers the SET again
@@ -203,7 +203,7 @@ func (h *PushHandler) process(ctx context.Context, encodedSET string) PushRespon
 	default:
 		var storeError *StoreError
 		if errors.As(err, &storeError) {
-			h.log.Error("The dedup store failed, asking the transmitter to deliver the SET again", "error", err)
+			h.log.Error("The dedup store failed, asking the transmitter to deliver the SET again", "error", reasonOf(err))
 		}
 		// a HandlingError was logged per handler
 		return PushResponse{Status: http.StatusInternalServerError}

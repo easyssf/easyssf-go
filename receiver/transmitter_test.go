@@ -51,6 +51,103 @@ func TestInsertsWellKnownPathBetweenHostAndIssuerPath(t *testing.T) {
 	}
 }
 
+func TestRejectedURLsKeepTheirSecretsOutOfMessages(t *testing.T) {
+	policy := receiver.URIPolicy{}
+	for _, endpoint := range []string{"/poll?token=example-secret", "https:///poll?token=example-secret"} {
+		parsed, err := url.Parse(endpoint)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := policy.CheckEndpoint(parsed, "poll"); err == nil || !strings.Contains(err.Error(), "absolute URI") || strings.Contains(err.Error(), "example-secret") {
+			t.Fatalf("%s: %v", endpoint, err)
+		}
+	}
+	for _, endpoint := range []string{"http://idp.example/poll?token=example-secret", "https://user:example-secret@idp.example/poll#part"} {
+		parsed, _ := url.Parse(endpoint)
+		// the URL is not named at all: it is one of the transmitter
+		if err := policy.CheckEndpoint(parsed, "poll"); err == nil || strings.Contains(err.Error(), "idp.example") || strings.Contains(err.Error(), "example-secret") {
+			t.Fatalf("%s: %v", endpoint, err)
+		}
+	}
+	if err := policy.CheckEndpoint(nil, "poll"); err == nil || err.Error() != "poll must not be nil" {
+		t.Fatal(err)
+	}
+}
+
+// Nothing of SSF logs in with a password in a URL: an issuer and an endpoint of a transmitter
+// with user information are refused, with any policy.
+func TestIssuerAndEndpointWithUserInformationAreRefused(t *testing.T) {
+	for _, policy := range []receiver.URIPolicy{{}, {AllowInsecureHTTP: true}} {
+		if _, err := policy.CheckIssuer("https://user:pw0rd@idp.example/issuer"); err == nil || err.Error() != "transmitter issuer must not have user information" {
+			t.Fatal(err)
+		}
+		endpoint, _ := url.Parse("https://user:pw0rd@idp.example/poll")
+		if err := policy.CheckEndpoint(endpoint, "the poll endpoint"); err == nil || err.Error() != "the poll endpoint must not have user information" {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestRejectedIssuerDoesNotDiscloseItsQuery(t *testing.T) {
+	for _, issuer := range []string{"https://idp.example/issuer?token=example-secret", "https://idp example/issuer?token=example-secret"} {
+		if _, err := (receiver.URIPolicy{}).CheckIssuer(issuer); err == nil || strings.Contains(err.Error(), "example-secret") {
+			t.Fatalf("%s: %v", issuer, err)
+		}
+	}
+	if _, err := (receiver.URIPolicy{}).CheckIssuer("https://idp.example/issuer?token=example-secret"); !strings.Contains(err.Error(), "query or fragment") {
+		t.Fatal(err)
+	}
+}
+
+func TestMetadataFailureDoesNotDiscloseTheQuery(t *testing.T) {
+	for name, transport := range map[string]roundTripperFunc{
+		"answered": func(r *http.Request) (*http.Response, error) {
+			return &http.Response{StatusCode: http.StatusServiceUnavailable, Header: http.Header{}, Body: io.NopCloser(strings.NewReader("")), Request: r}, nil
+		},
+		// an error that quotes the URL itself, as a transport of the application may
+		"not answered": func(r *http.Request) (*http.Response, error) { return nil, errors.New("no route to " + r.URL.String()) },
+	} {
+		location, _ := url.Parse("https://idp.example/metadata?token=example-secret")
+		var logged strings.Builder
+		resolver, err := receiver.NewMetadataResolver("https://idp.example", location, &http.Client{Transport: transport}, receiver.URIPolicy{},
+			slog.New(slog.NewTextHandler(&logged, &slog.HandlerOptions{Level: slog.LevelDebug})))
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = resolver.Resolve(ctx)
+		if !receiver.IsTransmitterUnavailable(err) || !strings.Contains(err.Error(), "https://idp.example/metadata") || strings.Contains(err.Error(), "example-secret") {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if strings.Contains(logged.String(), "example-secret") || !strings.Contains(logged.String(), "idp.example/metadata") {
+			t.Fatalf("%s: %s", name, logged.String())
+		}
+	}
+}
+
+// The message of a token request that failed is what a poll that needed the token fails with,
+// and what the health of an application shows.
+func TestFailedTokenRequestDoesNotNameTheQueryOfTheTokenEndpoint(t *testing.T) {
+	answers := []string{"", "{}"}
+	statuses := []int{http.StatusServiceUnavailable, http.StatusOK}
+	call := 0
+	client := &http.Client{Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+		defer func() { call++ }()
+		if call >= len(answers) {
+			return nil, errors.New("refused")
+		}
+		return &http.Response{StatusCode: statuses[call], Header: http.Header{}, Body: io.NopCloser(strings.NewReader(answers[call])), Request: r}, nil
+	})}
+	withKey, _ := url.Parse("https://user:pw0rd@auth.example/token?key=token-secret")
+	provider := receiver.NewClientCredentialsTokenProvider(client, withKey, "receiver", "secret", receiver.DefaultClientCredentialsOptions())
+	for range 3 {
+		_, err := provider.AccessToken(ctx)
+		if !receiver.IsTransmitterUnavailable(err) || !strings.Contains(err.Error(), "https://auth.example/token") || strings.Contains(err.Error(), "token-secret") ||
+			strings.Contains(err.Error(), "pw0rd") {
+			t.Fatalf("%v", err)
+		}
+	}
+}
+
 func TestURIPolicyRequiresHTTPSExceptOnLoopback(t *testing.T) {
 	policy := receiver.URIPolicy{}
 	if u, err := policy.CheckIssuer("https://idp.example/realms/demo"); err != nil || u.Path != "/realms/demo" {

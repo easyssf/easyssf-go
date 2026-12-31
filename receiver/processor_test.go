@@ -7,6 +7,7 @@ package receiver_test
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"sort"
@@ -619,5 +620,25 @@ func TestManyRevocationsAtOnceDoNotGoThroughAllRevocationsEachTime(t *testing.T)
 	}
 	if elapsed := time.Since(started); elapsed > 5*time.Second || store.Size() != 50_000 {
 		t.Fatalf("%v for %d revocations", elapsed, store.Size())
+	}
+}
+
+// What a handler returns may quote what it called. The log names it by its type; the error
+// itself is the one of the HandlingError, for whoever handles that.
+func TestHandlerThatFailedIsLoggedByTheTypeOfItsError(t *testing.T) {
+	transmitter := ssftest.New()
+	var logged strings.Builder
+	failing := receiver.HandlerFunc(func(context.Context, *receiver.Context) error {
+		return errors.New("POST https://sessions.example/revoke?token=s3cr3t failed")
+	})
+	p := receiver.NewProcessor(verifier(t, transmitter), receiver.NewInMemoryJTIDedupStore(10, 0, nil), receiver.ProcessorOptions{
+		Log: slog.New(slog.NewTextHandler(&logged, nil))}).AddHandler(failing)
+	_, err := p.Process(ctx, transmitter.Set("CaepSessionRevoked", alice(transmitter)), ssf.Push)
+	var handling *receiver.HandlingError
+	if !errors.As(err, &handling) || !strings.Contains(handling.First.Error(), "s3cr3t") {
+		t.Fatalf("%v", err)
+	}
+	if strings.Contains(logged.String(), "s3cr3t") || !strings.Contains(logged.String(), "error=*errors.errorString") {
+		t.Fatal(logged.String())
 	}
 }

@@ -355,7 +355,7 @@ func (r *Receiver) buildTransmitter(name string, config TransmitterConfig, o opt
 				return nil, err
 			}
 			if resolved.JWKSURI() == nil {
-				return nil, Unavailable(nil, "the SSF transmitter metadata of %s has no jwks_uri, configure %stransmitter-jwks-url", issuer, prefix)
+				return nil, unavailable(nil, "the SSF transmitter metadata of %s has no jwks_uri, configure %stransmitter-jwks-url", issuer, prefix)
 			}
 			return resolved.JWKSURI(), nil
 		})
@@ -387,7 +387,7 @@ func (r *Receiver) buildTransmitter(name string, config TransmitterConfig, o opt
 		described := r.describe(name, issuer)
 		verifierOptions.ExpectedAudiencesProvider = func() ([]string, error) {
 			if stream.Configuration() == nil {
-				return nil, Unavailable(nil, "the stream at %s is not registered yet, so the audience of SETs cannot be checked", described)
+				return nil, unavailable(nil, "the stream at %s is not registered yet, so the audience of SETs cannot be checked", described)
 			}
 			audience := stream.Audience()
 			if len(audience) == 0 && !anyAudience {
@@ -834,8 +834,6 @@ type TransmitterHealth struct {
 	Delivery string `json:"delivery"`
 	// MetadataResolved says whether the metadata was retrieved.
 	MetadataResolved bool `json:"metadataResolved"`
-	// JWKSURI is the JWK Set location from the metadata, "" if unknown.
-	JWKSURI string `json:"jwksUri,omitempty"`
 	// StreamID is the identifier of the stream, once known.
 	StreamID string `json:"streamId,omitempty"`
 	// StreamRegistration is the state of the stream registration, "" if the stream is neither
@@ -883,9 +881,6 @@ func (t *Transmitter) Health(ctx context.Context) TransmitterHealth {
 		if metadata := t.Metadata.Resolved(); metadata != nil {
 			health.Status = HealthHealthy
 			health.MetadataResolved = true
-			if metadata.JWKSURI() != nil {
-				health.JWKSURI = metadata.JWKSURI().String()
-			}
 		}
 	}
 	if t.Stream != nil {

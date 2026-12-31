@@ -127,7 +127,9 @@ func TestRefusesStreamCreatedWithAnotherIssuer(t *testing.T) {
 	transmitter.SetStreamIssuer("https://other.example")
 	_, err := streamClient(t, transmitter).CreateStream(ctx, pushStream("CaepSessionRevoked"))
 	var mismatch *receiver.IssuerMismatchError
-	if !errors.As(err, &mismatch) || !strings.Contains(err.Error(), "https://other.example") {
+	// the issuer it returned is text of the transmitter and is not quoted
+	if !errors.As(err, &mismatch) || !strings.Contains(err.Error(), "with another issuer than") || strings.Contains(err.Error(), "other.example") ||
+		mismatch.Stream.Issuer() != "https://other.example" {
 		t.Fatalf("%v", err)
 	}
 }
@@ -139,7 +141,8 @@ func TestRegistrarDeletesStreamCreatedWithAnotherIssuerAndGivesUp(t *testing.T) 
 	registrar := receiver.NewStreamRegistrarForManagedStream(streamClient(t, transmitter), stream, pushStream("CaepSessionRevoked"))
 	registrar.Start(ctx)
 	ssftest.Eventually(t, 5*time.Second, "the registrar gave up", func() bool { return registrar.State() == receiver.StreamFailed })
-	if !strings.Contains(registrar.LastError(), "https://other.example") || len(transmitter.Streams()) != 0 || stream.Configuration() != nil {
+	if !strings.Contains(registrar.LastError(), "with another issuer than") || strings.Contains(registrar.LastError(), "other.example") ||
+		len(transmitter.Streams()) != 0 || stream.Configuration() != nil {
 		t.Fatalf("%q %v", registrar.LastError(), transmitter.Streams())
 	}
 	registrar.Stop(ctx)
@@ -590,7 +593,7 @@ func TestRegistrarGivesUpOnExistingStreamWithAnotherIssuerWithoutDeletingIt(t *t
 	registrar.Start(ctx)
 	ssftest.Eventually(t, 5*time.Second, "the registrar gave up", func() bool { return registrar.State() == receiver.StreamFailed })
 	registrar.Stop(ctx)
-	if !strings.Contains(registrar.LastError(), "https://other.example") || stream.StreamID() != "" {
+	if !strings.Contains(registrar.LastError(), "with another issuer than") || strings.Contains(registrar.LastError(), "other.example") || stream.StreamID() != "" {
 		t.Fatalf("%q", registrar.LastError())
 	}
 	// the stream is not this registrar's to delete
@@ -1015,6 +1018,28 @@ func TestStopDeletesOnlyAStreamPublishedSinceTheLastStop(t *testing.T) {
 	}
 }
 
+// A transmitter may quote the URL it was called with in what it says about an error, or
+// another URL of its own. Its description is text of the transmitter and is not quoted at all.
+func TestDescriptionOfAnErrorOfTheTransmitterIsNotQuoted(t *testing.T) {
+	transmitter := ssftest.New()
+	quoting := &http.Client{Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+		if r.Method != http.MethodPost || !strings.HasSuffix(r.URL.Path, "/ssf/streams") {
+			return transmitter.Client.Transport.RoundTrip(r)
+		}
+		body := `{"error": "invalid_request", "error_description": "no stream at https://idp.example/streams?stream_id=1&access_token=s3cr3t, see https://user:pw0rd@idp.example/docs"}`
+		return &http.Response{StatusCode: http.StatusBadRequest, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(body)), Request: r}, nil
+	})}
+	client := receiver.NewStreamClient(metadataResolver(t, transmitter), quoting, tokenProvider(t, transmitter))
+	_, err := client.CreateStream(ctx, pushStream("CaepSessionRevoked"))
+	if receiver.StreamStatusOf(err) != 400 {
+		t.Fatal(err)
+	}
+	message := err.Error()
+	if message != "Stream management request (POST) failed with status 400: invalid_request" {
+		t.Fatal(message)
+	}
+}
+
 func TestFailedCallDoesNotReportTheBodyOfTheTransmitterAsItIs(t *testing.T) {
 	transmitter := ssftest.New()
 	// a transmitter that echoes the rejected stream configuration with its error
@@ -1035,8 +1060,10 @@ func TestFailedCallDoesNotReportTheBodyOfTheTransmitterAsItIs(t *testing.T) {
 	if strings.Contains(message, "s3cr3t") || strings.Contains(message, "authorization_header") {
 		t.Fatalf("the Authorization header of the push endpoint is in the message: %s", message)
 	}
-	if !strings.Contains(message, "invalid_stream") || !strings.Contains(message, "The delivery with *** is not acceptable") {
-		t.Fatalf("the error code and description are not: %s", message)
+	// no description, which is text of the transmitter, and no code that is none easyssf
+	// knows: the transmitter may put anything there
+	if !strings.HasSuffix(message, "failed with status 400") {
+		t.Fatalf("something of what the transmitter said is in the message: %s", message)
 	}
 	// a body that is no error document is left out
 	plain := &http.Client{Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
@@ -1226,4 +1253,68 @@ func TestVerificationSETThatIsDeliveredAgainIsNotRejectedForItsUsedState(t *test
 		t.Fatal("only for the lifetime of a verification request")
 	}
 	_ = other
+}
+
+// What a transmitter puts where an error code belongs is taken if it is a code that is known.
+// A header of one word that it echoes there is none.
+func TestEchoedCredentialWhereACodeBelongsIsNotQuoted(t *testing.T) {
+	transmitter := ssftest.New()
+	bodies := []string{`{"err":"push-credential-123"}`, `{"error":"invalid_request","err":"push-credential-123"}`}
+	echoing := &http.Client{Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+		if r.Method != http.MethodPost || !strings.HasSuffix(r.URL.Path, "/ssf/streams") {
+			return transmitter.Client.Transport.RoundTrip(r)
+		}
+		body := bodies[0]
+		bodies = bodies[1:]
+		return &http.Response{StatusCode: http.StatusBadRequest, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(body)), Request: r}, nil
+	})}
+	client := receiver.NewStreamClient(metadataResolver(t, transmitter), echoing, tokenProvider(t, transmitter))
+	endpoint, _ := url.Parse("https://receiver.example/ssf/push")
+	stream := ssf.PushRequest(endpoint, "push-credential-123", []string{"CaepSessionRevoked"}, "")
+	if _, err := client.CreateStream(ctx, stream); err == nil || strings.Contains(err.Error(), "push-credential") || !strings.HasSuffix(err.Error(), "status 400") {
+		t.Fatalf("%v", err)
+	}
+	if _, err := client.CreateStream(ctx, stream); err == nil || strings.Contains(err.Error(), "push-credential") || !strings.HasSuffix(err.Error(), "status 400: invalid_request") {
+		t.Fatalf("%v", err)
+	}
+}
+
+// A transmitter of easyssf keeps the error code a receiver refuses a SET with if it is one it
+// knows. The codes of this receiver are among them.
+func TestErrorCodesOfTheReceiverAreKnownToATransmitterOfEasyssf(t *testing.T) {
+	for _, code := range []receiver.ErrorCode{receiver.InvalidRequest, receiver.InvalidKey, receiver.InvalidIssuer, receiver.InvalidAudience,
+		receiver.AuthenticationFailed, receiver.AccessDenied, receiver.InvalidState} {
+		if known := ssf.KnownErrorCode(string(code)); known != string(code) {
+			t.Fatalf("%s: %q", code, known)
+		}
+	}
+}
+
+// A token provider of an application or an integration may return an error of easyssf with
+// words of its own. They are not the words of easyssf, and are not put into what the
+// registration logs and shows; the provider of easyssf says what went wrong at the token
+// endpoint, without what may be a secret.
+func TestFailureOfATokenProviderOfAnApplicationIsNamedByItsTypeInAStreamCall(t *testing.T) {
+	transmitter := ssftest.New()
+	client := receiver.NewStreamClient(metadataResolver(t, transmitter), transmitter.Client, receiver.BearerToken(tokenProviderOfAnApplication{}))
+	_, err := client.Streams(ctx)
+	if err == nil || err.Error() != "Stream management request (GET) failed: *receiver.TransmitterUnavailableError" || receiver.StreamStatusOf(err) != 0 ||
+		!receiver.IsTransmitterUnavailable(err) {
+		t.Fatalf("%v", err)
+	}
+	stream := receiver.NewReceiverStream()
+	registrar := receiver.NewStreamRegistrarForManagedStream(client, stream, pushStream("CaepSessionRevoked"))
+	registrar.InitialRetryDelay = time.Hour
+	registrar.Start(ctx)
+	defer registrar.Stop(ctx)
+	ssftest.Eventually(t, 5*time.Second, "the registration failed", func() bool { return registrar.LastError() != "" })
+	if strings.Contains(registrar.LastError(), "provider-secret") || !strings.HasSuffix(registrar.LastError(), "*receiver.TransmitterUnavailableError") {
+		t.Fatal(registrar.LastError())
+	}
+	transmitter.SetAvailable(false)
+	_, err = streamClient(t, transmitter).Streams(ctx)
+	if err == nil || !strings.HasPrefix(err.Error(), "Stream management request (GET) failed: could not obtain an access token for the SSF transmitter from "+
+		transmitter.TokenURL()+": the token endpoint answered with status 503") {
+		t.Fatalf("%v", err)
+	}
 }

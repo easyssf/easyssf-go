@@ -1013,3 +1013,44 @@ func TestIssuerTheStoresCannotKeepIsNotRefusedForAStoreThatIsNotUsed(t *testing.
 		t.Fatal(err)
 	}
 }
+
+// What a configuration says where it cannot be meant: a push endpoint with a password in its
+// URL, which is no way a push is authorized, and a name that is no event type among the events
+// a stream asks for, a misspelled alias for instance.
+func TestPushEndpointWithUserInformationAndANameThatIsNoEventTypeFailTheValidation(t *testing.T) {
+	config := receiver.DefaultConfig()
+	config.TransmitterIssuer = "https://idp.example"
+	config.Push.ExpectedAuthHeader = secret
+	config.Stream.Management = receiver.StreamManagementReceiver
+	config.OAuth2.TokenURI, config.OAuth2.ClientID, config.OAuth2.ClientSecret = "https://idp.example/token", "receiver", "s3cret"
+	config.Push.DeliveryEndpointURL = "https://user:pw0rd@receiver.example/ssf/push"
+	config.Stream.EventsRequested = []string{"CaepSesionRevoked"}
+	err := config.Validate()
+	if err == nil || !strings.Contains(err.Error(), "push.delivery-endpoint-url: must not have user information") || strings.Contains(err.Error(), "pw0rd") ||
+		!strings.Contains(err.Error(), `stream.events-requested: "CaepSesionRevoked" is no event type`) {
+		t.Fatalf("%v", err)
+	}
+	// and an issuer with user information is no issuer of a transmitter
+	config.TransmitterIssuer = "https://user:pw0rd@idp.example"
+	if err := config.Validate(); err == nil || !strings.Contains(err.Error(), "transmitter-issuer: transmitter issuer must not have user information") ||
+		strings.Contains(err.Error(), "pw0rd") {
+		t.Fatalf("%v", err)
+	}
+}
+
+// The health names no URL of the transmitter: its JWK Set location is one, and may hold a
+// token as the poll endpoint may.
+func TestHealthNamesNoURLOfTheTransmitter(t *testing.T) {
+	transmitter := ssftest.New()
+	rcv, err := receiver.New(pushConfig(transmitter), receiver.WithHTTPClient(transmitter.Client))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rcv.PushHandler().Handle(ctx, secret, []byte(transmitter.Set("CaepSessionRevoked", alice(transmitter)))).Status != 202 {
+		t.Fatal("202")
+	}
+	health, _ := json.Marshal(rcv.Health(ctx))
+	if !strings.Contains(string(health), `"metadataResolved":true`) || strings.Contains(string(health), "certs") || strings.Contains(string(health), "jwks") {
+		t.Fatal(string(health))
+	}
+}

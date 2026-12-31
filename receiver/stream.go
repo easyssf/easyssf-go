@@ -10,7 +10,6 @@ import (
 	"maps"
 	"net/http"
 	"net/url"
-	"strings"
 	"sync"
 	"time"
 
@@ -25,16 +24,19 @@ import (
 // StreamError says that a call to the stream management API of the transmitter failed: the
 // transmitter could not be called, or answered with an error status.
 type StreamError struct {
-	// Message says what failed.
+	// Message says what failed. It names no URL of the transmitter, which may hold a token, and
+	// of what the transmitter answered its error code only, if that is one easyssf knows.
 	Message string
 	// Status is the HTTP status the transmitter answered with, 0 if it did not answer.
 	Status int
 	// Cause is the underlying error, if any.
 	Cause error
+	// own says that easyssf made the error, see reasonOf
+	own bool
 }
 
 func (e *StreamError) Error() string {
-	if e.Cause != nil {
+	if e.Cause != nil && !e.own {
 		return e.Message + ": " + e.Cause.Error()
 	}
 	return e.Message
@@ -64,11 +66,14 @@ type IssuerMismatchError struct {
 }
 
 func (e *IssuerMismatchError) Error() string {
-	return fmt.Sprintf("The transmitter returned stream %s with the issuer %q instead of %q", e.Stream.StreamID(), e.Stream.Issuer(), e.ExpectedIssuer)
+	// not the issuer it returned, which is text of the transmitter: it is at Stream.Issuer()
+	// for whoever handles this
+	return fmt.Sprintf("The transmitter returned stream %s with another issuer than %s", e.Stream.StreamID(), ssf.TextForMessage(e.ExpectedIssuer))
 }
 
+// streamCall is a StreamError in the words of easyssf, with what may be said of its cause.
 func streamCall(status int, cause error, format string, args ...any) error {
-	return &StreamError{Message: fmt.Sprintf(format, args...), Status: status, Cause: cause}
+	return &StreamError{Message: withReason(fmt.Sprintf(format, args...), cause), Status: status, Cause: cause, own: true}
 }
 
 // StreamClient calls the stream management API of one transmitter (SSF 1.0, section 8.1):
@@ -283,7 +288,8 @@ func (c *StreamClient) configurationEndpoint(ctx context.Context) (*url.URL, err
 func (c *StreamClient) endpoint(ctx context.Context, endpoint func(*ssf.TransmitterMetadata) *url.URL, name string) (*url.URL, error) {
 	metadata, err := c.metadata.Resolve(ctx)
 	if err != nil {
-		return nil, streamCall(0, err, "%v", err)
+		// in the words of what failed, if they are words of easyssf
+		return nil, &StreamError{Message: reasonOf(err), Cause: err, own: true}
 	}
 	u := endpoint(metadata)
 	if u == nil {
@@ -300,49 +306,36 @@ func (c *StreamClient) exchange(ctx context.Context, method string, u *url.URL, 
 	}
 	response, err := exchange(ctx, c.client, c.authorizer, c.metadata.Policy(), c.Retry, c.Timeout, c.MaxResponseSize, method, u, jsonBody)
 	if err != nil {
-		return nil, streamCall(0, err, "%s %s failed", method, u)
+		// without the endpoint, which is a URL of the transmitter and may hold a token
+		return nil, streamCall(0, err, "Stream management request (%s) failed", method)
 	}
 	if !response.successful() {
-		return nil, streamCall(response.status, nil, "%s %s failed with status %d%s", method, u, response.status, errorOf(response.body, body))
+		return nil, streamCall(response.status, nil, "Stream management request (%s) failed with status %d%s", method, response.status, errorOf(response.body))
 	}
 	return response.body, nil
 }
 
-var errorMembers = []string{"err", "error", "description", "error_description"}
-
-const maxErrorLength = 300
+var errorCodeMembers = []string{ssf.ErrorErr, "error"}
 
 // errorOf is what the transmitter says about a failed call, for the message of the error, which
-// is logged and shown by health checks. Only the error code and description of an error document
-// are taken (SSF 1.0 leaves the body of an error response open, transmitters answer with err and
-// description or with the error and error_description of OAuth 2.0), not the body as it is: a
-// transmitter that echoes the rejected stream configuration would put the authorization_header
-// of the push endpoint into the logs.
-func errorOf(responseBody []byte, requestBody ssf.Claims) string {
+// is logged and shown by health checks: its error code and nothing else (SSF 1.0 leaves the
+// body of an error response open, transmitters answer with err or with the error of OAuth
+// 2.0), if it is one easyssf knows, see ssf.KnownErrorCode: a transmitter may put anything
+// where a code belongs, the authorization_header it was sent for instance. The description is
+// text of the transmitter, which may quote the request with the authorization_header of the
+// push endpoint, or a URL with a token in its query, and what such a text holds cannot be told
+// for certain: it is not part of the message, and is logged nowhere.
+func errorOf(responseBody []byte) string {
 	document, err := ssf.ParseClaims(responseBody)
 	if err != nil {
 		return ""
 	}
-	var text strings.Builder
-	for _, member := range errorMembers {
-		if value, ok := document[member].(string); ok && strings.TrimSpace(value) != "" {
-			if text.Len() == 0 {
-				text.WriteString(": ")
-			} else {
-				text.WriteString(", ")
-			}
-			text.WriteString(strings.TrimSpace(value))
+	for _, member := range errorCodeMembers {
+		if code := ssf.KnownErrorCode(document[member]); code != "" {
+			return ": " + code
 		}
 	}
-	result := text.String()
-	if runes := []rune(result); len(runes) > maxErrorLength {
-		result = string(runes[:maxErrorLength]) + "..."
-	}
-	// a description may quote the request all the same
-	if secret := ssf.StringMember(ssf.ObjectMember(requestBody, "delivery"), "authorization_header"); secret != "" {
-		result = strings.ReplaceAll(result, secret, "***")
-	}
-	return result
+	return ""
 }
 
 // parseStream parses a stream configuration the transmitter returned and checks its issuer.
@@ -848,7 +841,7 @@ func (r *StreamRegistrar) Stop(ctx context.Context) {
 	if r.DeleteOnShutdown && r.desired != nil && published {
 		if streamID := r.stream.StreamID(); streamID != "" {
 			if err := r.client.DeleteStream(ctx, streamID); err != nil {
-				r.log().Warn("Could not delete SSF stream", "stream", streamID, "error", err)
+				r.log().Warn("Could not delete SSF stream", "stream", streamID, "error", reasonOf(err))
 			} else {
 				r.log().Info("Deleted SSF stream", "stream", streamID)
 			}
@@ -901,8 +894,8 @@ func (r *StreamRegistrar) registerWithRetries(ctx context.Context, done chan str
 		var mismatch *IssuerMismatchError
 		if errors.As(err, &mismatch) {
 			// trying again would only find or create the same stream
-			if r.setState(generation, StreamFailed, err.Error()) {
-				r.log().Error("Not using the SSF stream", "error", err)
+			if r.setState(generation, StreamFailed, mismatch.Error()) {
+				r.log().Error("Not using the SSF stream", "error", mismatch.Error())
 			}
 			return
 		}
@@ -911,10 +904,11 @@ func (r *StreamRegistrar) registerWithRetries(ctx context.Context, done chan str
 		}
 		// a registration that a later Start or Stop superseded reports no error of its own over
 		// the one that followed
-		if !r.setState(generation, StreamRegistering, err.Error()) {
+		// shown by health checks: an error that is none of easyssf is named by its type
+		if !r.setState(generation, StreamRegistering, reasonOf(err)) {
 			return
 		}
-		r.log().Warn("Could not set up the SSF stream, trying again", "retry_in", delay, "error", err)
+		r.log().Warn("Could not set up the SSF stream, trying again", "retry_in", delay, "error", reasonOf(err))
 		select {
 		case <-ctx.Done():
 			return
@@ -1003,12 +997,9 @@ func (r *StreamRegistrar) register(ctx context.Context, generation uint64) (*ssf
 	for _, event := range stream.EventsDelivered() {
 		delivered = append(delivered, eventtypes.AliasOf(event))
 	}
-	endpoint := ""
-	if u := stream.DeliveryEndpointURL(); u != nil {
-		endpoint = u.String()
-	}
+	// without the endpoint of the delivery: the poll endpoint is a URL of the transmitter
 	r.log().Info(action+" SSF stream", "stream", stream.StreamID(), "delivery", stream.DeliveryMethodURI(),
-		"endpoint", endpoint, "events", delivered, "audience", stream.Audience())
+		"events", delivered, "audience", stream.Audience())
 	for _, listener := range listeners {
 		listener(stream)
 	}
@@ -1065,7 +1056,7 @@ func (r *StreamRegistrar) deleteOrphans(ctx context.Context, streamIDs []string)
 
 func (r *StreamRegistrar) deleteQuietly(ctx context.Context, streamID string) {
 	if err := r.client.DeleteStream(ctx, streamID); err != nil {
-		r.log().Warn("Could not delete SSF stream", "stream", streamID, "error", err)
+		r.log().Warn("Could not delete SSF stream", "stream", streamID, "error", reasonOf(err))
 	}
 }
 

@@ -110,11 +110,11 @@ func (s *HTTPJWKSetSource) JWKSet(ctx context.Context, refresh bool) (*jose.JSON
 	}
 	body, err := getJSON(WithEndpoint(ctx, EndpointJWKS), s.client, s.Authorizer, s.Policy, s.Retry, s.Timeout, s.MaxResponseSize, s.url, "application/jwk-set+json, application/json")
 	if err != nil {
-		return nil, Unavailable(err, "could not retrieve the keys to verify the SET from %s", s.url)
+		return nil, unavailable(err, "could not retrieve the keys to verify the SET")
 	}
 	var keys jose.JSONWebKeySet
 	if err := json.Unmarshal(body, &keys); err != nil {
-		return nil, Unavailable(err, "the JWK Set endpoint %s did not answer with a JWK Set", s.url)
+		return nil, unavailable(err, "the JWK Set endpoint did not answer with a JWK Set")
 	}
 	s.keys = &keys
 	s.fetchedAt = s.Clock()

@@ -85,11 +85,11 @@ func NewFileClientAssertionProvider(path string) *FileClientAssertionProvider {
 func (p *FileClientAssertionProvider) ClientAssertion(context.Context) (string, error) {
 	content, err := os.ReadFile(p.path)
 	if err != nil {
-		return "", fmt.Errorf("could not read the client assertion from %s: %w", p.path, err)
+		return "", said(err, "could not read the client assertion from %s", p.path)
 	}
 	assertion := strings.TrimSpace(string(content))
 	if assertion == "" {
-		return "", fmt.Errorf("the client assertion file %s is empty", p.path)
+		return "", said(nil, "the client assertion file %s is empty", p.path)
 	}
 	return assertion, nil
 }
@@ -189,7 +189,7 @@ func NewPrivateKeyJWTTokenProvider(client *http.Client, tokenURL *url.URL, clien
 		// draft-jones-jose-update-alg-recommendations-00, section 3.1: deprecated
 		orDiscard(options.Log).Warn("The client assertions are signed with ES256: algorithms on 256-bit elliptic curves are being "+
 			"deprecated for JOSE, use an RSA key of 3072 bits or more or an EC key of the curve P-384 or P-521",
-			"client", clientID, "token_endpoint", tokenURL.String())
+			"client", clientID, "token_endpoint", ssf.URLForMessage(tokenURL))
 	}
 	return provider, nil
 }
@@ -229,25 +229,25 @@ func (p *ClientCredentialsTokenProvider) signedClientAssertion() (string, error)
 	})
 	jws, err := p.assertionSigner.Sign(payload)
 	if err != nil {
-		return "", Unavailable(err, "could not sign the client assertion for the token endpoint %s", p.tokenURL)
+		return "", unavailable(err, "could not sign the client assertion for the token endpoint %s", ssf.URLForMessage(p.tokenURL))
 	}
 	assertion, err := jws.CompactSerialize()
 	if err != nil {
-		return "", Unavailable(err, "could not sign the client assertion for the token endpoint %s", p.tokenURL)
+		return "", unavailable(err, "could not sign the client assertion for the token endpoint %s", ssf.URLForMessage(p.tokenURL))
 	}
 	return assertion, nil
 }
 
 func (p *ClientCredentialsTokenProvider) providedClientAssertion(ctx context.Context) (string, error) {
 	if p.assertions == nil {
-		return "", Unavailable(nil, "there is no client assertion provider for the token endpoint %s", p.tokenURL)
+		return "", unavailable(nil, "there is no client assertion provider for the token endpoint %s", ssf.URLForMessage(p.tokenURL))
 	}
 	assertion, err := p.assertions.ClientAssertion(ctx)
 	if err != nil {
-		return "", Unavailable(err, "could not obtain the client assertion for the token endpoint %s", p.tokenURL)
+		return "", unavailable(err, "could not obtain the client assertion for the token endpoint %s", ssf.URLForMessage(p.tokenURL))
 	}
 	if strings.TrimSpace(assertion) == "" {
-		return "", Unavailable(nil, "there is no client assertion for the token endpoint %s", p.tokenURL)
+		return "", unavailable(nil, "there is no client assertion for the token endpoint %s", ssf.URLForMessage(p.tokenURL))
 	}
 	return assertion, nil
 }
