@@ -548,6 +548,10 @@ func (c Config) eventTypeNamed(name string) (uri string, asWritten, ok bool) {
 		return uri, true, true
 	}
 	if !known {
+		if eventtypes.IsAmbiguousName(name) {
+			// the registry has two already: an alias of the configuration does not make it one
+			return "", false, false
+		}
 		uri = ""
 	}
 	// in another case: an alias that is registered and one of the configuration that differ

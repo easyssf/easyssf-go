@@ -81,7 +81,9 @@ the SETs whose `jti` no store keeps instead of fetching them for good.
   that names it, which `Config.Validate` reports; an alias is found in any case, and
   `Config.Validate` knows the aliases of `easyssf.receiver.event-aliases` there before they
   are registered, and refuses a name that an alias of the configuration and a registered one
-  which differ in their case only resolve to two event types: the stream request left it out. `ssf.PushRequest`
+  which differ in their case only resolve to two event types: the stream request left it out.
+  `eventtypes.IsAmbiguousName` tells such a name from one that is not known, and `ResolveAll`
+  says which of the two it is. `ssf.PushRequest`
   and `ssf.PollRequest`, which return no error, leave such a name out. What a transmitter sends
   is not read that way. For the same reason an alias is registered for an absolute URI only
   (`eventtypes.RegisterAlias`, `easyssf.event-aliases`): a text with a colon that is no URI was

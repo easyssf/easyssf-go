@@ -440,3 +440,23 @@ func TestInvalidAliasTargetCannotBeIncludedInAnEventList(t *testing.T) {
 		t.Fatal("the alias stands for nothing")
 	}
 }
+
+// A name that stands for two event types is told from one that is not known: aliases that
+// differ in their case only, and the name written as neither.
+func TestNameThatAliasesInAnotherCaseResolveDifferentlyIsAmbiguousAndNotUnknown(t *testing.T) {
+	for alias, uri := range map[string]string{"TwiceNamed": "urn:test:twice:one", "TWICENAMED": "urn:test:twice:two"} {
+		if err := RegisterAlias(alias, uri); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if !IsAmbiguousName("twicenamed") || IsAmbiguousName("TwiceNamed") || IsAmbiguousName("NeverNamed") ||
+		IsAmbiguousName("urn:test:twice:one") {
+		t.Fatal("ambiguous is a name in a third case only")
+	}
+	if _, err := ResolveAll([]string{"twicenamed"}); err == nil || !strings.Contains(err.Error(), `"twicenamed" stands for more than one event type`) {
+		t.Fatalf("%v", err)
+	}
+	if _, err := ResolveAll([]string{"NeverNamed"}); err == nil || !strings.Contains(err.Error(), "is no event type") {
+		t.Fatalf("%v", err)
+	}
+}

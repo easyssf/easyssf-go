@@ -661,6 +661,10 @@ func ResolveAll(names []string) ([]string, error) {
 		family := familyNamed(name)
 		if family == 0 {
 			eventType, ok := resolveName(name)
+			if !ok && ambiguousName(name) {
+				return nil, fmt.Errorf("%q stands for more than one event type: aliases that differ in their case only name different event types; "+
+					"write the alias as it is registered", name)
+			}
 			if !ok {
 				return nil, fmt.Errorf("%q is no event type: not the URI of one, no alias and not the name of an event family (%s)", name, strings.Join(familyNames(), ", "))
 			}
@@ -708,6 +712,29 @@ func resolveName(name string) (uri string, ok bool) {
 		}
 	}
 	return found, found != ""
+}
+
+// IsAmbiguousName reports whether a name is one ResolveName does not resolve because it
+// stands for more than one event type: aliases that differ in their case only name different
+// event types, and the name is written as none of them. A name that is not known at all is
+// not ambiguous.
+func IsAmbiguousName(name string) bool {
+	registry.RLock()
+	defer registry.RUnlock()
+	return ambiguousName(name)
+}
+
+// ambiguousName is IsAmbiguousName with the registry locked by the caller.
+func ambiguousName(name string) bool {
+	if _, ok := resolveName(name); ok {
+		return false
+	}
+	for alias := range registry.uriByAlias {
+		if strings.EqualFold(alias, name) {
+			return true
+		}
+	}
+	return false
 }
 
 // isAbsoluteURI reports whether the text is a URI with a scheme (RFC 3986, section 4.3) and

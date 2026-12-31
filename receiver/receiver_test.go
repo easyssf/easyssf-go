@@ -1105,3 +1105,26 @@ func TestAliasInAnotherCaseThatTheRegistryAndTheConfigurationResolveDifferentlyF
 		}
 	}
 }
+
+// Two aliases that are registered may differ in their case only and name two event types. An
+// alias of the configuration that is one of them does not make a name in a third case stand
+// for one event type: the stream request would leave it out, so the validation says it.
+func TestAliasOfTheConfigurationDoesNotMakeANameOneThatTheRegistryHasTwoEventTypesFor(t *testing.T) {
+	for alias, uri := range map[string]string{"ThirdLogin": "urn:review:one", "THIRDLOGIN": "urn:review:two"} {
+		if err := eventtypes.RegisterAlias(alias, uri); err != nil {
+			t.Fatal(err)
+		}
+	}
+	transmitter := ssftest.New()
+	config := receiver.DefaultConfig()
+	config.TransmitterIssuer = transmitter.Issuer()
+	config.TransmitterAccessToken = ssftest.AccessToken
+	config.Stream.Management = receiver.StreamManagementReceiver
+	config.Stream.EventsRequested = []string{"thirdlogin", "CaepSessionRevoked"}
+	config.Push.DeliveryEndpointURL = "https://app.example/ssf/push"
+	config.Push.ExpectedAuthHeader = "Bearer test"
+	config.EventAliases = map[string]string{"ThirdLogin": "urn:review:one"}
+	if err := config.Validate(); err == nil || !strings.Contains(err.Error(), `stream.events-requested: "thirdlogin" stands for more than one event type`) {
+		t.Fatalf("expected ambiguity for thirdlogin, got %v", err)
+	}
+}
