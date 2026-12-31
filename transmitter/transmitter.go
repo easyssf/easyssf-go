@@ -514,7 +514,7 @@ func (t *Transmitter) startInactivityCheck(timeout time.Duration) {
 			case <-ticker.C:
 				// what the transmitter does by itself is not asked of an authorizer
 				if _, err := t.streams.ExpireInactiveStreams(AsSystem(ctx)); err != nil && ctx.Err() == nil {
-					t.log.Warn("Could not look for inactive streams", "transmitter", t.settings.Issuer, "error", err)
+					t.log.Warn("Could not look for inactive streams", "transmitter", t.settings.Issuer, "error", reasonOf(err))
 				}
 			}
 		}

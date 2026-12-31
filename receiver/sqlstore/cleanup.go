@@ -5,6 +5,8 @@ import (
 	"log/slog"
 	"sync"
 	"time"
+
+	"github.com/easyssf/easyssf-go/ssf"
 )
 
 // ExpiringStore is a store whose rows expire and are purged, by the store itself when it is
@@ -61,7 +63,7 @@ func (c *Cleanup) PurgeExpired(ctx context.Context) int64 {
 	for _, store := range c.stores {
 		count, err := store.PurgeExpired(ctx)
 		if err != nil {
-			log.Warn("Could not purge the expired rows", "store", store.Name(), "error", err)
+			log.Warn("Could not purge the expired rows", "store", store.Name(), "error", ssf.ReasonOf(err))
 			continue
 		}
 		deleted += count

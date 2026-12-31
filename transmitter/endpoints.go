@@ -151,7 +151,7 @@ func (e *Endpoints) PermitsCrossOrigin(ctx context.Context, called *url.URL) boo
 	}
 	target, err := e.resolve(ctx, called)
 	if err != nil {
-		orDiscard(e.Log).Error("The transmitter could not find the transmitter", "error", err)
+		orDiscard(e.Log).Error("The transmitter could not find the transmitter", "error", reasonOf(err))
 		return false
 	}
 	return target != nil && (target.metadata || target.endpoint == JWKSPath)
@@ -436,7 +436,7 @@ func reasonCode(reason Reason) string {
 // failed answers a request the transmitter could not answer, without saying why: the cause is
 // logged.
 func (e *Endpoints) failed(what string, err error) EndpointResponse {
-	orDiscard(e.Log).Error("The transmitter could not "+what, "error", err)
+	orDiscard(e.Log).Error("The transmitter could not "+what, "error", reasonOf(err))
 	return errorResponse(http.StatusInternalServerError, "server_error", "The transmitter could not answer the request")
 }
 

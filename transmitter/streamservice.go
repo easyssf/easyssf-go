@@ -286,7 +286,7 @@ func (s *StreamService) lockStreams(ctx context.Context) (string, error) {
 func (s *StreamService) unlockStreams(ctx context.Context, holder string) {
 	// given back also when the request that held it was cancelled
 	if err := s.options.Lock.Release(context.WithoutCancel(ctx), StreamsLockName(s.settings.Issuer), holder); err != nil {
-		s.log.Warn("Could not release the lock of the streams", "transmitter", s.settings.Issuer, "error", err)
+		s.log.Warn("Could not release the lock of the streams", "transmitter", s.settings.Issuer, "error", reasonOf(err))
 	}
 }
 
@@ -342,7 +342,7 @@ func (s *StreamService) CreateStream(ctx context.Context, receiver string, reque
 	verifies := s.settings.VerifyStreamAfterCreation
 	if registration, err := s.registration(ctx, receiver); err != nil {
 		// the stream is there whether this works or not
-		s.log.Warn("Could not read the registration of a receiver", "receiver", receiver, "error", err)
+		s.log.Warn("Could not read the registration of a receiver", "receiver", receiver, "error", reasonOf(err))
 	} else if registration != nil && registration.VerifyStreamAfterCreation != nil {
 		verifies = *registration.VerifyStreamAfterCreation
 	}
@@ -980,7 +980,7 @@ func (s *StreamService) ExpireInactiveStreams(ctx context.Context) ([]*EventStre
 		}
 		if RefusalOf(err) != nil {
 			// another instance was faster: the stream is gone or has the status
-			s.log.Debug("Stream was not expired", "stream", stream.StreamID(), "error", err)
+			s.log.Debug("Stream was not expired", "stream", stream.StreamID(), "error", reasonOf(err))
 			continue
 		}
 		if err != nil {

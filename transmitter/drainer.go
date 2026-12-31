@@ -450,7 +450,7 @@ func (d *OutboxDrainer) Tick(ctx context.Context) OutboxTickSummary {
 	if !d.settings.Parallel {
 		acquired, err := d.options.Lock.TryAcquire(ctx, d.lockName, d.holder, d.settings.ClaimLease)
 		if err != nil {
-			d.log.Warn("Draining the outbox failed", "kind", d.settings.Kind, "error", err)
+			d.log.Warn("Draining the outbox failed", "kind", d.settings.Kind, "error", reasonOf(err))
 		}
 		if err != nil || !acquired {
 			return summary
@@ -468,7 +468,7 @@ func (d *OutboxDrainer) Tick(ctx context.Context) OutboxTickSummary {
 			err = d.deliverBatch(ctx, counters)
 		}
 		if err != nil {
-			d.log.Warn("Draining the outbox failed", "kind", d.settings.Kind, "error", err)
+			d.log.Warn("Draining the outbox failed", "kind", d.settings.Kind, "error", reasonOf(err))
 		}
 	}
 	summary.Expired, summary.Purged = d.expire(ctx), d.purge(ctx)
@@ -595,7 +595,7 @@ func (d *OutboxDrainer) deliverOwner(ctx context.Context, entries []OutboxEntry,
 		// read anew: the entry may have been held, discarded or taken meanwhile
 		current, err := d.store.FindClaimed(ctx, entry.ID, token)
 		if err != nil {
-			d.log.Warn("Could not read an entry of the outbox", "entry", entry.ID, "error", err)
+			d.log.Warn("Could not read an entry of the outbox", "entry", entry.ID, "error", reasonOf(err))
 			stopped = true
 			untouched = append(untouched, entry.ID)
 			continue
@@ -608,7 +608,7 @@ func (d *OutboxDrainer) deliverOwner(ctx context.Context, entries []OutboxEntry,
 	if len(untouched) > 0 {
 		released, err := d.store.ReleaseClaims(context.WithoutCancel(ctx), untouched, token)
 		if err != nil {
-			d.log.Warn("Could not hand entries of the outbox back", "error", err)
+			d.log.Warn("Could not hand entries of the outbox back", "error", reasonOf(err))
 		}
 		counters.released.Add(int64(released))
 	}
@@ -651,7 +651,7 @@ func (d *OutboxDrainer) record(ctx context.Context, entry OutboxEntry, token str
 	now := d.options.Clock()
 	failed := func(err error) {
 		if err != nil {
-			d.log.Warn("Could not record what became of an entry of the outbox", "entry", entry.ID, "error", err)
+			d.log.Warn("Could not record what became of an entry of the outbox", "entry", entry.ID, "error", reasonOf(err))
 		}
 	}
 	switch result.Outcome {
@@ -711,7 +711,7 @@ func (d *OutboxDrainer) deadLetter(ctx context.Context, entry OutboxEntry, token
 	counters *tickCounters) {
 	dead, err := d.store.MarkDeadLetter(ctx, entry.ID, token, message, attempted, cause)
 	if err != nil {
-		d.log.Warn("Could not record what became of an entry of the outbox", "entry", entry.ID, "error", err)
+		d.log.Warn("Could not record what became of an entry of the outbox", "entry", entry.ID, "error", reasonOf(err))
 	}
 	if dead != nil {
 		counters.deadLettered.Add(1)
@@ -735,7 +735,7 @@ func (d *OutboxDrainer) expire(ctx context.Context) int {
 	reason := "waited longer than " + d.settings.PendingMaxAge.String()
 	expired, err := d.store.ExpireQueued(ctx, d.settings.Kind, d.settings.Issuer, d.options.Clock().Add(-d.settings.PendingMaxAge), d.settings.BatchSize, reason)
 	if err != nil {
-		d.log.Warn("Could not give up the entries of the outbox that waited too long", "kind", d.settings.Kind, "error", err)
+		d.log.Warn("Could not give up the entries of the outbox that waited too long", "kind", d.settings.Kind, "error", reasonOf(err))
 	}
 	for _, dead := range expired {
 		d.told(dead, PendingMaxAge, reason)
@@ -751,7 +751,7 @@ func (d *OutboxDrainer) purge(ctx context.Context) int {
 		}
 		removed, err := d.store.Purge(ctx, d.settings.Kind, d.settings.Issuer, status, now.Add(-retention))
 		if err != nil {
-			d.log.Warn("Could not remove settled entries of the outbox", "kind", d.settings.Kind, "error", err)
+			d.log.Warn("Could not remove settled entries of the outbox", "kind", d.settings.Kind, "error", reasonOf(err))
 		}
 		purged += removed
 	}

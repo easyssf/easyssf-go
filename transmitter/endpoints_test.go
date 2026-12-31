@@ -1,6 +1,9 @@
 package transmitter_test
 
 import (
+	"context"
+	"errors"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -703,5 +706,26 @@ func TestTransmitterDoesWithoutTheSubjectEndpointsWhereItIsToldTo(t *testing.T) 
 	}
 	if len(f.publish("CaepSessionRevoked", "alice")) != 1 {
 		t.Fatal("the subject the application registered")
+	}
+}
+
+// What a store of the application says may quote what it called: the log of the endpoints
+// names it by its type.
+type failingSecretWrite struct{ transmitter.PlainSecrets }
+
+func (failingSecretWrite) Store(context.Context, transmitter.SecretContext, string) (string, error) {
+	return "", errors.New("review marker")
+}
+
+func TestWhatASecretStoreSaysIsNotLoggedByTheEndpoints(t *testing.T) {
+	f := newFixture(t, func(_ *transmitter.Settings, o *transmitter.Options) { o.SecretStore = failingSecretWrite{} })
+	var b strings.Builder
+	f.endpoints.Log = slog.New(slog.NewTextHandler(&b, nil))
+	r := f.call("POST", "/streams", bearer, pushDelivery("https://rx.example/push", "Bearer sample"))
+	if r.status != 500 {
+		t.Fatal(r)
+	}
+	if strings.Contains(b.String(), "review marker") || !strings.Contains(b.String(), "error=*errors.errorString") {
+		t.Fatal(b.String())
 	}
 }
