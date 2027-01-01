@@ -447,7 +447,10 @@ over by `OutboxSETDelivery.handOver` (`NoLongerPushed`), as in Java: the drainer
 before the look at its stream moved it. `ChangeKind` leaves an entry a tick holds to that
 tick, as a push may be under way for it and the SET would be delivered both ways otherwise;
 `HandOver` of the outbox store takes it with the others, for the tick that holds it itself. A
-test of each store holds both. `NoLongerPushed` returns an error where the Java one
+test of each store holds both. After a push that failed or was put off, the handler looks at the
+stream once more and hands the SET over if it is polled by now (`unlessPolledNow`), without an
+attempt counted. The SQL store claims an entry by its id only while it is of the kind of the
+tick (`outboxClaim`). `NoLongerPushed` returns an error where the Java one
 throws: the SET is put off then as well, the attempt is not counted, and the entry says so with
 the type of the error.
 `StreamService.SetStatus` for the status a stream has tells the delivery again, where Java

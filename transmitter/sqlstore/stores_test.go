@@ -520,6 +520,66 @@ func TestEntryATickHoldsIsHandedOverAndIsNotThatTicksAnyMore(t *testing.T) {
 	})
 }
 
+// changingDB is a database before whose statements something happens: what another node does
+// between two statements of a store.
+type changingDB struct {
+	sqlcore.DB
+	before func(query string)
+}
+
+func (d *changingDB) ExecContext(c context.Context, query string, args ...any) (sql.Result, error) {
+	d.before(query)
+	return d.DB.ExecContext(c, query, args...)
+}
+
+// The store reads the entries that are due and claims each by its id. An entry another node
+// moved to the poll in between is not claimed by a tick that pushes: nothing moves an entry a
+// tick holds, so a stream that became a pushed one again would leave it behind as one to be
+// fetched.
+func TestStalePushClaimCannotStrandAnEntryOnThePollSide(t *testing.T) {
+	each(t, func(t *testing.T, db database) {
+		clock := newTestClock()
+		store := sqlstore.NewOutboxStore(db.ops, prefix, clock.Now)
+		of := owner("alice")
+		polled := of.WithKind(transmitter.OutboxPoll)
+		entry := queue(t, store, of, "a1")
+		switched := false
+		changing := &changingDB{DB: db.ops.DB(), before: func(query string) {
+			if switched || !strings.Contains(query, "SET CLAIM_TOKEN = ") {
+				return
+			}
+			switched = true
+			// another node changes the stream after the entry was read and before it is
+			// claimed
+			if moved, err := store.ChangeKind(ctx, of, transmitter.OutboxPoll); err != nil || moved != 1 {
+				t.Errorf("%d %v", moved, err)
+			}
+		}}
+		drainer := sqlstore.NewOutboxStore(sqlcore.NewOperations(changing, db.ops.Dialect()), prefix, clock.Now)
+		_, err := drainer.ClaimDue(ctx, transmitter.OutboxClaim{Kind: transmitter.OutboxPush, Token: "tick", Lease: time.Minute, Limit: 1})
+		must(t, err)
+		if !switched {
+			t.Fatal("nothing was claimed by a statement")
+		}
+		// the stream is changed back before this tick lets go of what it did not get to
+		_, err = store.ChangeKind(ctx, polled, transmitter.OutboxPush)
+		must(t, err)
+		_, err = drainer.ReleaseClaims(ctx, []string{entry.ID}, "tick")
+		must(t, err)
+		clock.Advance(time.Minute + time.Second)
+		found, err := store.FindByID(ctx, entry.ID)
+		must(t, err)
+		if found == nil || found.Kind != transmitter.OutboxPush {
+			t.Fatalf("%+v", found)
+		}
+		next, err := store.ClaimDue(ctx, transmitter.OutboxClaim{Kind: transmitter.OutboxPush, Token: "next", Lease: time.Minute, Limit: 1})
+		must(t, err)
+		if ids(next) != "a1" {
+			t.Fatalf("claimed %q", ids(next))
+		}
+	})
+}
+
 func TestEntriesThatWaitedTooLongAreGivenUpAndSettledOnesRemoved(t *testing.T) {
 	each(t, func(t *testing.T, db database) {
 		clock := newTestClock()

@@ -306,7 +306,7 @@ func (s *OutboxStore) ClaimDue(ctx context.Context, claim transmitter.OutboxClai
 	claimed := make([]transmitter.OutboxEntry, 0, len(chosen))
 	for _, entry := range chosen {
 		// taken only if it still is as it was read: another node may have been faster
-		taken, err := s.update(ctx, s.sql.outboxClaim(), claim.Token, until, entry.ID, now)
+		taken, err := s.update(ctx, s.sql.outboxClaim(), claim.Token, until, entry.ID, claim.Kind, now)
 		if err != nil {
 			return claimed, err
 		}
@@ -354,7 +354,7 @@ func (s *OutboxStore) claimHeads(ctx context.Context, claim transmitter.OutboxCl
 			return nil, err
 		}
 		for _, head := range heads {
-			taken, err := s.update(ctx, s.sql.outboxClaim(), claim.Token, until, head.String(0), now)
+			taken, err := s.update(ctx, s.sql.outboxClaim(), claim.Token, until, head.String(0), claim.Kind, now)
 			if err != nil {
 				return claimed, err
 			}
