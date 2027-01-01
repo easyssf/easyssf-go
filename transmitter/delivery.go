@@ -99,10 +99,6 @@ type OutboxSETDeliveryOptions struct {
 	// ReceiverRegistrations is where the registration of the receiver of a push is found:
 	// whether its pushes carry the trace context, and for a PushAuthorizer. Nowhere if nil.
 	ReceiverRegistrations ReceiverRegistrationStore
-	// DeliveryChanged is told of a stream that is not pushed to any more and has a SET in
-	// the outbox of the pushes still: what waits for the stream is to go its way
-	// (SETDelivery.StreamChanged, under the lock of the streams). Nobody if nil.
-	DeliveryChanged func(stream *EventStream)
 	// Execute runs the ticks the drainers are woken for, see OutboxDrainerOptions.Execute.
 	Execute func(tick func())
 	// Clock tells the time.
@@ -127,6 +123,8 @@ type OutboxSETDelivery struct {
 	pushDrainer  *OutboxDrainer
 	pollDrainer  *OutboxDrainer
 	clock        Clock
+	streamStore  StreamStore
+	streamLock   Lock
 }
 
 // NewOutboxSETDelivery delivers through an outbox. streamStore is where the streams are kept:
@@ -157,8 +155,12 @@ func NewOutboxSETDelivery(streamStore StreamStore, options OutboxSETDeliveryOpti
 	if pushSettings.Kind != OutboxPush || pollSettings.Kind != OutboxPoll {
 		return nil, errors.New("the settings of the outbox have to be for the kinds ssf-push and ssf-poll")
 	}
+	if options.Lock == nil {
+		// one for the drainers and for the streams, as a transmitter has it
+		options.Lock = LocalLock()
+	}
 	delivery := &OutboxSETDelivery{store: options.Store, clock: options.Clock, whatever: options.StatusIndependent,
-		observations: orNoObservations(options.Observations)}
+		observations: orNoObservations(options.Observations), streamStore: streamStore, streamLock: options.Lock}
 	drainerOptions := OutboxDrainerOptions{Lock: options.Lock, Listener: withDeadLetters(options.Listener, options.Metrics), Execute: options.Execute,
 		Clock: options.Clock, Log: options.Log}
 	var err error
@@ -172,7 +174,7 @@ func NewOutboxSETDelivery(streamStore StreamStore, options OutboxSETDeliveryOpti
 		}
 		drainerOptions.Handler = &PushDeliveryHandler{StreamStore: streamStore, Pusher: pusher, PushEndpointRefusal: options.PushEndpointRefusal,
 			SecretStore: options.SecretStore, StatusIndependent: options.StatusIndependent, Metrics: options.Metrics,
-			Observations: options.Observations, ReceiverRegistrations: options.ReceiverRegistrations, DeliveryChanged: options.DeliveryChanged}
+			Observations: options.Observations, ReceiverRegistrations: options.ReceiverRegistrations, NoLongerPushed: delivery.handOver}
 		if delivery.pushDrainer, err = NewOutboxDrainer(pushSettings, options.Store, drainerOptions); err != nil {
 			return nil, err
 		}
@@ -311,6 +313,30 @@ func (d *OutboxSETDelivery) StreamChanged(ctx context.Context, stream *EventStre
 		// the same for a paused stream: the event that says so stays due
 		_, err := d.store.Hold(ctx, owner, types)
 		return err
+	}
+}
+
+// handOver is for a SET the drainer found waiting to be pushed for a stream that is polled by
+// now: the stream was changed while the SET was queued in a transaction that had not
+// committed, so that the change did not see it. What waits for the stream is put right as for
+// any change of it, under the lock streams are changed under and for the stream as it is
+// then; the entry the drainer holds goes with the others. If the lock is not to be had,
+// somebody is changing a stream: the drainer puts the SET off and comes here again, as it
+// does after the error of a store, which is returned.
+func (d *OutboxSETDelivery) handOver(ctx context.Context, seen *EventStream) error {
+	name, holder := StreamsLockName(seen.Issuer()), newID()
+	if acquired, err := d.streamLock.TryAcquire(ctx, name, holder, streamLockLease); err != nil || !acquired {
+		return err
+	}
+	defer func() { _ = d.streamLock.Release(context.WithoutCancel(ctx), name, holder) }()
+	current, err := d.streamStore.Find(ctx, seen.Issuer(), seen.StreamID())
+	switch {
+	case err != nil:
+		return err
+	case current != nil:
+		return d.StreamChanged(ctx, current)
+	default:
+		return d.StreamDeleted(ctx, seen)
 	}
 }
 
@@ -595,9 +621,9 @@ func OutboxResultOf(push PushResult) OutboxResult {
 // what waits, so that is a SET queued while the stream was being paused
 const pausedDelay = 30 * time.Second
 
-// changedDelay is how long a SET waits whose stream is not pushed to any more, until what
-// waits for the stream has gone the way of the stream.
-const changedDelay = time.Second
+// handOverDelay is how long a SET of a stream that is polled by now is put off if it could not
+// be handed over at once.
+const handOverDelay = 5 * time.Second
 
 // PushDeliveryHandler pushes the SETs of the outbox to their receivers (RFC 8935): the handler
 // of the kind OutboxPush (SsfPushDeliveryHandler in Java).
@@ -630,10 +656,14 @@ type PushDeliveryHandler struct {
 	// nowhere if nil: it says whether the pushes of the receiver carry the trace context, and
 	// is what a PushAuthorizer is told of the receiver.
 	ReceiverRegistrations ReceiverRegistrationStore
-	// DeliveryChanged is told of a stream that is not pushed to any more and has a SET in
-	// the outbox of the pushes still: what waits for the stream is to go its way
-	// (SETDelivery.StreamChanged, under the lock of the streams). Nobody if nil.
-	DeliveryChanged func(stream *EventStream)
+	// NoLongerPushed is told of a stream that has a SET waiting to be pushed and is polled by
+	// now, so that what waits for it is handed over to the poll. A stream is changed while a
+	// SET for it is queued in a transaction that has not committed: the change does not see
+	// the SET, and the drainer may come to it before anything else does. The SET is put off
+	// and not given up; whoever is told moves it, OutboxSETDelivery does. If it returns an
+	// error, the SET is put off all the same and no attempt is counted. Nobody is told if
+	// nil, and the SET waits until the delivery hears of the stream another way.
+	NoLongerPushed func(ctx context.Context, stream *EventStream) error
 }
 
 // orphaned gives up a SET that has nowhere to go.
@@ -687,15 +717,18 @@ func (h *PushDeliveryHandler) Prepare(ctx context.Context, entry OutboxEntry) (O
 	case earlier && !whatever:
 		return h.orphaned(entry, "queued before the stream was disabled")
 	case !stream.IsPush():
-		// the stream is fetched from by now and its SETs go that way, which whoever changed
-		// the stream had done for what waited then. This one was queued for the stream as it
-		// was before and found by the drainer first: it is not given up, as it would be lost
-		// for a stream that is there, but waits for the look at its stream that moves it
-		// (Dispatcher.settle), which is asked for once more
-		if h.DeliveryChanged != nil {
-			h.DeliveryChanged(stream)
+		// not given up: the SET is one of the stream, which is polled by now. What is told
+		// moves it to the poll, and the entry with it, so that putting it off changes nothing
+		// then; if it could not be moved, it is looked at again
+		// What is told may fail, a store that cannot be reached for instance: that is no
+		// attempt to push, so it is put off as well and costs none
+		reason := "the stream is polled now, the SET is handed over"
+		if h.NoLongerPushed != nil {
+			if err := h.NoLongerPushed(ctx, stream); err != nil {
+				reason = "the stream is polled now, the SET could not be handed over: " + typeOf(err)
+			}
 		}
-		return Settled(DeferFor(changedDelay, "the stream is not pushed to any more")), nil
+		return Settled(DeferFor(handOverDelay, reason)), nil
 	case !stream.IsEnabled() && !aboutStatus:
 		return Settled(DeferFor(pausedDelay, "the stream is paused")), nil
 	}

@@ -430,6 +430,46 @@ func TestEntriesOfAnOwnerAreHeldReleasedMovedAndDiscardedWithItsStream(t *testin
 	})
 }
 
+// An entry a tick holds is one that waits as well: it goes with the others when its stream is
+// delivered in another way, and is not that tick's any more. The drainer relies on it for a
+// SET it finds waiting to be pushed for a stream that is polled by now, which it hands over
+// while it holds it.
+func TestEntryATickHoldsChangesItsKindAsWellAndIsNotThatTicksAnyMore(t *testing.T) {
+	each(t, func(t *testing.T, db database) {
+		clock := newTestClock()
+		store := sqlstore.NewOutboxStore(db.ops, prefix, clock.Now)
+		of := owner("alice")
+		queue(t, store, of, "a1")
+		claim := func(token string) []transmitter.OutboxEntry {
+			claimed, err := store.ClaimDue(ctx, transmitter.OutboxClaim{Kind: transmitter.OutboxPush, Token: token, Lease: time.Minute, Limit: 10})
+			must(t, err)
+			return claimed
+		}
+		held := claim("t1")
+		if len(held) != 1 {
+			t.Fatalf("%d claimed", len(held))
+		}
+		if moved, err := store.ChangeKind(ctx, of, transmitter.OutboxPoll); err != nil || moved != 1 {
+			t.Fatalf("%d %v", moved, err)
+		}
+		// what the tick says of it afterwards changes nothing
+		if deferred, err := store.Defer(ctx, held[0].ID, "t1", clock.Now().Add(5*time.Second), "handed over"); err != nil || deferred != nil {
+			t.Fatalf("%v %v", deferred, err)
+		}
+		if given, err := store.MarkDeadLetter(ctx, held[0].ID, "t1", "orphaned", false, transmitter.Orphaned); err != nil || given != nil {
+			t.Fatalf("%v %v", given, err)
+		}
+		polled := of.WithKind(transmitter.OutboxPoll)
+		pending, err := store.FindPending(ctx, polled, 10)
+		must(t, err)
+		count, err := store.Count(ctx, polled, transmitter.OutboxPending)
+		must(t, err)
+		if ids(pending) != "a1" || count != 1 || len(claim("t2")) != 0 {
+			t.Fatalf("%s pending, %d counted", ids(pending), count)
+		}
+	})
+}
+
 func TestEntriesThatWaitedTooLongAreGivenUpAndSettledOnesRemoved(t *testing.T) {
 	each(t, func(t *testing.T, db database) {
 		clock := newTestClock()

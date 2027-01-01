@@ -442,10 +442,12 @@ looks at the stream through `AfterCommit`, which runs at once without a transact
 hand a context of a transaction to a goroutine that outlives it. `ClaimDue` is
 refused in a transaction, the one of the context or of a store over an `*sql.Tx`
 (`Operations.InTransaction`), so that no drainer pushes through one. A SET that is queued to
-be pushed for a stream that is fetched from by now is deferred by `PushDeliveryHandler` and its
-stream looked at again (`DeliveryChanged`), where Java gives it up as orphaned: the drainer may
-find it before the look at its stream moved it, and it would be lost for a stream that is
-there.
+be pushed for a stream that is polled by now is put off by `PushDeliveryHandler` and handed
+over by `OutboxSETDelivery.handOver` (`NoLongerPushed`), as in Java: the drainer may find it
+before the look at its stream moved it, and `ChangeKind` takes an entry a tick holds with the
+others, which a test of each store holds. `NoLongerPushed` returns an error where the Java one
+throws: the SET is put off then as well, the attempt is not counted, and the entry says so with
+the type of the error.
 `StreamService.SetStatus` for the status a stream has tells the delivery again, where Java
 returns at once: the status is stored before the delivery is told, and setting it again is
 how whoever operates the transmitter has that done after it failed. `MatchingSubjects` goes

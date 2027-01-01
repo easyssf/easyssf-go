@@ -1093,30 +1093,208 @@ func TestSettingTheStatusOfAStreamAgainTellsTheDeliveryThatCouldNotBeToldTheFirs
 	})
 }
 
-// A SET may be queued to be pushed for a stream that is fetched from by the time the drainer
-// finds it: queued by a publisher that read the stream before it changed, and found before
-// the look at its stream moved it. It is not given up, as it would be lost for a stream that
-// is there: it waits, and goes the way of its stream.
-func TestSETQueuedToBePushedIsNotGivenUpForAStreamThatIsFetchedFromByNow(t *testing.T) {
-	box := transmitter.NewInMemoryOutboxStore(nil)
-	f := newFixture(t, func(_ *transmitter.Settings, o *transmitter.Options) { o.OutboxStore = box })
-	id := f.createStream(nil)
-	_, queued, err := box.Enqueue(ctx, transmitter.NewOutboxEntry(transmitter.OutboxOwner{Kind: transmitter.OutboxPush, Issuer: issuer, Name: id},
-		"queued-for-push", "https://schemas.openid.net/secevent/caep/event-type/session-revoked", "a.b.c"))
-	must(t, err)
-	if !queued {
-		t.Fatal("not queued")
+// changingBox is an outbox before whose next entry something happens: what changes the stream
+// then does not see the SET that is about to be queued.
+type changingBox struct {
+	transmitter.OutboxStore
+	beforeQueued func()
+	// failNextMove has the next move to the poll fail, once
+	failNextMove atomic.Bool
+}
+
+func (s *changingBox) ChangeKind(c context.Context, owner transmitter.OutboxOwner, kind string) (int, error) {
+	if kind == transmitter.OutboxPoll && s.failNextMove.CompareAndSwap(true, false) {
+		return 0, errors.New("temporary store failure")
 	}
-	if summary := f.push(); summary.DeadLettered != 0 || summary.Delivered != 0 {
-		t.Fatalf("%+v", summary)
+	return s.OutboxStore.ChangeKind(c, owner, kind)
+}
+
+func (s *changingBox) Enqueue(c context.Context, e transmitter.OutboxEntry) (*transmitter.OutboxEntry, bool, error) {
+	if change := s.beforeQueued; change != nil {
+		s.beforeQueued = nil
+		change()
+	}
+	return s.OutboxStore.Enqueue(c, e)
+}
+
+// The handler alone, as an application may use it: a SET whose stream is polled by now is put
+// off and whoever is to hand it over is told of the stream; it is not given up, as it is one
+// of the stream still.
+func TestSETQueuedForAStreamThatIsPolledNowIsPutOffAndNotGivenUp(t *testing.T) {
+	streams := transmitter.NewInMemoryStreamStore()
+	f := newFixture(t, func(_ *transmitter.Settings, o *transmitter.Options) { o.StreamStore = streams })
+	id := f.createStream(nil)
+	entry := transmitter.NewOutboxEntry(transmitter.OutboxOwner{Kind: transmitter.OutboxPush, Issuer: issuer, Name: id},
+		"queued-for-push", eventtypes.CaepSessionRevoked, "a.b.c")
+	var told []string
+	handler := &transmitter.PushDeliveryHandler{StreamStore: streams, Pusher: f.pusher,
+		NoLongerPushed: func(_ context.Context, stream *transmitter.EventStream) error {
+			told = append(told, stream.StreamID())
+			return nil
+		}}
+	outcome := func(handler *transmitter.PushDeliveryHandler) transmitter.OutboxOutcome {
+		t.Helper()
+		delivery, err := handler.Prepare(ctx, entry)
+		must(t, err)
+		result, err := delivery(ctx)
+		must(t, err)
+		return result.Outcome
+	}
+	if outcome(handler) != transmitter.OutcomeDefer || len(told) != 1 || told[0] != id {
+		t.Fatalf("told of %v", told)
+	}
+	// nobody to tell: put off all the same
+	if outcome(&transmitter.PushDeliveryHandler{StreamStore: streams, Pusher: f.pusher}) != transmitter.OutcomeDefer {
+		t.Fatal("given up")
+	}
+}
+
+// The hand-over may fail, a store that is away for a moment. That is no attempt to push: with a
+// single attempt allowed the SET would be given up without ever having been pushed, and
+// nothing would move it to the poll afterwards.
+func TestHandOverThatFailsCostsNoAttempt(t *testing.T) {
+	streams := transmitter.NewInMemoryStreamStore()
+	f := newFixture(t, func(_ *transmitter.Settings, o *transmitter.Options) { o.StreamStore = streams })
+	id := f.createStream(nil)
+	entry := transmitter.NewOutboxEntry(transmitter.OutboxOwner{Kind: transmitter.OutboxPush, Issuer: issuer, Name: id},
+		"queued-for-push", eventtypes.CaepSessionRevoked, "a.b.c")
+	handler := &transmitter.PushDeliveryHandler{StreamStore: streams, Pusher: f.pusher,
+		NoLongerPushed: func(context.Context, *transmitter.EventStream) error {
+			return errors.New("postgres://db.internal/outbox is away")
+		}}
+	delivery, err := handler.Prepare(ctx, entry)
+	must(t, err)
+	result, err := delivery(ctx)
+	must(t, err)
+	if result.Outcome != transmitter.OutcomeDefer {
+		t.Fatalf("outcome %v", result.Outcome)
+	}
+	if !strings.Contains(result.Message, "*errors.errorString") || strings.Contains(result.Message, "db.internal") {
+		t.Fatalf("message %q", result.Message)
+	}
+}
+
+func TestFailedHandOverDoesNotSpendTheLastPushAttempt(t *testing.T) {
+	box := &changingBox{OutboxStore: transmitter.NewInMemoryOutboxStore(nil)}
+	f := newFixture(t, func(_ *transmitter.Settings, o *transmitter.Options) {
+		o.OutboxStore = box
+		push := transmitter.DefaultOutboxSettings(transmitter.OutboxPush)
+		push.Interval = 0
+		push.Backoff = transmitter.OutboxBackoff{MaxAttempts: 1, Delays: []time.Duration{time.Second}}
+		o.PushSettings = &push
+		// the tick the drainer is woken for runs at once
+		o.Execute = func(tick func()) { tick() }
+	})
+	id := f.createStream(pushDelivery("https://rx.example/push", ""))
+	pushedBefore := len(f.pusher.pushed)
+	box.beforeQueued = func() {
+		_, err := f.transmitter.Streams().UpdateStream(ctx, receiverName, id, ssf.NewStreamRequestBuilder().Delivery(ssf.PollDelivery()).MustBuild())
+		must(t, err)
+	}
+	inTransaction, committed := transmitter.InTransaction(ctx)
+	jtis, err := f.transmitter.Publish(inTransaction, ssf.NewGenericEvent("CaepSessionRevoked", nil), ssf.IssSub(issuer, "alice"))
+	must(t, err)
+	if len(jtis) != 1 || box.beforeQueued != nil {
+		t.Fatalf("%v", jtis)
+	}
+	// the commit: the drainer first, then the look at the stream
+	box.failNextMove.Store(true)
+	committed()
+	if box.failNextMove.Load() {
+		t.Fatal("nothing tried to move the SET")
+	}
+	// The store is back. Reconcile synchronously even if the background check has yet to run.
+	_, err = f.transmitter.Streams().UpdateStream(ctx, receiverName, id, ssf.NewStreamRequestBuilder().Description("reconcile").MustBuild())
+	must(t, err)
+
+	if len(f.pusher.pushed) != pushedBefore {
+		t.Fatal("pushed to a stream that is polled")
 	}
 	dead, err := f.transmitter.Outbox().DeadLetters(ctx, transmitter.OutboxPush, 10)
 	must(t, err)
 	if len(dead) != 0 {
-		t.Fatalf("%d given up", len(dead))
+		t.Fatalf("given up: %s", dead[0].LastError)
 	}
-	ssftest.Eventually(t, 3*time.Second, "the SET goes the way of its stream", func() bool {
-		sets, _ := f.poll(id, nil)
-		return sets["queued-for-push"] != ""
+	if sets, _ := f.poll(id, nil); sets[jtis[0]] == "" {
+		t.Fatalf("not to be had with a poll: %v", sets)
+	}
+}
+
+// A SET is published in a transaction for a stream that is pushed to, and before the
+// transaction commits the receiver has its stream polled. The change does not see the SET, and
+// after the commit the drainer may come to it before the look at what became of the stream
+// does. The SET is one of the stream all the same: it is to be had with a poll, and not given
+// up.
+func TestSETQueuedForAStreamThatIsPolledByTheTimeItIsPushedGoesToThePoll(t *testing.T) {
+	box := &changingBox{OutboxStore: transmitter.NewInMemoryOutboxStore(nil)}
+	f := newFixture(t, func(_ *transmitter.Settings, o *transmitter.Options) {
+		o.OutboxStore = box
+		// the tick the drainer is woken for runs at once
+		o.Execute = func(tick func()) { tick() }
 	})
+	id := f.createStream(pushDelivery("https://rx.example/push", ""))
+	pushedBefore := len(f.pusher.pushed)
+	box.beforeQueued = func() {
+		_, err := f.transmitter.Streams().UpdateStream(ctx, receiverName, id, ssf.NewStreamRequestBuilder().Delivery(ssf.PollDelivery()).MustBuild())
+		must(t, err)
+	}
+	inTransaction, committed := transmitter.InTransaction(ctx)
+	jtis, err := f.transmitter.Publish(inTransaction, ssf.NewGenericEvent("CaepSessionRevoked", nil), ssf.IssSub(issuer, "alice"))
+	must(t, err)
+	if len(jtis) != 1 || box.beforeQueued != nil {
+		t.Fatalf("%v", jtis)
+	}
+	// the commit: the drainer first, then the look at the stream
+	committed()
+
+	if len(f.pusher.pushed) != pushedBefore {
+		t.Fatal("pushed to a stream that is polled")
+	}
+	dead, err := f.transmitter.Outbox().DeadLetters(ctx, transmitter.OutboxPush, 10)
+	must(t, err)
+	if len(dead) != 0 {
+		t.Fatalf("given up: %s", dead[0].LastError)
+	}
+	if sets, _ := f.poll(id, nil); sets[jtis[0]] == "" {
+		t.Fatalf("not to be had with a poll: %v", sets)
+	}
+}
+
+// An entry a tick holds is one that waits as well: it goes with the others when its stream is
+// delivered in another way, and is not that tick's any more. The drainer relies on it for a
+// SET it finds waiting to be pushed for a stream that is polled by now, which it hands over
+// while it holds it.
+func TestEntryATickHoldsChangesItsKindAsWellAndIsNotThatTicksAnyMore(t *testing.T) {
+	clock := newTestClock()
+	store := transmitter.NewInMemoryOutboxStore(clock.Now)
+	alice := transmitter.OutboxOwner{Kind: transmitter.OutboxPush, Issuer: issuer, Name: "alice"}
+	_, _, err := store.Enqueue(ctx, transmitter.NewOutboxEntry(alice, "a1", eventtypes.CaepSessionRevoked, "payload"))
+	must(t, err)
+	claim := func(token string) []transmitter.OutboxEntry {
+		claimed, err := store.ClaimDue(ctx, transmitter.OutboxClaim{Kind: transmitter.OutboxPush, Token: token, Lease: time.Minute, Limit: 10})
+		must(t, err)
+		return claimed
+	}
+	held := claim("t1")
+	if len(held) != 1 {
+		t.Fatalf("%d claimed", len(held))
+	}
+	if moved, err := store.ChangeKind(ctx, alice, transmitter.OutboxPoll); err != nil || moved != 1 {
+		t.Fatalf("%d %v", moved, err)
+	}
+	// what the tick says of it afterwards changes nothing
+	if deferred, err := store.Defer(ctx, held[0].ID, "t1", clock.Now().Add(5*time.Second), "handed over"); err != nil || deferred != nil {
+		t.Fatalf("%v %v", deferred, err)
+	}
+	if given, err := store.MarkDeadLetter(ctx, held[0].ID, "t1", "orphaned", false, transmitter.Orphaned); err != nil || given != nil {
+		t.Fatalf("%v %v", given, err)
+	}
+	polled := alice.WithKind(transmitter.OutboxPoll)
+	pending, err := store.FindPending(ctx, polled, 10)
+	must(t, err)
+	count, err := store.Count(ctx, polled, transmitter.OutboxPending)
+	must(t, err)
+	if len(pending) != 1 || pending[0].CorrelationID != "a1" || count != 1 || len(claim("t2")) != 0 {
+		t.Fatalf("%d pending, %d counted", len(pending), count)
+	}
 }
