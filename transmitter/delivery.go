@@ -729,18 +729,7 @@ func (h *PushDeliveryHandler) Prepare(ctx context.Context, entry OutboxEntry) (O
 	case earlier && !whatever:
 		return h.orphaned(entry, "queued before the stream was disabled")
 	case !stream.IsPush():
-		// not given up: the SET is one of the stream, which is polled by now. What is told
-		// moves it to the poll, and the entry with it, so that putting it off changes nothing
-		// then; if it could not be moved, it is looked at again
-		// What is told may fail, a store that cannot be reached for instance: that is no
-		// attempt to push, so it is put off as well and costs none
-		reason := "the stream is polled now, the SET is handed over"
-		if h.NoLongerPushed != nil {
-			if err := h.NoLongerPushed(ctx, stream); err != nil {
-				reason = "the stream is polled now, the SET could not be handed over: " + typeOf(err)
-			}
-		}
-		return Settled(DeferFor(handOverDelay, reason)), nil
+		return Settled(h.handedOver(ctx, stream)), nil
 	case !stream.IsEnabled() && !aboutStatus:
 		return Settled(DeferFor(pausedDelay, "the stream is paused")), nil
 	}
@@ -813,11 +802,49 @@ func (h *PushDeliveryHandler) Prepare(ctx context.Context, entry OutboxEntry) (O
 	carried := carriedOf(entry.Metadata)
 	return func(ctx context.Context) (result OutboxResult, err error) {
 		orNoObservations(h.Observations).Push(ctx, set, carried, func(ctx context.Context) string {
-			result = push(ctx)
+			result = h.unlessPolledNow(ctx, entry, push(ctx))
 			return outcomeWord(result)
 		})
 		return result, nil
 	}, nil
+}
+
+// handedOver is the result for the SET of a stream that is polled by now. It is not given up:
+// it is one of the stream. What is told moves it to the poll, and the entry with it, so that
+// putting it off changes nothing then; if it could not be moved, it is looked at again. What
+// is told may fail, a store that cannot be reached for instance: that is no attempt to push,
+// so the SET is put off as well and no attempt is counted.
+func (h *PushDeliveryHandler) handedOver(ctx context.Context, stream *EventStream) OutboxResult {
+	reason := "the stream is polled now, the SET is handed over"
+	if h.NoLongerPushed != nil {
+		if err := h.NoLongerPushed(ctx, stream); err != nil {
+			reason = "the stream is polled now, the SET could not be handed over: " + typeOf(err)
+		}
+	}
+	return DeferFor(handOverDelay, reason)
+}
+
+// unlessPolledNow is the result of a push, unless the push failed for a stream that became a
+// polled one while it was under way. A push that failed is tried again by the rules of a
+// push, and given up by them: after the last attempt, or when the receiver asked for more
+// patience than a SET may wait. None of that is for such a stream. A change of the stream
+// leaves the entry of the push to its tick, so the tick looks at the stream once more before
+// it says that the push failed, and hands the SET over. A SET the receiver refused is given
+// up all the same: the receiver has seen it (RFC 8935, section 2.3).
+func (h *PushDeliveryHandler) unlessPolledNow(ctx context.Context, entry OutboxEntry, result OutboxResult) OutboxResult {
+	if result.Outcome != OutcomeRetry && result.Outcome != OutcomeDefer {
+		return result
+	}
+	current, err := h.StreamStore.Find(ctx, entry.Issuer, entry.Owner)
+	if err != nil {
+		// not known: put off without an attempt counted, as the attempt that would be
+		// counted may be the last one of a SET that is to be fetched
+		return DeferFor(handOverDelay, "the push failed and the stream could not be read: "+typeOf(err))
+	}
+	if current != nil && !current.IsPush() {
+		return h.handedOver(ctx, current)
+	}
+	return result
 }
 
 // registrationOf finds the registration of a receiver when it is asked for, once.

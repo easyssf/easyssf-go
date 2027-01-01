@@ -1174,6 +1174,42 @@ func TestHandOverThatFailsCostsNoAttempt(t *testing.T) {
 	}
 }
 
+// awayAfter is a stream store that can be read a number of times and is away after that.
+type awayAfter struct {
+	transmitter.StreamStore
+	reads, readable int
+}
+
+func (s *awayAfter) Find(c context.Context, issuer, streamID string) (*transmitter.EventStream, error) {
+	if s.reads++; s.reads > s.readable {
+		return nil, errors.New("postgres://db.internal/streams is away")
+	}
+	return s.StreamStore.Find(c, issuer, streamID)
+}
+
+// After a push that failed the handler looks at the stream once more, as it may be polled by
+// now. If the stream cannot be read, the attempt is not counted: it might be the last one of a
+// SET that is to be fetched.
+func TestFailedPushOfAStreamThatCannotBeReadAfterwardsCostsNoAttempt(t *testing.T) {
+	streams := &awayAfter{StreamStore: transmitter.NewInMemoryStreamStore(), readable: 1 << 30}
+	f := newFixture(t, func(_ *transmitter.Settings, o *transmitter.Options) { o.StreamStore = streams })
+	id := f.createStream(pushDelivery("https://rx.example/push", ""))
+	f.pusher.fallback = transmitter.PushResult{Outcome: transmitter.PushFailed, Error: "down"}
+	entry := transmitter.NewOutboxEntry(transmitter.OutboxOwner{Kind: transmitter.OutboxPush, Issuer: issuer, Name: id},
+		"queued-for-push", eventtypes.CaepSessionRevoked, "a.b.c")
+	streams.reads, streams.readable = 0, 1
+	delivery, err := (&transmitter.PushDeliveryHandler{StreamStore: streams, Pusher: f.pusher}).Prepare(ctx, entry)
+	must(t, err)
+	result, err := delivery(ctx)
+	must(t, err)
+	if streams.reads != 2 || result.Outcome != transmitter.OutcomeDefer {
+		t.Fatalf("%d reads, outcome %v", streams.reads, result.Outcome)
+	}
+	if !strings.Contains(result.Message, "*errors.errorString") || strings.Contains(result.Message, "db.internal") {
+		t.Fatalf("message %q", result.Message)
+	}
+}
+
 func TestFailedHandOverDoesNotSpendTheLastPushAttempt(t *testing.T) {
 	box := &changingBox{OutboxStore: transmitter.NewInMemoryOutboxStore(nil)}
 	f := newFixture(t, func(_ *transmitter.Settings, o *transmitter.Options) {

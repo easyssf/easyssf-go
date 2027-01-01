@@ -616,6 +616,70 @@ func TestSETPublishedWhileItsStreamBecomesPolledIsPushedOrFetched(t *testing.T) 
 	})
 }
 
+func TestFailedLastPushIsFetchedWhenTheStreamBecamePolledDuringThePush(t *testing.T) {
+	checkFailedPushAcrossChange(t, 0)
+}
+
+func TestRetryAfterOfPreviousEndpointDoesNotExpireASETOfAPolledStream(t *testing.T) {
+	checkFailedPushAcrossChange(t, time.Hour)
+}
+
+// changingPusher is a pusher during whose push something happens, and whose push fails.
+type changingPusher struct {
+	during     func()
+	retryAfter time.Duration
+	pushes     int
+}
+
+func (p *changingPusher) Push(context.Context, transmitter.PushRequest) transmitter.PushResult {
+	p.pushes++
+	p.during()
+	return transmitter.PushResult{Outcome: transmitter.PushFailed, Status: 503, Error: "HTTP 503", RetryAfter: p.retryAfter, AsksToWait: p.retryAfter > 0}
+}
+
+// A push fails, its last attempt or with a Retry-After longer than a SET may wait, for a
+// stream that became a polled one while the push was under way: the SET is handed over and
+// fetched, and not given up by the rules of a push.
+func checkFailedPushAcrossChange(t *testing.T, retryAfter time.Duration) {
+	each(t, func(t *testing.T, db database) {
+		clock := newTestClock()
+		other := node(t, db, clock, &counting{}, nil)
+		var id string
+		pusher := &changingPusher{retryAfter: retryAfter, during: func() {
+			if _, err := other.Streams().UpdateStream(ctx, rx, id, ssf.NewStreamRequestBuilder().Delivery(ssf.PollDelivery()).MustBuild()); err != nil {
+				t.Error(err)
+			}
+		}}
+		push := transmitter.DefaultOutboxSettings(transmitter.OutboxPush)
+		push.Backoff = transmitter.OutboxBackoff{MaxAttempts: 1, Delays: []time.Duration{time.Second}}
+		push.PendingMaxAge = 5 * time.Minute
+		stores := sqlstore.NewStores(db.ops, prefix, clock.Now)
+		publisher, err := transmitter.New(transmitter.NewSettings(issuer), signer(t),
+			stores.Options(transmitter.Options{Pusher: pusher, Clock: clock.Now, Execute: func(func()) {}, PushSettings: &push}))
+		must(t, err)
+		t.Cleanup(func() { publisher.Stop(ctx) })
+		stream, err := other.Streams().CreateStream(ctx, rx, ssf.NewStreamRequestBuilder().Delivery(ssf.PushDelivery(mustURL(t, "https://rx.example/push"))).MustBuild())
+		must(t, err)
+		id = stream.StreamID()
+		defer func() { _ = other.Streams().DeleteStream(ctx, rx, id) }()
+		jti := publish(t, publisher, "alice")[0]
+		drainer := publisher.OutboxDelivery().PushDrainer()
+		drainer.Tick(ctx)
+		clock.Advance(6 * time.Second)
+		drainer.Tick(ctx)
+		clock.Advance(5 * time.Minute)
+		drainer.Tick(ctx)
+		counts, err := publisher.Outbox().Counts(ctx, transmitter.OutboxPush)
+		must(t, err)
+		if pusher.pushes != 1 || counts[transmitter.OutboxDeadLetter] != 0 {
+			t.Fatalf("%d pushes, %v", pusher.pushes, counts)
+		}
+		if waiting := poll(t, other, id, nil); len(waiting) != 1 || waiting[jti] == nil {
+			t.Fatalf("to be fetched: %v", waiting)
+		}
+	})
+}
+
 // A drainer does not push what a transaction has not committed, also when it is run by hand
 // with the context of that transaction: its claim is refused.
 func TestDrainerPushesNothingWithTheContextOfATransaction(t *testing.T) {
