@@ -584,7 +584,14 @@ func TestSETPublishedWhileItsStreamBecomesPolledIsPushedOrFetched(t *testing.T) 
 				t.Fatalf("round %d: unexpected SETs %v", round, sent.jtis)
 			}
 			jti := sent.jtis[0]
-			// what could not be handed over at once is, a moment later
+			// what could not be handed over at once, as the streams were being changed, is put
+			// off and handed over with the next look. The clock of the test stands still: the
+			// SET is due when it is moved on, and the drainer looks when it is told to
+			for look := 0; look < 3 && toPush()[transmitter.OutboxPending] != 0; look++ {
+				clock.Advance(6 * time.Second)
+				other.OutboxDelivery().PushDrainer().Tick(ctx)
+			}
+			// the look at the stream after a publication is one of the background here
 			ssftest.Eventually(t, 10*time.Second, "no SET is left to be pushed", func() bool {
 				return toPush()[transmitter.OutboxPending] == 0
 			})
