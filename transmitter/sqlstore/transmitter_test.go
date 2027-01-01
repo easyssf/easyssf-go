@@ -471,8 +471,9 @@ func TestSETOfATransactionFollowsItsStreamThatWasChangedFromPushToPollBeforeTheC
 			t.Skip("one connection: nobody else changes a stream while the transaction is open")
 		}
 		stores := sqlstore.NewStores(db.ops, prefix, nil)
+		pusher := &counting{}
 		// the tick the drainer is woken for runs at once, before the look at the stream
-		sender, err := transmitter.New(transmitter.NewSettings(issuer), signer(t), stores.Options(transmitter.Options{Pusher: &counting{}, Execute: func(tick func()) { tick() }}))
+		sender, err := transmitter.New(transmitter.NewSettings(issuer), signer(t), stores.Options(transmitter.Options{Pusher: pusher, Execute: func(tick func()) { tick() }}))
 		must(t, err)
 		defer sender.Stop(ctx)
 		stream, err := sender.Streams().CreateStream(ctx, rx, ssf.NewStreamRequestBuilder().Delivery(ssf.PushDelivery(mustURL(t, "https://rx.example/push"))).MustBuild())
@@ -513,6 +514,105 @@ func TestSETOfATransactionFollowsItsStreamThatWasChangedFromPushToPollBeforeTheC
 			}
 			return poll(t, sender, id, nil)[ids[0]] != nil
 		})
+		if pusher.count() != 0 {
+			t.Fatal("pushed to a stream that is polled")
+		}
+	})
+}
+
+// One node publishes for a pushed stream, and pushes at once, while another makes the stream a
+// polled one, again and again. Whichever is first: the SET is pushed, or it is there to be
+// fetched, and it is never given up or left where nobody delivers it. Not both: the change
+// leaves a SET whose push is under way to the tick that pushes it.
+func TestSETPublishedWhileItsStreamBecomesPolledIsPushedOrFetched(t *testing.T) {
+	each(t, func(t *testing.T, db database) {
+		clock := newTestClock()
+		pusher := &counting{}
+		immediate := func(t *testing.T) *transmitter.Transmitter {
+			t.Helper()
+			stores := sqlstore.NewStores(db.ops, prefix, clock.Now)
+			// the tick the drainer is woken for runs at once
+			built, err := transmitter.New(transmitter.NewSettings(issuer), signer(t),
+				stores.Options(transmitter.Options{Pusher: pusher, Clock: clock.Now, Execute: func(tick func()) { tick() }}))
+			must(t, err)
+			t.Cleanup(func() { built.Stop(ctx) })
+			return built
+		}
+		one, other := immediate(t), immediate(t)
+		endpoint := ssf.PushDelivery(mustURL(t, "https://rx.example/push"))
+		stream, err := one.Streams().CreateStream(ctx, rx, ssf.NewStreamRequestBuilder().Delivery(endpoint).MustBuild())
+		must(t, err)
+		id := stream.StreamID()
+		defer func() { _ = one.Streams().DeleteStream(ctx, rx, id) }()
+		toPush := func() map[transmitter.OutboxStatus]int64 {
+			t.Helper()
+			counts, err := one.Outbox().Counts(ctx, transmitter.OutboxPush)
+			must(t, err)
+			return counts
+		}
+		const rounds = 40
+		pushedSETs, fetchedSETs := 0, 0
+		for round := range rounds {
+			_, err := one.Streams().UpdateStream(ctx, rx, id, ssf.NewStreamRequestBuilder().Delivery(endpoint).MustBuild())
+			must(t, err)
+			pushedBefore := pusher.count()
+			start := make(chan struct{})
+			type publication struct {
+				jtis []string
+				err  error
+			}
+			published, polledNow := make(chan publication, 1), make(chan error, 1)
+			go func() {
+				<-start
+				jtis, err := other.Publish(ctx, ssf.NewGenericEvent("CaepSessionRevoked", nil), ssf.IssSub(issuer, "alice"))
+				published <- publication{jtis, err}
+			}()
+			// a little later each round, so that the change comes before the SET is queued,
+			// while it is pushed and after
+			delay := time.Duration(round) * 250 * time.Microsecond
+			go func() {
+				<-start
+				time.Sleep(delay)
+				_, err := one.Streams().UpdateStream(ctx, rx, id, ssf.NewStreamRequestBuilder().Delivery(ssf.PollDelivery()).MustBuild())
+				polledNow <- err
+			}()
+			close(start)
+			sent := <-published
+			must(t, sent.err)
+			must(t, <-polledNow)
+			if len(sent.jtis) != 1 {
+				t.Fatalf("round %d: unexpected SETs %v", round, sent.jtis)
+			}
+			jti := sent.jtis[0]
+			// what could not be handed over at once is, a moment later
+			ssftest.Eventually(t, 10*time.Second, "no SET is left to be pushed", func() bool {
+				return toPush()[transmitter.OutboxPending] == 0
+			})
+			if given := toPush()[transmitter.OutboxDeadLetter]; given != 0 {
+				t.Fatalf("round %d: %d given up", round, given)
+			}
+			waiting := poll(t, one, id, nil)
+			if pushed := pusher.count() - pushedBefore; pushed == 0 {
+				if len(waiting) != 1 || waiting[jti] == nil {
+					t.Fatalf("round %d: not pushed, and to be fetched: %v", round, waiting)
+				}
+				fetchedSETs++
+			} else {
+				// a push that was under way when the stream changed is noted when it is
+				// over: the SET is not there to be fetched as well
+				if pushed != 1 || len(waiting) != 0 {
+					t.Fatalf("round %d: pushed %d times, and to be fetched: %v", round, pushed, waiting)
+				}
+				pushedSETs++
+			}
+			poll(t, one, id, ssf.Claims{"ack": []any{jti}, "maxEvents": 0})
+			toFetch, err := one.Outbox().Counts(ctx, transmitter.OutboxPoll)
+			must(t, err)
+			if toFetch[transmitter.OutboxPending] != 0 {
+				t.Fatalf("round %d: %v left to be fetched", round, toFetch)
+			}
+		}
+		t.Logf("%d pushed, %d fetched", pushedSETs, fetchedSETs)
 	})
 }
 
