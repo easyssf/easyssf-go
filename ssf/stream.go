@@ -2,6 +2,7 @@ package ssf
 
 import (
 	"bytes"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -135,7 +136,9 @@ func (s *StreamConfiguration) Satisfies(request *StreamRequest) bool {
 		if !requested.HasSameTargetAs(delivery) {
 			return false
 		}
-		if header := requested.AuthorizationHeader(); header != "" && header != delivery.AuthorizationHeader() {
+		// a secret: compared without saying how much of it is the same by the time it takes
+		if header := requested.AuthorizationHeader(); header != "" &&
+			subtle.ConstantTimeCompare([]byte(header), []byte(delivery.AuthorizationHeader())) != 1 {
 			return false
 		}
 		if !holds(ObjectMember(s.claims, "delivery"), requested.AdditionalProperties()) {

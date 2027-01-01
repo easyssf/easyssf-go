@@ -118,6 +118,18 @@ func TestStreamDoesNotSatisfyARequestThatDiffers(t *testing.T) {
 	if ssf.NewStreamConfiguration(nil).Satisfies(ssf.PollRequest(nil, "")) {
 		t.Fatal("a configuration without delivery is not polled")
 	}
+	// or sends another one than the receiver asks for, of the same length or not
+	withHeader := push()
+	withHeader["authorization_header"] = "Bearer secret"
+	authorized := ssf.NewStreamConfiguration(ssf.Claims{"delivery": withHeader, "events_requested": []any{eventtypes.CaepSessionRevoked}})
+	for _, other := range []string{"Bearer secreT", "Bearer secret2", "Bearer", "Bearer s\u00e9cret"} {
+		if authorized.Satisfies(ssf.PushRequest(pushEndpoint, other, []string{"CaepSessionRevoked"}, "")) {
+			t.Fatalf("satisfied with %q", other)
+		}
+	}
+	if !authorized.Satisfies(ssf.PushRequest(pushEndpoint, "Bearer secret", []string{"CaepSessionRevoked"}, "")) {
+		t.Fatal("not satisfied with the header it has")
+	}
 }
 
 func TestStreamDoesNotSatisfyARequestWithOtherAdditionalProperties(t *testing.T) {

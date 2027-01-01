@@ -67,6 +67,10 @@ the SETs whose `jti` no store keeps instead of fetching them for good.
     an authorization server and a push endpoint with user information are refused. Why a key
     is no JWK is said without the words of the parser for a text that is no JSON, and without
     the values of the private members otherwise.
+- `StreamConfiguration.Satisfies` compares the `authorization_header` of a push delivery in
+  constant time, as the push endpoint does with the header of a request. The receiver asks it
+  whether the stream a transmitter returned is the one it wants, with the header it expects.
+  Found in the JavaScript port.
 
 ### Breaking changes
 
