@@ -103,6 +103,18 @@ func TestRejectsAgeLimitThatIsNotPositiveOrForNothing(t *testing.T) {
 			t.Fatalf("%s: %v", name, policy)
 		}
 	}
+	// nor is what ends like a namespace and is the start of no URI
+	for _, noNamespace := range []string{"foo/", "/", ":", "caep events:", "1abc:"} {
+		if _, err := receiver.NewSETMaxAgePolicyBuilder().MaxAgeOf(noNamespace, 5*time.Minute).Build(); err == nil || !strings.Contains(err.Error(), noNamespace) {
+			t.Fatalf("%q by name: %v", noNamespace, err)
+		}
+		if _, err := receiver.NewSETMaxAgePolicyBuilder().NamespaceMaxAge(noNamespace, 5*time.Minute).Build(); err == nil {
+			t.Fatalf("%q as a namespace", noNamespace)
+		}
+	}
+	if _, err := receiver.NewSETMaxAgePolicyBuilder().NamespaceMaxAge("schemas.openid.net/secevent/", 5*time.Minute).Build(); err == nil {
+		t.Fatal("a namespace without a scheme")
+	}
 	if _, err := receiver.NewSETMaxAgePolicyBuilder().MaxAgeOf("CaepSessionRevokd", time.Minute).Build(); !strings.Contains(err.Error(), "is no event type") {
 		t.Fatal(err)
 	}

@@ -743,6 +743,12 @@ func TestAgeLimitForNothingFailsTheValidation(t *testing.T) {
 	if err := config.Validate(); err == nil || !strings.Contains(err.Error(), "easyssf.receiver.transmitters.other.set-validation.event-max-age.nothing") {
 		t.Fatal(err)
 	}
+	// what ends like a namespace and is the start of no URI is one for nothing as well
+	other.SetValidation.EventMaxAge = map[string]receiver.Duration{"foo/": receiver.D(time.Minute)}
+	config.Transmitters = map[string]receiver.TransmitterConfig{"other": other}
+	if err := config.Validate(); err == nil || !strings.Contains(err.Error(), "easyssf.receiver.transmitters.other.set-validation.event-max-age.foo/: 'foo/' is the start of no event type") {
+		t.Fatal(err)
+	}
 }
 
 // SsfSetMaxAgeEnvironmentTests: a family of event types of the application, a profile that is

@@ -443,7 +443,8 @@ the SETs whose `jti` no store keeps instead of fetching them for good.
   `NewSETMaxAgePolicyBuilder`, whose `MaxAgeOf(name, maxAge)` reads the names a configuration
   has for them. In the configuration: `easyssf.receiver.set-validation.max-age` and
   `set-validation.event-max-age.<event, family or namespace>`, per transmitter; a name that is
-  none of these fails the validation, so that a limit is never one for nothing. `receiver.New`
+  none of these fails the validation, so that a limit is never one for nothing; what URIs start
+  with begins with a scheme, so `foo/` is refused as well, also by `NamespaceMaxAge`. `receiver.New`
   gives the age limits of the configuration and the policies of `WithSETPolicy` to the verifier
   each transmitter has in the end, also one a customizer puts in: a `JWTVerifier` gets them in
   its options, any other verifier around it (`ApplySETPolicies`). Nothing is refused by default:

@@ -507,7 +507,8 @@ set-validation:
 
 The event type comes before such a start, the longest start first, that before the family, and
 that before `max-age`; a SET with several events is held to the shortest. A name that is none of
-these fails `Config.Validate`, and an alias is found whatever its case is. A transmitter delivers
+these fails `Config.Validate`, as does a start without the scheme of a URI (`foo/`), and an alias
+is found whatever its case is. A transmitter delivers
 a SET again that could not be delivered, with the `iat` it had: the limit has to be longer than
 the transmitter keeps trying, or SETs are lost that way. The age is taken without a clock skew.
 

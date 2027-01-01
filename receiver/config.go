@@ -358,6 +358,10 @@ func (v SetValidationConfig) maxAgePolicy(prefix string, eventType func(string) 
 		case family != 0:
 			builder.FamilyMaxAge(family, maxAge)
 		case strings.HasSuffix(name, "/") || strings.HasSuffix(name, ":"):
+			if !uriStart.MatchString(name) {
+				failures = append(failures, fmt.Sprintf("%s: '%s' is the start of no event type: what URIs start with begins with a scheme", key, name))
+				continue
+			}
 			builder.NamespaceMaxAge(name, maxAge)
 		default:
 			uri, _, ok := eventType(name)

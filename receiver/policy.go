@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -256,15 +257,26 @@ func (b *SETMaxAgePolicyBuilder) EventMaxAge(eventType string, maxAge time.Durat
 	return b
 }
 
+// uriStart is the scheme an absolute URI starts with (RFC 3986, section 3.1).
+var uriStart = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9+.-]*:`)
+
 // NamespaceMaxAge says how old a SET with an event may be whose type starts with the namespace:
 // the event types of a profile or of an application,
-// https://schemas.openid.net/secevent/wise/event-type/ for instance.
+// https://schemas.openid.net/secevent/wise/event-type/ for instance. A namespace that does not
+// start with the scheme of a URI, foo/ for instance, is an error of Build, as it is the start
+// of no event type.
 func (b *SETMaxAgePolicyBuilder) NamespaceMaxAge(namespace string, maxAge time.Duration) *SETMaxAgePolicyBuilder {
 	if strings.TrimSpace(namespace) == "" {
 		return b.fail("namespace must not be empty")
 	}
 	if maxAge <= 0 {
 		return b.fail("maxAge must be positive")
+	}
+	// an event type is an absolute URI (RFC 8417, section 2.2), which starts with a scheme
+	// (RFC 3986, section 3.1): what starts otherwise is the start of no event type, and would
+	// be a limit for nothing
+	if !uriStart.MatchString(namespace) {
+		return b.fail("namespace must be what absolute URIs start with, a scheme at least: '%s'", namespace)
 	}
 	b.byNamespace[namespace] = maxAge
 	return b
