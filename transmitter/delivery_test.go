@@ -1102,11 +1102,11 @@ type changingBox struct {
 	failNextMove atomic.Bool
 }
 
-func (s *changingBox) ChangeKind(c context.Context, owner transmitter.OutboxOwner, kind string) (int, error) {
+func (s *changingBox) HandOver(c context.Context, owner transmitter.OutboxOwner, kind string) (int, error) {
 	if kind == transmitter.OutboxPoll && s.failNextMove.CompareAndSwap(true, false) {
 		return 0, errors.New("temporary store failure")
 	}
-	return s.OutboxStore.ChangeKind(c, owner, kind)
+	return s.OutboxStore.HandOver(c, owner, kind)
 }
 
 func (s *changingBox) Enqueue(c context.Context, e transmitter.OutboxEntry) (*transmitter.OutboxEntry, bool, error) {
@@ -1260,11 +1260,63 @@ func TestSETQueuedForAStreamThatIsPolledByTheTimeItIsPushedGoesToThePoll(t *test
 	}
 }
 
-// An entry a tick holds is one that waits as well: it goes with the others when its stream is
-// delivered in another way, and is not that tick's any more. The drainer relies on it for a
-// SET it finds waiting to be pushed for a stream that is polled by now, which it hands over
-// while it holds it.
-func TestEntryATickHoldsChangesItsKindAsWellAndIsNotThatTicksAnyMore(t *testing.T) {
+// An entry a tick holds does not change its kind with its stream: a push may be under way for
+// it, and what the tick says of it afterwards has to count, or the SET would be delivered the
+// other way as well. One whose tick is gone, its claim run out, goes with the others.
+func TestEntryATickHoldsKeepsItsKindWhenItsStreamChangesUntilTheClaimHasRunOut(t *testing.T) {
+	clock := newTestClock()
+	store := transmitter.NewInMemoryOutboxStore(clock.Now)
+	alice := transmitter.OutboxOwner{Kind: transmitter.OutboxPush, Issuer: issuer, Name: "alice"}
+	enqueue := func(id string) {
+		t.Helper()
+		_, _, err := store.Enqueue(ctx, transmitter.NewOutboxEntry(alice, id, eventtypes.CaepSessionRevoked, "payload"))
+		must(t, err)
+	}
+	claim := func(token string) []transmitter.OutboxEntry {
+		t.Helper()
+		claimed, err := store.ClaimDue(ctx, transmitter.OutboxClaim{Kind: transmitter.OutboxPush, Token: token, Lease: time.Minute, Limit: 1})
+		must(t, err)
+		return claimed
+	}
+	pendingOf := func(owner transmitter.OutboxOwner) string {
+		t.Helper()
+		pending, err := store.FindPending(ctx, owner, 10)
+		must(t, err)
+		ids := make([]string, 0, len(pending))
+		for _, entry := range pending {
+			ids = append(ids, entry.CorrelationID)
+		}
+		return strings.Join(ids, ",")
+	}
+	enqueue("a1")
+	held := claim("t1")
+	if len(held) != 1 {
+		t.Fatalf("%d claimed", len(held))
+	}
+	enqueue("a2")
+	polled := alice.WithKind(transmitter.OutboxPoll)
+	if moved, err := store.ChangeKind(ctx, alice, transmitter.OutboxPoll); err != nil || moved != 1 || pendingOf(polled) != "a2" {
+		t.Fatalf("%d %v, %s", moved, err, pendingOf(polled))
+	}
+	// the push went well, and the tick says so
+	if delivered, err := store.MarkDelivered(ctx, held[0].ID, "t1"); err != nil || delivered == nil {
+		t.Fatalf("%v %v", delivered, err)
+	}
+	if count, err := store.Count(ctx, alice, transmitter.OutboxDelivered); err != nil || count != 1 {
+		t.Fatalf("%d %v", count, err)
+	}
+
+	enqueue("a3")
+	claim("t2")
+	clock.Advance(time.Minute + time.Second)
+	if moved, err := store.ChangeKind(ctx, alice, transmitter.OutboxPoll); err != nil || moved != 1 || pendingOf(polled) != "a2,a3" {
+		t.Fatalf("%d %v, %s", moved, err, pendingOf(polled))
+	}
+}
+
+// A tick that finds an entry it holds to be of a stream that is not pushed to any more hands
+// it over with the others, and the entry is not that tick's any more.
+func TestEntryATickHoldsIsHandedOverAndIsNotThatTicksAnyMore(t *testing.T) {
 	clock := newTestClock()
 	store := transmitter.NewInMemoryOutboxStore(clock.Now)
 	alice := transmitter.OutboxOwner{Kind: transmitter.OutboxPush, Issuer: issuer, Name: "alice"}
@@ -1279,7 +1331,7 @@ func TestEntryATickHoldsChangesItsKindAsWellAndIsNotThatTicksAnyMore(t *testing.
 	if len(held) != 1 {
 		t.Fatalf("%d claimed", len(held))
 	}
-	if moved, err := store.ChangeKind(ctx, alice, transmitter.OutboxPoll); err != nil || moved != 1 {
+	if moved, err := store.HandOver(ctx, alice, transmitter.OutboxPoll); err != nil || moved != 1 {
 		t.Fatalf("%d %v", moved, err)
 	}
 	// what the tick says of it afterwards changes nothing
@@ -1296,5 +1348,8 @@ func TestEntryATickHoldsChangesItsKindAsWellAndIsNotThatTicksAnyMore(t *testing.
 	must(t, err)
 	if len(pending) != 1 || pending[0].CorrelationID != "a1" || count != 1 || len(claim("t2")) != 0 {
 		t.Fatalf("%d pending, %d counted", len(pending), count)
+	}
+	if again, err := store.HandOver(ctx, polled, transmitter.OutboxPoll); err != nil || again != 0 {
+		t.Fatalf("%d %v", again, err)
 	}
 }

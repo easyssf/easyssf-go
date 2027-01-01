@@ -313,8 +313,16 @@ type OutboxStore interface {
 	// deleted.
 	DiscardQueued(ctx context.Context, owner OutboxOwner, exceptTypes []string) (int, error)
 	// ChangeKind makes what waits for an owner, which has the kind the entries have, entries
-	// of another kind: its stream is delivered in another way now.
+	// of another kind: its stream is delivered in another way now. An entry a tick holds
+	// stays as it is and that tick's: a push that is under way is noted when it is over, and
+	// the SET is not delivered a second time the other way. If the push fails, the drainer
+	// finds the entry for a stream that is not pushed to any more and hands it over
+	// (HandOver).
 	ChangeKind(ctx context.Context, owner OutboxOwner, kind string) (int, error)
+	// HandOver makes what waits for an owner entries of another kind as ChangeKind does, the
+	// entries a tick holds included, which are no tick's afterwards: for the tick that holds
+	// an entry and finds that it is not its to deliver.
+	HandOver(ctx context.Context, owner OutboxOwner, kind string) (int, error)
 	// FindPending reads what is pending for an owner, whether or not it is due and without
 	// claiming it, oldest first: for a receiver that fetches (RFC 8936). None for a limit of 0.
 	FindPending(ctx context.Context, owner OutboxOwner, limit int) ([]OutboxEntry, error)
@@ -729,14 +737,25 @@ func (s *InMemoryOutboxStore) DiscardQueued(_ context.Context, owner OutboxOwner
 
 // ChangeKind implements OutboxStore.
 func (s *InMemoryOutboxStore) ChangeKind(_ context.Context, owner OutboxOwner, kind string) (int, error) {
+	return s.changeKind(owner, kind, false)
+}
+
+// HandOver implements OutboxStore.
+func (s *InMemoryOutboxStore) HandOver(_ context.Context, owner OutboxOwner, kind string) (int, error) {
+	return s.changeKind(owner, kind, true)
+}
+
+func (s *InMemoryOutboxStore) changeKind(owner OutboxOwner, kind string, held bool) (int, error) {
 	if kind == "" {
 		return 0, errors.New("kind must not be empty")
 	}
 	if owner.Kind == kind {
 		return 0, nil
 	}
-	return s.change(func(entry *OutboxEntry) bool { return entry.OwnedBy() == owner && entry.Status.IsQueued() },
-		func(entry *OutboxEntry) { entry.Kind, entry.ClaimToken, entry.ClaimedUntil = kind, "", time.Time{} }), nil
+	now := s.clock()
+	return s.change(func(entry *OutboxEntry) bool {
+		return entry.OwnedBy() == owner && entry.Status.IsQueued() && (held || !s.isClaimed(entry, now))
+	}, func(entry *OutboxEntry) { entry.Kind, entry.ClaimToken, entry.ClaimedUntil = kind, "", time.Time{} }), nil
 }
 
 func (s *InMemoryOutboxStore) list(limit int, matches func(entry *OutboxEntry) bool) []OutboxEntry {

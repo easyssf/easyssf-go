@@ -444,8 +444,10 @@ refused in a transaction, the one of the context or of a store over an `*sql.Tx`
 (`Operations.InTransaction`), so that no drainer pushes through one. A SET that is queued to
 be pushed for a stream that is polled by now is put off by `PushDeliveryHandler` and handed
 over by `OutboxSETDelivery.handOver` (`NoLongerPushed`), as in Java: the drainer may find it
-before the look at its stream moved it, and `ChangeKind` takes an entry a tick holds with the
-others, which a test of each store holds. `NoLongerPushed` returns an error where the Java one
+before the look at its stream moved it. `ChangeKind` leaves an entry a tick holds to that
+tick, as a push may be under way for it and the SET would be delivered both ways otherwise;
+`HandOver` of the outbox store takes it with the others, for the tick that holds it itself. A
+test of each store holds both. `NoLongerPushed` returns an error where the Java one
 throws: the SET is put off then as well, the attempt is not counted, and the entry says so with
 the type of the error.
 `StreamService.SetStatus` for the status a stream has tells the delivery again, where Java

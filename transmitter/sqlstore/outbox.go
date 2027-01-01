@@ -501,7 +501,19 @@ func (s *OutboxStore) ChangeKind(ctx context.Context, owner transmitter.OutboxOw
 	if owner.Kind == kind {
 		return 0, nil
 	}
-	changed, err := s.update(ctx, s.sql.outboxChangeKind(), kind, owner.Kind, ownerKey(owner))
+	changed, err := s.update(ctx, s.sql.outboxChangeKind(), kind, owner.Kind, ownerKey(owner), s.now())
+	return int(changed), err
+}
+
+// HandOver implements transmitter.OutboxStore.
+func (s *OutboxStore) HandOver(ctx context.Context, owner transmitter.OutboxOwner, kind string) (int, error) {
+	if kind == "" {
+		return 0, errors.New("kind must not be empty")
+	}
+	if owner.Kind == kind {
+		return 0, nil
+	}
+	changed, err := s.update(ctx, s.sql.outboxHandOver(), kind, owner.Kind, ownerKey(owner))
 	return int(changed), err
 }
 

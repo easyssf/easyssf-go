@@ -184,7 +184,15 @@ func (s statements) outboxDiscardQueued(except int) string {
 	return "DELETE FROM " + s.outboxTable() + " WHERE KIND = ? AND OWNER_KEY = ? AND STATUS IN " + outboxQueued + exceptTypes(except)
 }
 
+// outboxChangeKind moves what waits for an owner and no tick holds to another kind.
+// Parameters: the new KIND, the KIND until now, OWNER_KEY, now.
 func (s statements) outboxChangeKind() string {
+	return s.outboxHandOver() + " AND (CLAIM_TOKEN IS NULL OR CLAIMED_UNTIL <= ?)"
+}
+
+// outboxHandOver moves what waits for an owner to another kind, what a tick holds included,
+// which is no tick's afterwards. Parameters: the new KIND, the KIND until now, OWNER_KEY.
+func (s statements) outboxHandOver() string {
 	return "UPDATE " + s.outboxTable() + " SET KIND = ?, " + outboxUnclaimed + " WHERE KIND = ? AND OWNER_KEY = ? AND STATUS IN " + outboxQueued
 }
 

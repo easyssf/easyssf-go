@@ -430,11 +430,58 @@ func TestEntriesOfAnOwnerAreHeldReleasedMovedAndDiscardedWithItsStream(t *testin
 	})
 }
 
-// An entry a tick holds is one that waits as well: it goes with the others when its stream is
-// delivered in another way, and is not that tick's any more. The drainer relies on it for a
-// SET it finds waiting to be pushed for a stream that is polled by now, which it hands over
-// while it holds it.
-func TestEntryATickHoldsChangesItsKindAsWellAndIsNotThatTicksAnyMore(t *testing.T) {
+// An entry a tick holds does not change its kind with its stream: a push may be under way for
+// it, and what the tick says of it afterwards has to count, or the SET would be delivered the
+// other way as well. One whose tick is gone, its claim run out, goes with the others.
+func TestEntryATickHoldsKeepsItsKindWhenItsStreamChangesUntilTheClaimHasRunOut(t *testing.T) {
+	each(t, func(t *testing.T, db database) {
+		clock := newTestClock()
+		store := sqlstore.NewOutboxStore(db.ops, prefix, clock.Now)
+		of := owner("alice")
+		claim := func(token string) []transmitter.OutboxEntry {
+			t.Helper()
+			claimed, err := store.ClaimDue(ctx, transmitter.OutboxClaim{Kind: transmitter.OutboxPush, Token: token, Lease: time.Minute, Limit: 1})
+			must(t, err)
+			return claimed
+		}
+		polled := of.WithKind(transmitter.OutboxPoll)
+		pendingToPoll := func() string {
+			t.Helper()
+			pending, err := store.FindPending(ctx, polled, 10)
+			must(t, err)
+			return ids(pending)
+		}
+		queue(t, store, of, "a1")
+		held := claim("t1")
+		if len(held) != 1 {
+			t.Fatalf("%d claimed", len(held))
+		}
+		clock.Advance(time.Millisecond)
+		queue(t, store, of, "a2")
+		if moved, err := store.ChangeKind(ctx, of, transmitter.OutboxPoll); err != nil || moved != 1 || pendingToPoll() != "a2" {
+			t.Fatalf("%d %v, %s", moved, err, pendingToPoll())
+		}
+		// the push went well, and the tick says so
+		if delivered, err := store.MarkDelivered(ctx, held[0].ID, "t1"); err != nil || delivered == nil {
+			t.Fatalf("%v %v", delivered, err)
+		}
+		if count, err := store.Count(ctx, of, transmitter.OutboxDelivered); err != nil || count != 1 {
+			t.Fatalf("%d %v", count, err)
+		}
+
+		clock.Advance(time.Millisecond)
+		queue(t, store, of, "a3")
+		claim("t2")
+		clock.Advance(time.Minute + time.Second)
+		if moved, err := store.ChangeKind(ctx, of, transmitter.OutboxPoll); err != nil || moved != 1 || pendingToPoll() != "a2 a3" {
+			t.Fatalf("%d %v, %s", moved, err, pendingToPoll())
+		}
+	})
+}
+
+// A tick that finds an entry it holds to be of a stream that is not pushed to any more hands
+// it over with the others, and the entry is not that tick's any more.
+func TestEntryATickHoldsIsHandedOverAndIsNotThatTicksAnyMore(t *testing.T) {
 	each(t, func(t *testing.T, db database) {
 		clock := newTestClock()
 		store := sqlstore.NewOutboxStore(db.ops, prefix, clock.Now)
@@ -449,7 +496,7 @@ func TestEntryATickHoldsChangesItsKindAsWellAndIsNotThatTicksAnyMore(t *testing.
 		if len(held) != 1 {
 			t.Fatalf("%d claimed", len(held))
 		}
-		if moved, err := store.ChangeKind(ctx, of, transmitter.OutboxPoll); err != nil || moved != 1 {
+		if moved, err := store.HandOver(ctx, of, transmitter.OutboxPoll); err != nil || moved != 1 {
 			t.Fatalf("%d %v", moved, err)
 		}
 		// what the tick says of it afterwards changes nothing
@@ -466,6 +513,9 @@ func TestEntryATickHoldsChangesItsKindAsWellAndIsNotThatTicksAnyMore(t *testing.
 		must(t, err)
 		if ids(pending) != "a1" || count != 1 || len(claim("t2")) != 0 {
 			t.Fatalf("%s pending, %d counted", ids(pending), count)
+		}
+		if again, err := store.HandOver(ctx, polled, transmitter.OutboxPoll); err != nil || again != 0 {
+			t.Fatalf("%d %v", again, err)
 		}
 	})
 }

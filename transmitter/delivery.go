@@ -278,13 +278,25 @@ func (d *OutboxSETDelivery) wake(delay time.Duration) {
 
 // StreamChanged implements SETDelivery.
 func (d *OutboxSETDelivery) StreamChanged(ctx context.Context, stream *EventStream) error {
+	return d.streamChanged(ctx, stream, false)
+}
+
+// streamChanged is StreamChanged, and held says whether the entries a tick holds go the way
+// of the stream as well: for the tick that found one of its own to be of a stream that is not
+// pushed to any more. For a change of the stream they stay, as a push may be under way for
+// them.
+func (d *OutboxSETDelivery) streamChanged(ctx context.Context, stream *EventStream, held bool) error {
 	owner := OutboxOwnerOf(stream)
 	other := OutboxPush
 	if stream.IsPush() {
 		other = OutboxPoll
 	}
 	// what waited under the other delivery method goes the way of the stream
-	if _, err := d.store.ChangeKind(ctx, owner.WithKind(other), owner.Kind); err != nil {
+	move := d.store.ChangeKind
+	if held {
+		move = d.store.HandOver
+	}
+	if _, err := move(ctx, owner.WithKind(other), owner.Kind); err != nil {
 		return err
 	}
 	var types []string
@@ -334,7 +346,7 @@ func (d *OutboxSETDelivery) handOver(ctx context.Context, seen *EventStream) err
 	case err != nil:
 		return err
 	case current != nil:
-		return d.StreamChanged(ctx, current)
+		return d.streamChanged(ctx, current, true)
 	default:
 		return d.StreamDeleted(ctx, seen)
 	}
