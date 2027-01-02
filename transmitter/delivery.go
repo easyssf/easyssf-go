@@ -721,7 +721,9 @@ func (h *PushDeliveryHandler) Prepare(ctx context.Context, entry OutboxEntry) (O
 	if !stream.IsEnabled() || earlier {
 		types, err := h.StatusIndependent.of(ctx, stream)
 		if err != nil {
-			return nil, err
+			// as for a stream that cannot be read: nothing was pushed, so no attempt is
+			// counted. What the registration of the receiver says could not be read
+			return Settled(DeferFor(handOverDelay, "what the stream gets whatever its status could not be told: "+typeOf(err))), nil
 		}
 		whatever = oneOf(types, entry.Type)
 	}
