@@ -477,7 +477,12 @@ func ofOwner(owner transmitter.OutboxOwner, exceptTypes []string) []any {
 
 // Hold implements transmitter.OutboxStore.
 func (s *OutboxStore) Hold(ctx context.Context, owner transmitter.OutboxOwner, exceptTypes []string) (int, error) {
-	held, err := s.update(ctx, s.sql.outboxHold(len(exceptTypes)), ofOwner(owner, exceptTypes)...)
+	args := make([]any, 0, 3+len(exceptTypes))
+	args = append(args, owner.Kind, ownerKey(owner), s.now())
+	for _, eventType := range exceptTypes {
+		args = append(args, eventType)
+	}
+	held, err := s.update(ctx, s.sql.outboxHold(len(exceptTypes)), args...)
 	return int(held), err
 }
 

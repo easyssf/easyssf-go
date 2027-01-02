@@ -302,8 +302,11 @@ type OutboxStore interface {
 	ReleaseClaims(ctx context.Context, ids []string, token string) (int, error)
 
 	// Hold holds what is pending for an owner, but for entries of some types: its stream was
-	// paused, and what tells the receiver so still has to reach it. A claim on such an entry
-	// ends. It returns how many entries are held now that were not.
+	// paused, and what tells the receiver so still has to reach it. An entry a tick holds
+	// stays as it is and that tick's, as for ChangeKind: a push that is under way is noted
+	// when it is over, and the SET is not delivered again when the stream is enabled. If the
+	// push fails, the drainer finds the entry for a stream that is paused and puts it off.
+	// It returns how many entries are held now that were not.
 	Hold(ctx context.Context, owner OutboxOwner, exceptTypes []string) (int, error)
 	// Release makes what is held for an owner pending and due again, in the order it was
 	// queued: its stream was enabled.
@@ -706,8 +709,9 @@ func oneOf(values []string, value string) bool {
 
 // Hold implements OutboxStore.
 func (s *InMemoryOutboxStore) Hold(_ context.Context, owner OutboxOwner, exceptTypes []string) (int, error) {
+	now := s.clock()
 	return s.change(func(entry *OutboxEntry) bool {
-		return entry.OwnedBy() == owner && entry.Status == OutboxPending && !oneOf(exceptTypes, entry.Type)
+		return entry.OwnedBy() == owner && entry.Status == OutboxPending && !oneOf(exceptTypes, entry.Type) && !s.isClaimed(entry, now)
 	}, func(entry *OutboxEntry) {
 		entry.Status, entry.ClaimToken, entry.ClaimedUntil = OutboxHeld, "", time.Time{}
 	}), nil

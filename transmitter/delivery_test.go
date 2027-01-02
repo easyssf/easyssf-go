@@ -657,6 +657,14 @@ func TestResultForAnEntryThatWasHeldMeanwhileIsDropped(t *testing.T) {
 	if err != nil || len(claimed) != 1 || claimed[0].ClaimToken != "tick" {
 		t.Fatalf("%v %v", claimed, err)
 	}
+	// its stream is paused while it is under way: it stays the tick's, whose result counts
+	if held, _ := d.store.Hold(ctx, owner, nil); held != 0 {
+		t.Fatal("an entry a tick holds was held")
+	}
+	if handed, err := d.store.ReleaseClaims(ctx, []string{queued.ID}, "tick"); handed != 1 || err != nil {
+		t.Fatalf("%d %v", handed, err)
+	}
+	// the tick is over: held now, and what a tick says of it afterwards is dropped
 	if held, _ := d.store.Hold(ctx, owner, nil); held != 1 {
 		t.Fatal("hold")
 	}
@@ -1381,6 +1389,47 @@ func TestEntryATickHoldsKeepsItsKindWhenItsStreamChangesUntilTheClaimHasRunOut(t
 	clock.Advance(time.Minute + time.Second)
 	if moved, err := store.ChangeKind(ctx, alice, transmitter.OutboxPoll); err != nil || moved != 1 || pendingOf(polled) != "a2,a3" {
 		t.Fatalf("%d %v, %s", moved, err, pendingOf(polled))
+	}
+}
+
+// An entry a tick holds is not held when its stream is paused: a push may be under way for it,
+// and what the tick says of it afterwards has to count, or the SET would be delivered again
+// when the stream is enabled. One whose tick is gone, its claim run out, is held with the
+// others.
+func TestEntryATickHoldsIsNotHeldWhenItsStreamIsPausedUntilTheClaimHasRunOut(t *testing.T) {
+	clock := newTestClock()
+	store := transmitter.NewInMemoryOutboxStore(clock.Now)
+	alice := transmitter.OutboxOwner{Kind: transmitter.OutboxPush, Issuer: issuer, Name: "alice"}
+	for _, id := range []string{"a1", "a2"} {
+		_, _, err := store.Enqueue(ctx, transmitter.NewOutboxEntry(alice, id, eventtypes.CaepSessionRevoked, "payload"))
+		must(t, err)
+	}
+	claim := func(token string) []transmitter.OutboxEntry {
+		t.Helper()
+		claimed, err := store.ClaimDue(ctx, transmitter.OutboxClaim{Kind: transmitter.OutboxPush, Token: token, Lease: time.Minute, Limit: 1})
+		must(t, err)
+		return claimed
+	}
+	held := claim("t1")
+	if len(held) != 1 || held[0].CorrelationID != "a1" {
+		t.Fatalf("%v claimed", held)
+	}
+	if paused, err := store.Hold(ctx, alice, nil); err != nil || paused != 1 {
+		t.Fatalf("%d %v", paused, err)
+	}
+	// the push went well, and the tick says so
+	if delivered, err := store.MarkDelivered(ctx, held[0].ID, "t1"); err != nil || delivered == nil {
+		t.Fatalf("%v %v", delivered, err)
+	}
+	if released, err := store.Release(ctx, alice); err != nil || released != 1 {
+		t.Fatalf("%d %v", released, err)
+	}
+	if again := claim("t2"); len(again) != 1 || again[0].CorrelationID != "a2" {
+		t.Fatalf("%v claimed", again)
+	}
+	clock.Advance(time.Minute + time.Second)
+	if paused, err := store.Hold(ctx, alice, nil); err != nil || paused != 1 {
+		t.Fatalf("%d %v", paused, err)
 	}
 }
 

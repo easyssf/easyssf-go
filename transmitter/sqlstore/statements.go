@@ -176,9 +176,11 @@ func exceptTypes(count int) string {
 	return " AND (ENTRY_TYPE IS NULL OR ENTRY_TYPE NOT IN (" + placeholders(count) + "))"
 }
 
+// outboxHold holds what is pending for an owner and no tick holds, but for entries of some
+// types. Parameters: KIND, OWNER_KEY, now, the types.
 func (s statements) outboxHold(except int) string {
 	return "UPDATE " + s.outboxTable() + " SET STATUS = 'HELD', " + outboxUnclaimed + " WHERE KIND = ? AND OWNER_KEY = ? AND STATUS = 'PENDING'" +
-		exceptTypes(except)
+		" AND (CLAIM_TOKEN IS NULL OR CLAIMED_UNTIL <= ?)" + exceptTypes(except)
 }
 
 func (s statements) outboxRelease() string {

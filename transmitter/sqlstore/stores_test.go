@@ -479,6 +479,49 @@ func TestEntryATickHoldsKeepsItsKindWhenItsStreamChangesUntilTheClaimHasRunOut(t
 	})
 }
 
+// An entry a tick holds is not held when its stream is paused: a push may be under way for it,
+// and what the tick says of it afterwards has to count, or the SET would be delivered again
+// when the stream is enabled. One whose tick is gone, its claim run out, is held with the
+// others.
+func TestEntryATickHoldsIsNotHeldWhenItsStreamIsPausedUntilTheClaimHasRunOut(t *testing.T) {
+	each(t, func(t *testing.T, db database) {
+		clock := newTestClock()
+		store := sqlstore.NewOutboxStore(db.ops, prefix, clock.Now)
+		of := owner("alice")
+		claim := func(token string) []transmitter.OutboxEntry {
+			t.Helper()
+			claimed, err := store.ClaimDue(ctx, transmitter.OutboxClaim{Kind: transmitter.OutboxPush, Token: token, Lease: time.Minute, Limit: 1})
+			must(t, err)
+			return claimed
+		}
+		queue(t, store, of, "a1")
+		clock.Advance(time.Millisecond)
+		queue(t, store, of, "a2")
+		held := claim("t1")
+		if ids(held) != "a1" {
+			t.Fatalf("%s claimed", ids(held))
+		}
+		// the event that says so stays due, and so does what a tick holds
+		if paused, err := store.Hold(ctx, of, []string{eventtypes.SSFStreamUpdated}); err != nil || paused != 1 {
+			t.Fatalf("%d %v", paused, err)
+		}
+		// the push went well, and the tick says so
+		if delivered, err := store.MarkDelivered(ctx, held[0].ID, "t1"); err != nil || delivered == nil {
+			t.Fatalf("%v %v", delivered, err)
+		}
+		if released, err := store.Release(ctx, of); err != nil || released != 1 {
+			t.Fatalf("%d %v", released, err)
+		}
+		if again := claim("t2"); ids(again) != "a2" {
+			t.Fatalf("%s claimed", ids(again))
+		}
+		clock.Advance(time.Minute + time.Second)
+		if paused, err := store.Hold(ctx, of, nil); err != nil || paused != 1 {
+			t.Fatalf("%d %v", paused, err)
+		}
+	})
+}
+
 // A tick that finds an entry it holds to be of a stream that is not pushed to any more hands
 // it over with the others, and the entry is not that tick's any more.
 func TestEntryATickHoldsIsHandedOverAndIsNotThatTicksAnyMore(t *testing.T) {

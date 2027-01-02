@@ -631,17 +631,64 @@ func TestRetryAfterOfPreviousEndpointDoesNotExpireASETOfAPolledStream(t *testing
 	checkFailedPushAcrossChange(t, time.Hour)
 }
 
-// changingPusher is a pusher during whose push something happens, and whose push fails.
+// changingPusher is a pusher during whose push something happens, and whose push fails unless
+// it is accepted.
 type changingPusher struct {
 	during     func()
 	retryAfter time.Duration
+	accepted   bool
 	pushes     int
 }
 
 func (p *changingPusher) Push(context.Context, transmitter.PushRequest) transmitter.PushResult {
 	p.pushes++
 	p.during()
+	if p.accepted {
+		return transmitter.PushResult{Outcome: transmitter.PushAccepted, Status: 202}
+	}
 	return transmitter.PushResult{Outcome: transmitter.PushFailed, Status: 503, Error: "HTTP 503", RetryAfter: p.retryAfter, AsksToWait: p.retryAfter > 0}
+}
+
+// A stream is paused, and made a polled one, by another node while a SET is pushed for it, and
+// the receiver accepts the SET. The push is noted: the SET is not there to be fetched as well
+// when the stream is enabled again.
+func TestSETPushedWhileItsStreamIsPausedIsNotDeliveredAgainWhenTheStreamIsEnabled(t *testing.T) {
+	each(t, func(t *testing.T, db database) {
+		clock := newTestClock()
+		other := node(t, db, clock, &counting{}, nil)
+		var id string
+		during := func() {
+			if _, err := other.Streams().SetStatus(ctx, id, ssf.StreamPaused, "maintenance"); err != nil {
+				t.Error(err)
+			}
+			if _, err := other.Streams().UpdateStream(ctx, rx, id, ssf.NewStreamRequestBuilder().Delivery(ssf.PollDelivery()).MustBuild()); err != nil {
+				t.Error(err)
+			}
+		}
+		pusher := &changingPusher{accepted: true, during: func() {
+			if change := during; change != nil {
+				during = nil
+				change()
+			}
+		}}
+		publisher := node(t, db, clock, pusher, nil)
+		stream, err := other.Streams().CreateStream(ctx, rx, ssf.NewStreamRequestBuilder().Delivery(ssf.PushDelivery(mustURL(t, "https://rx.example/push"))).MustBuild())
+		must(t, err)
+		id = stream.StreamID()
+		defer func() { _ = other.Streams().DeleteStream(ctx, rx, id) }()
+		jti := publish(t, publisher, "alice")[0]
+		if summary := publisher.OutboxDelivery().PushDrainer().Tick(ctx); summary.Delivered != 1 {
+			t.Fatalf("%+v", summary)
+		}
+		_, err = other.Streams().SetStatus(ctx, id, ssf.StreamEnabled, "")
+		must(t, err)
+		if waiting := poll(t, other, id, nil); waiting[jti] != nil {
+			t.Fatal("pushed, and there to be fetched as well")
+		}
+		if pusher.pushes != 1 {
+			t.Fatalf("%d pushes", pusher.pushes)
+		}
+	})
 }
 
 // A push fails, its last attempt or with a Retry-After longer than a SET may wait, for a
