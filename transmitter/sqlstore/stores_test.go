@@ -623,6 +623,42 @@ func TestStalePushClaimCannotStrandAnEntryOnThePollSide(t *testing.T) {
 	})
 }
 
+// The store reads the entries that waited too long and gives up each by its id. An entry
+// another node moved to the poll in between is not given up by the age an entry may wait to be
+// pushed: what waits to be fetched may wait for another time.
+func TestEntryThatWentToThePollMeanwhileIsNotGivenUpByTheAgeOfAPush(t *testing.T) {
+	each(t, func(t *testing.T, db database) {
+		clock := newTestClock()
+		store := sqlstore.NewOutboxStore(db.ops, prefix, clock.Now)
+		of := owner("alice")
+		entry := queue(t, store, of, "a1")
+		clock.Advance(4 * 24 * time.Hour)
+		switched := false
+		changing := &changingDB{DB: db.ops.DB(), before: func(query string) {
+			if switched || !strings.Contains(query, "'PENDING_MAX_AGE'") {
+				return
+			}
+			switched = true
+			// another node changes the stream after the entry was read and before it is
+			// given up
+			if moved, err := store.ChangeKind(ctx, of, transmitter.OutboxPoll); err != nil || moved != 1 {
+				t.Errorf("%d %v", moved, err)
+			}
+		}}
+		drainer := sqlstore.NewOutboxStore(sqlcore.NewOperations(changing, db.ops.Dialect()), prefix, clock.Now)
+		expired, err := drainer.ExpireQueued(ctx, transmitter.OutboxPush, "", clock.Now().Add(-3*24*time.Hour), 10, "waited longer than 72h")
+		must(t, err)
+		if !switched || len(expired) != 0 {
+			t.Fatalf("switched %v, %d given up", switched, len(expired))
+		}
+		found, err := store.FindByID(ctx, entry.ID)
+		must(t, err)
+		if found == nil || found.Kind != transmitter.OutboxPoll || found.Status != transmitter.OutboxPending {
+			t.Fatalf("%+v", found)
+		}
+	})
+}
+
 func TestEntriesThatWaitedTooLongAreGivenUpAndSettledOnesRemoved(t *testing.T) {
 	each(t, func(t *testing.T, db database) {
 		clock := newTestClock()

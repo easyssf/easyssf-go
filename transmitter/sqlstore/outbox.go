@@ -602,7 +602,7 @@ func (s *OutboxStore) ExpireQueued(ctx context.Context, kind, issuer string, cre
 	}
 	var expired []transmitter.OutboxEntry
 	for _, row := range rows {
-		given, err := s.update(ctx, s.sql.outboxExpire(), truncate(reason), now, row.String(0), before, now)
+		given, err := s.update(ctx, s.sql.outboxExpire(), truncate(reason), now, row.String(0), kind, before, now)
 		if err != nil {
 			return expired, err
 		}

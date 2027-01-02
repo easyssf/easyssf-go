@@ -450,7 +450,15 @@ tick, as a push may be under way for it and the SET would be delivered both ways
 test of each store holds both. After a push that failed or was put off, the handler looks at the
 stream once more and hands the SET over if it is polled by now (`unlessPolledNow`), without an
 attempt counted. The SQL store claims an entry by its id only while it is of the kind of the
-tick (`outboxClaim`). `NoLongerPushed` returns an error where the Java one
+tick (`outboxClaim`). Four things go further than the Java library, found in a review of the
+hand-over: a stream that cannot be read before a push puts the SET off as after one, without an
+attempt counted (`PushDeliveryHandler.Prepare`); `Hold` leaves an entry a tick holds to that
+tick as `ChangeKind` does, where the Java test `resultForAnEntryThatWasHeldMeanwhileIsDropped`
+has the claim end, so that a SET pushed while its stream is paused is not delivered again;
+the SQL store gives up an entry for its age only while it is of the kind it was read with
+(`outboxExpire`); and `OutboxDrainer.Wake` neither waits for a tick that is running nor asks
+the executor while it runs, as that tick may be the one that wakes and an executor may run a
+tick where it is asked for: the tick is followed by another (`inTick`, `again`). `NoLongerPushed` returns an error where the Java one
 throws: the SET is put off then as well, the attempt is not counted, and the entry says so with
 the type of the error.
 `StreamService.SetStatus` for the status a stream has tells the delivery again, where Java

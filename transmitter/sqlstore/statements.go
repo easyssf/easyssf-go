@@ -225,9 +225,12 @@ func (s statements) outboxSelectExpired(issuer bool) string {
 	return "SELECT ID FROM " + s.outboxTable() + " WHERE KIND = ?" + outboxExpired + forIssuer(issuer, "ISSUER_KEY") + " ORDER BY CREATED_AT, ID"
 }
 
+// outboxExpire gives up one entry that waited too long, if it still is of the kind it was read
+// with: it may have gone the way of its stream since, to a kind whose entries may wait longer.
+// Parameters: LAST_ERROR, SETTLED_AT, ID, KIND, the age, now.
 func (s statements) outboxExpire() string {
 	return "UPDATE " + s.outboxTable() + " SET STATUS = 'DEAD_LETTER', LAST_ERROR = ?, SETTLED_AT = ?, DEAD_LETTER_CAUSE = 'PENDING_MAX_AGE', " +
-		outboxUnclaimed + " WHERE ID = ?" + outboxExpired
+		outboxUnclaimed + " WHERE ID = ? AND KIND = ?" + outboxExpired
 }
 
 func (s statements) outboxPurge(issuer bool) string {
