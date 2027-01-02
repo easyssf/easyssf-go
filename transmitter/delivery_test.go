@@ -1210,6 +1210,40 @@ func TestFailedPushOfAStreamThatCannotBeReadAfterwardsCostsNoAttempt(t *testing.
 	}
 }
 
+// The stream of a SET cannot be read, a store that is away for a moment: nothing was pushed, so
+// no attempt is counted. With a single attempt allowed the SET would be given up without ever
+// having been pushed, and it might be one of a stream that is polled by now.
+func TestSETWhoseStreamCannotBeReadCostsNoAttempt(t *testing.T) {
+	streams := &awayAfter{StreamStore: transmitter.NewInMemoryStreamStore(), readable: 1 << 30}
+	f := newFixture(t, func(_ *transmitter.Settings, o *transmitter.Options) {
+		o.StreamStore = streams
+		push := transmitter.DefaultOutboxSettings(transmitter.OutboxPush)
+		push.Interval = 0
+		push.Backoff = transmitter.OutboxBackoff{MaxAttempts: 1, Delays: []time.Duration{time.Second}}
+		o.PushSettings = &push
+	})
+	f.createStream(pushDelivery("https://rx.example/push", ""))
+	f.push()
+	pushedBefore := len(f.pusher.requests())
+	jti := f.publish("CaepSessionRevoked", "alice")[0]
+	streams.readable = streams.reads
+	if summary := f.push(); summary.Deferred != 1 || summary.DeadLettered != 0 || len(f.pusher.requests()) != pushedBefore {
+		t.Fatalf("%+v, %d pushed", summary, len(f.pusher.requests())-pushedBefore)
+	}
+	waiting, err := f.transmitter.Outbox().Entries(ctx, transmitter.OutboxPush, transmitter.OutboxPending, 10)
+	must(t, err)
+	if len(waiting) != 1 || waiting[0].CorrelationID != jti || waiting[0].Attempts != 0 ||
+		!strings.Contains(waiting[0].LastError, "*errors.errorString") || strings.Contains(waiting[0].LastError, "db.internal") {
+		t.Fatalf("%+v", waiting)
+	}
+	// the store is back
+	streams.readable = 1 << 30
+	f.clock.Advance(6 * time.Second)
+	if summary := f.push(); summary.Delivered != 1 {
+		t.Fatalf("%+v", summary)
+	}
+}
+
 func TestFailedHandOverDoesNotSpendTheLastPushAttempt(t *testing.T) {
 	box := &changingBox{OutboxStore: transmitter.NewInMemoryOutboxStore(nil)}
 	f := newFixture(t, func(_ *transmitter.Settings, o *transmitter.Options) {

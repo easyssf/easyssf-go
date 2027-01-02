@@ -704,7 +704,10 @@ func (h *PushDeliveryHandler) Kind() string { return OutboxPush }
 func (h *PushDeliveryHandler) Prepare(ctx context.Context, entry OutboxEntry) (OutboxDelivery, error) {
 	stream, err := h.StreamStore.Find(ctx, entry.Issuer, entry.Owner)
 	if err != nil {
-		return nil, err
+		// nothing was pushed, so no attempt is counted: it might be the last one, of a SET
+		// whose stream is polled by now and that is to be fetched. Put off as after a push
+		// that failed, see unlessPolledNow
+		return Settled(DeferFor(handOverDelay, "the stream could not be read: "+typeOf(err))), nil
 	}
 	if stream == nil || (entry.Container != "" && entry.Container != stream.Receiver) {
 		return h.orphaned(entry, "the stream is gone")
