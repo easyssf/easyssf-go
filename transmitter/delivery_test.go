@@ -1252,6 +1252,82 @@ func TestSETWhoseStreamCannotBeReadCostsNoAttempt(t *testing.T) {
 	}
 }
 
+// changedBack is a stream store in which a stream is what it was before, from a read on: a
+// stream that is changed between two looks at it.
+type changedBack struct {
+	transmitter.StreamStore
+	mu     sync.Mutex
+	before *transmitter.EventStream
+	reads  int
+}
+
+func (s *changedBack) Find(c context.Context, issuer, streamID string) (*transmitter.EventStream, error) {
+	s.mu.Lock()
+	restore := s.before != nil
+	if restore {
+		s.reads++
+		restore = s.reads == 2
+	}
+	before := s.before
+	s.mu.Unlock()
+	if restore {
+		if err := s.Save(c, before); err != nil {
+			return nil, err
+		}
+	}
+	return s.StreamStore.Find(c, issuer, streamID)
+}
+
+// The drainer finds a SET to push for a stream that is polled, and by the time it hands the
+// SET over the stream is pushed to again. What puts right what waits for the stream wakes the
+// drainer, which is the one that is running: with an executor that runs a tick where it is
+// asked for, that tick is not waited for, but followed by another.
+func TestHandOverForAStreamThatIsPushedToAgainDoesNotWaitForItsOwnTick(t *testing.T) {
+	streams := &changedBack{StreamStore: transmitter.NewInMemoryStreamStore()}
+	box := &changingBox{OutboxStore: transmitter.NewInMemoryOutboxStore(nil)}
+	f := newFixture(t, func(_ *transmitter.Settings, o *transmitter.Options) {
+		o.StreamStore, o.OutboxStore = streams, box
+		o.Execute = func(tick func()) { tick() }
+	})
+	id := f.createStream(pushDelivery("https://rx.example/push", ""))
+	pushed, err := streams.StreamStore.Find(ctx, issuer, id)
+	must(t, err)
+	pushedBefore := len(f.pusher.requests())
+	box.beforeQueued = func() {
+		_, err := f.transmitter.Streams().UpdateStream(ctx, receiverName, id, ssf.NewStreamRequestBuilder().Delivery(ssf.PollDelivery()).MustBuild())
+		must(t, err)
+	}
+	inTransaction, committed := transmitter.InTransaction(ctx)
+	jtis, err := f.transmitter.Publish(inTransaction, ssf.NewGenericEvent("CaepSessionRevoked", nil), ssf.IssSub(issuer, "alice"))
+	must(t, err)
+	// from the second look on, the one under the lock, the stream is pushed to again
+	streams.mu.Lock()
+	streams.before = pushed
+	streams.mu.Unlock()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		committed()
+	}()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the tick waits for itself")
+	}
+	dead, err := f.transmitter.Outbox().DeadLetters(ctx, transmitter.OutboxPush, 10)
+	must(t, err)
+	if len(dead) != 0 {
+		t.Fatalf("given up: %s", dead[0].LastError)
+	}
+	// put off by the tick that found it, and pushed when it is due
+	f.clock.Advance(6 * time.Second)
+	ssftest.Eventually(t, 5*time.Second, "the SET is pushed", func() bool {
+		f.push()
+		requests := f.pusher.requests()
+		return len(requests) == pushedBefore+1 && ssftest.JTIOf(requests[len(requests)-1].EncodedSET) == jtis[0]
+	})
+}
+
 func TestFailedHandOverDoesNotSpendTheLastPushAttempt(t *testing.T) {
 	box := &changingBox{OutboxStore: transmitter.NewInMemoryOutboxStore(nil)}
 	f := newFixture(t, func(_ *transmitter.Settings, o *transmitter.Options) {

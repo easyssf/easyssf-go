@@ -318,15 +318,18 @@ type OutboxDrainer struct {
 	holder   string
 
 	// one tick of this drainer at a time
-	ticking   sync.Mutex
-	requested atomic.Bool
-	mu        sync.Mutex
-	running   bool
-	draining  bool
-	cancel    context.CancelFunc
-	ctx       context.Context
-	work      sync.WaitGroup
-	closed    atomic.Bool
+	ticking sync.Mutex
+	// inTick says that a tick is running, and again that one was asked for meanwhile, see
+	// Wake
+	inTick, again atomic.Bool
+	requested     atomic.Bool
+	mu            sync.Mutex
+	running       bool
+	draining      bool
+	cancel        context.CancelFunc
+	ctx           context.Context
+	work          sync.WaitGroup
+	closed        atomic.Bool
 }
 
 // NewOutboxDrainer drains the entries the settings name from the store.
@@ -385,15 +388,29 @@ func (d *OutboxDrainer) Start() {
 
 // Wake asks for a tick in the background, soon: something was queued or became due. Several
 // calls while a tick runs make one more tick. With OutboxDrainerOptions.Execute the tick is
-// the executor's to run, and to wait for when the drainer stops.
+// the executor's to run, and to wait for when the drainer stops; it does not wait for a tick
+// that is running, which is followed by another.
 func (d *OutboxDrainer) Wake() {
 	if d.closed.Load() {
 		return
 	}
 	if execute := d.options.Execute; execute != nil {
+		// a tick that is running is not waited for, and the executor is not asked while it
+		// runs: that tick may be the one that wakes, through a handler that changes what
+		// waits for a stream, and an executor may run a tick where it is asked for. The tick
+		// that is running is followed by another. It is looked at once more, as it may have
+		// ended meanwhile without having seen the request
+		if d.inTick.Load() {
+			d.again.Store(true)
+			if d.inTick.Load() {
+				return
+			}
+		}
 		execute(func() {
-			if !d.closed.Load() {
-				d.Tick(d.ctx)
+			// with the ticks that were asked for meanwhile, here and not through the
+			// executor, which may still be running this
+			for again := true; again && !d.closed.Load(); again = d.again.Swap(false) {
+				d.once(d.ctx)
 			}
 		})
 		return
@@ -441,8 +458,29 @@ func (d *OutboxDrainer) Stop(ctx context.Context) {
 // Tick runs one tick on the calling goroutine, after one that is running, and says what it
 // did.
 func (d *OutboxDrainer) Tick(ctx context.Context) OutboxTickSummary {
+	summary := d.once(ctx)
+	d.followUp()
+	return summary
+}
+
+// once is one tick, after one that is running.
+func (d *OutboxDrainer) once(ctx context.Context) OutboxTickSummary {
 	d.ticking.Lock()
 	defer d.ticking.Unlock()
+	d.inTick.Store(true)
+	defer d.inTick.Store(false)
+	return d.tick(ctx)
+}
+
+// followUp has another tick run if one was asked for while a tick was running, see Wake.
+func (d *OutboxDrainer) followUp() {
+	if d.again.Swap(false) && !d.closed.Load() {
+		d.Wake()
+	}
+}
+
+// tick is one tick, for whoever holds d.ticking.
+func (d *OutboxDrainer) tick(ctx context.Context) OutboxTickSummary {
 	summary := OutboxTickSummary{Kind: d.settings.Kind}
 	if d.closed.Load() {
 		return summary
