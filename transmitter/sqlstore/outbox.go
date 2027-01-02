@@ -486,6 +486,12 @@ func (s *OutboxStore) Hold(ctx context.Context, owner transmitter.OutboxOwner, e
 	return int(held), err
 }
 
+// HoldClaimed implements transmitter.OutboxStore.
+func (s *OutboxStore) HoldClaimed(ctx context.Context, owner transmitter.OutboxOwner, exceptTypes []string) (int, error) {
+	held, err := s.update(ctx, s.sql.outboxHoldClaimed(len(exceptTypes)), ofOwner(owner, exceptTypes)...)
+	return int(held), err
+}
+
 // Release implements transmitter.OutboxStore.
 func (s *OutboxStore) Release(ctx context.Context, owner transmitter.OutboxOwner) (int, error) {
 	released, err := s.update(ctx, s.sql.outboxRelease(), s.now(), owner.Kind, ownerKey(owner))

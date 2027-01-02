@@ -519,6 +519,23 @@ func TestEntryATickHoldsIsNotHeldWhenItsStreamIsPausedUntilTheClaimHasRunOut(t *
 		if paused, err := store.Hold(ctx, of, nil); err != nil || paused != 1 {
 			t.Fatalf("%d %v", paused, err)
 		}
+		// the tick that finds it has not begun with an entry it holds takes it as well
+		clock.Advance(time.Millisecond)
+		queue(t, store, of, "a3")
+		unsent := claim("t3")
+		if ids(unsent) != "a3" {
+			t.Fatalf("%s claimed", ids(unsent))
+		}
+		if paused, err := store.HoldClaimed(ctx, of, []string{eventtypes.SSFStreamUpdated}); err != nil || paused != 1 {
+			t.Fatalf("%d %v", paused, err)
+		}
+		// what the tick says of it afterwards changes nothing
+		if deferred, err := store.Defer(ctx, unsent[0].ID, "t3", clock.Now().Add(30*time.Second), "the stream is paused"); err != nil || deferred != nil {
+			t.Fatalf("%v %v", deferred, err)
+		}
+		if released, err := store.Release(ctx, of); err != nil || released != 2 {
+			t.Fatalf("%d %v", released, err)
+		}
 	})
 }
 

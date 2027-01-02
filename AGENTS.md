@@ -458,7 +458,12 @@ has the claim end, so that a SET pushed while its stream is paused is not delive
 the SQL store gives up an entry for its age only while it is of the kind it was read with
 (`outboxExpire`); and `OutboxDrainer.Wake` neither waits for a tick that is running nor asks
 the executor while it runs, as that tick may be the one that wakes and an executor may run a
-tick where it is asked for: the tick is followed by another (`inTick`, `again`). `NoLongerPushed` returns an error where the Java one
+tick where it is asked for: the tick is followed by another (`inTick`, `again`). A tick claims the
+entries of a batch before it delivers the first, so `Hold` leaves entries to it that it has not
+begun with: the handler that finds one for a stream that is paused has it held with the others
+(`NoLongerPushed`, `OutboxStore.HoldClaimed`), so that it is due at once when the stream is
+enabled, and what the registration of a receiver says of a stream that is not enabled costs no
+attempt when it cannot be read. `NoLongerPushed` returns an error where the Java one
 throws: the SET is put off then as well, the attempt is not counted, and the entry says so with
 the type of the error.
 `StreamService.SetStatus` for the status a stream has tells the delivery again, where Java

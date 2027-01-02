@@ -1507,6 +1507,23 @@ func TestEntryATickHoldsIsNotHeldWhenItsStreamIsPausedUntilTheClaimHasRunOut(t *
 	if paused, err := store.Hold(ctx, alice, nil); err != nil || paused != 1 {
 		t.Fatalf("%d %v", paused, err)
 	}
+	// the tick that finds it has not begun with an entry it holds takes it as well
+	_, _, err := store.Enqueue(ctx, transmitter.NewOutboxEntry(alice, "a3", eventtypes.CaepSessionRevoked, "payload"))
+	must(t, err)
+	unsent := claim("t3")
+	if len(unsent) != 1 || unsent[0].CorrelationID != "a3" {
+		t.Fatalf("%v claimed", unsent)
+	}
+	if paused, err := store.HoldClaimed(ctx, alice, nil); err != nil || paused != 1 {
+		t.Fatalf("%d %v", paused, err)
+	}
+	// what the tick says of it afterwards changes nothing
+	if deferred, err := store.Defer(ctx, unsent[0].ID, "t3", clock.Now().Add(30*time.Second), "the stream is paused"); err != nil || deferred != nil {
+		t.Fatalf("%v %v", deferred, err)
+	}
+	if released, err := store.Release(ctx, alice); err != nil || released != 2 {
+		t.Fatalf("%d %v", released, err)
+	}
 }
 
 // A tick that finds an entry it holds to be of a stream that is not pushed to any more hands

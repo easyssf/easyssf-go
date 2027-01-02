@@ -3,8 +3,10 @@ package sqlstore_test
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"github.com/easyssf/easyssf-go/sqlcore"
 	"github.com/easyssf/easyssf-go/ssftest"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -731,6 +733,121 @@ func checkFailedPushAcrossChange(t *testing.T, retryAfter time.Duration) {
 		if waiting := poll(t, other, id, nil); len(waiting) != 1 || waiting[jti] == nil {
 			t.Fatalf("to be fetched: %v", waiting)
 		}
+	})
+}
+
+// pauseOnFirstPush is a pusher during whose first push something happens, and that accepts
+// every SET.
+type pauseOnFirstPush struct {
+	accepted []string
+	pause    func()
+}
+
+func (p *pauseOnFirstPush) Push(_ context.Context, request transmitter.PushRequest) transmitter.PushResult {
+	if len(p.accepted) == 0 {
+		p.pause()
+	}
+	p.accepted = append(p.accepted, ssftest.JTIOf(request.EncodedSET))
+	return transmitter.PushResult{Outcome: transmitter.PushAccepted, Status: 202}
+}
+
+// transientRegistration is a store of registrations that is away for one read.
+type transientRegistration struct {
+	transmitter.ReceiverRegistrationStore
+	fail bool
+}
+
+func (r *transientRegistration) FindByName(c context.Context, iss, name string) (*transmitter.ReceiverRegistration, error) {
+	if r.fail {
+		r.fail = false
+		return nil, errors.New("temporary registration read failure")
+	}
+	return r.ReceiverRegistrationStore.FindByName(c, iss, name)
+}
+
+func TestPauseDuringBatchDoesNotConsumeAnUnsentSETOnRegistrationReadFailure(t *testing.T) {
+	checkPausedBatch(t, true)
+}
+
+func TestResumeAfterPauseDuringBatchMakesTheUnsentSETDue(t *testing.T) {
+	checkPausedBatch(t, false)
+}
+
+// The tick claims both entries before the first push. Only that push has started
+// when another node pauses the stream. The receiver accepts it.
+func checkPausedBatch(t *testing.T, toPoll bool) {
+	run := func(t *testing.T, clock *testClock, opts transmitter.Options) {
+		opts.Clock, opts.Execute, opts.Pusher = clock.Now, func(func()) {}, &counting{}
+		other, err := transmitter.New(transmitter.NewSettings(issuer), signer(t), opts)
+		must(t, err)
+		defer other.Stop(ctx)
+		stream, err := other.Streams().CreateStream(ctx, rx, ssf.NewStreamRequestBuilder().Delivery(ssf.PushDelivery(mustURL(t, "https://rx.example/push"))).MustBuild())
+		must(t, err)
+		id := stream.StreamID()
+		status := func(state string) { _, err := other.Streams().UpdateStatus(ctx, rx, id, state, ""); must(t, err) }
+		regs := &transientRegistration{ReceiverRegistrationStore: opts.ReceiverRegistrations}
+		p := &pauseOnFirstPush{}
+		p.pause = func() {
+			status("paused")
+			if toPoll {
+				_, err := other.Streams().UpdateStream(ctx, rx, id, ssf.NewStreamRequestBuilder().Delivery(ssf.PollDelivery()).MustBuild())
+				must(t, err)
+				regs.fail = true
+			}
+		}
+		settings := transmitter.DefaultOutboxSettings(transmitter.OutboxPush)
+		if toPoll {
+			settings.Backoff.MaxAttempts = 1
+		}
+		opts.Pusher, opts.PushSettings = p, &settings
+		opts.ReceiverRegistrations = regs
+		sender, err := transmitter.New(transmitter.NewSettings(issuer), signer(t), opts)
+		must(t, err)
+		defer sender.Stop(ctx)
+		first := publish(t, other, "alice")[0]
+		clock.Advance(time.Millisecond)
+		second := publish(t, other, "bob")[0]
+		if !toPoll {
+			// Simulate a backlog with 20 seconds left on the ordinary three-day push deadline.
+			clock.Advance(settings.PendingMaxAge - 20*time.Second)
+		}
+		d := sender.OutboxDelivery().PushDrainer()
+		batch := d.Tick(ctx)
+		if batch.Claimed != 2 || !slices.Equal(p.accepted, []string{first}) {
+			t.Fatalf("expected one accepted push in a batch of two: %+v", batch)
+		}
+		clock.Advance(time.Second)
+		status("enabled")
+		d.Tick(ctx)
+		for i := 0; i < 5; i++ {
+			clock.Advance(5 * time.Second)
+			d.Tick(ctx)
+		}
+		if toPoll {
+			if poll(t, other, id, nil)[second] != nil && len(p.accepted) == 1 {
+				return
+			}
+		} else if slices.Contains(p.accepted, second) {
+			return
+		}
+		entry, err := opts.OutboxStore.Find(ctx, owner(id), second)
+		must(t, err)
+		if entry == nil {
+			t.Fatal("missing second entry")
+		}
+		t.Fatalf("pushes=%d, second SET: status=%s attempts=%d cause=%v reason=%s", len(p.accepted), entry.Status, entry.Attempts, entry.DeadLetterCause, entry.LastError)
+	}
+	t.Run("memory", func(t *testing.T) {
+		clock := newTestClock()
+		run(t, clock, transmitter.Options{
+			StreamStore:           transmitter.NewInMemoryStreamStore(),
+			ReceiverRegistrations: transmitter.NewInMemoryReceiverRegistrationStore(),
+			OutboxStore:           transmitter.NewInMemoryOutboxStore(clock.Now),
+		})
+	})
+	each(t, func(t *testing.T, db database) {
+		clock := newTestClock()
+		run(t, clock, sqlstore.NewStores(db.ops, prefix, clock.Now).Options(transmitter.Options{}))
 	})
 }
 

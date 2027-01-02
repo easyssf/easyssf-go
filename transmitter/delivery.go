@@ -323,7 +323,11 @@ func (d *OutboxSETDelivery) streamChanged(ctx context.Context, stream *EventStre
 		return nil
 	default:
 		// the same for a paused stream: the event that says so stays due
-		_, err := d.store.Hold(ctx, owner, types)
+		hold := d.store.Hold
+		if held {
+			hold = d.store.HoldClaimed
+		}
+		_, err := hold(ctx, owner, types)
 		return err
 	}
 }
@@ -669,7 +673,8 @@ type PushDeliveryHandler struct {
 	// is what a PushAuthorizer is told of the receiver.
 	ReceiverRegistrations ReceiverRegistrationStore
 	// NoLongerPushed is told of a stream that has a SET waiting to be pushed and is polled by
-	// now, so that what waits for it is handed over to the poll. A stream is changed while a
+	// now, so that what waits for it is handed over to the poll, and of one that is paused by
+	// now, so that what waits for it is held. A stream is changed while a
 	// SET for it is queued in a transaction that has not committed: the change does not see
 	// the SET, and the drainer may come to it before anything else does. The SET is put off
 	// and not given up; whoever is told moves it, OutboxSETDelivery does. If it returns an
@@ -736,6 +741,14 @@ func (h *PushDeliveryHandler) Prepare(ctx context.Context, entry OutboxEntry) (O
 	case !stream.IsPush():
 		return Settled(h.handedOver(ctx, stream)), nil
 	case !stream.IsEnabled() && !aboutStatus:
+		// found pending by a tick that holds it: a tick claims the entries of a batch before
+		// it delivers the first one, and a stream that is paused meanwhile leaves them to
+		// that tick. What is told holds the SET with whatever else waits for the stream, so
+		// that it is due at once when the stream is enabled, and putting it off changes
+		// nothing then; if it could not be held, it is looked at again
+		if h.NoLongerPushed != nil {
+			_ = h.NoLongerPushed(ctx, stream)
+		}
 		return Settled(DeferFor(pausedDelay, "the stream is paused")), nil
 	}
 	endpoint := stream.Configuration.DeliveryEndpointURL()
